@@ -18269,14 +18269,39 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::ClearDraftText => {
             let Some(key) = state.draft_key() else { return Task::none(); };
+            let shell_left = state
+                .draft_formatting
+                .get(&key)
+                .is_some_and(|formatting| !formatting.is_empty());
+            if state.draft.is_empty() && shell_left {
+                state.record_draft_undo();
+            }
             state.draft_active_marks.remove(&key);
             state.draft_active_sizes.remove(&key);
             state.draft_active_colors.remove(&key);
             state.draft_active_highlights.remove(&key);
             state.composer_menu = None;
+            state.link_editor_open = false;
+            state.composer_emoji_open = false;
             state.composer_content = crate::composer_decorations::Content::new();
             let edit = update_inner(state, AppMessage::DraftChanged(String::new()));
-            Task::batch([edit, iced::widget::operation::focus("message-composer-rich")])
+            if let Some(key) = state.draft_key() {
+                state.draft_formatting.remove(&key);
+                state.draft_active_marks.remove(&key);
+                state.draft_active_sizes.remove(&key);
+                state.draft_active_colors.remove(&key);
+                state.draft_active_highlights.remove(&key);
+            }
+            state.formatting_open = false;
+            state.draft_preview_open = false;
+            state.remember_draft();
+            state.mark_drafts_dirty();
+            let focus = if state.composer_uses_editor() {
+                composer_frame::RICH_EDITOR
+            } else {
+                composer_frame::TEXT_INPUT
+            };
+            Task::batch([edit, iced::widget::operation::focus(focus)])
         }
         AppMessage::SendMessage => {
             if let Some(id)=state.editing_message_id.clone() {return update_inner(state,AppMessage::SaveMessageEdit(id));}
@@ -21258,16 +21283,31 @@ fn view_impl(state: &TeamsApp) -> Element<'_, AppMessage> {
 }
 
 fn formatting_escape_action(state: &TeamsApp) -> Option<AppMessage> {
-    if !state.formatting_open || state.settings_open || state.message_search_open
+    if state.settings_open || state.message_search_open
         || state.message_menu_for.is_some() || state.new_conversation_open
         || state.group_details_open || state.image_viewer.is_some() || state.profile_menu_open
         || state.status_note_open || state.person_card.is_some() || state.app_menu.surface.is_some()
     { return None; }
+    if !state.formatting_open {
+        return empty_composer_block_shell(state).then_some(AppMessage::ClearDraftText);
+    }
     if state.link_editor_open || state.composer_menu.is_some() || state.composer_emoji_open {
         Some(AppMessage::CloseComposerMenu)
+    } else if empty_composer_block_shell(state) {
+        Some(AppMessage::ClearDraftText)
     } else {
         Some(AppMessage::ToggleFormatting)
     }
+}
+
+/// A code or table box with nothing left to keep. Escape and discard both leave the plain composer.
+fn empty_composer_block_shell(state: &TeamsApp) -> bool {
+    if !state.draft.trim().is_empty() {
+        return false;
+    }
+    let formatting = state.active_formatting();
+    formatting.code_blocks.iter().any(|block| block.start < block.end)
+        || formatting.tables.iter().any(|table| table.start < table.end)
 }
 
 #[cfg(test)]
@@ -21347,6 +21387,59 @@ mod tests {
         drop(update(&mut state, AppMessage::ConfirmDiscardDraft));
         assert!(state.draft_discard_for.is_none());
         assert!(state.draft.is_empty());
+    }
+
+    #[test]
+    fn discarding_or_escaping_an_empty_code_box_returns_to_the_plain_composer() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.drafts_loaded = true;
+        state.formatting_open = true;
+        state.selected_chat = Some("chat:1".into());
+        drop(update(&mut state, AppMessage::DraftChanged("print('ok')".into())));
+        let key = state.draft_key().expect("chat draft");
+        let end = unicode_segmentation::UnicodeSegmentation::graphemes(state.draft.as_str(), true).count();
+        state.draft_selection = Some((key, 0, end));
+        drop(update(&mut state, AppMessage::ToggleDraftCodeBlock));
+        assert_eq!(state.code_editors.len(), 1);
+
+        drop(update(&mut state, AppMessage::DraftChanged(String::new())));
+        state.formatting_open = false;
+        assert!(
+            state.active_formatting().code_blocks.iter().any(|block| block.start < block.end),
+            "deleting the code text still leaves the box"
+        );
+        let escape = formatting_escape_action(&state);
+        assert!(matches!(escape, Some(AppMessage::ClearDraftText)));
+        drop(update(&mut state, escape.expect("escape")));
+        assert!(state.draft.is_empty());
+        assert!(state.active_formatting().code_blocks.is_empty());
+        assert!(state.code_editors.is_empty());
+        assert!(!state.formatting_open);
+        assert!(formatting_escape_action(&state).is_none());
+
+        drop(update(&mut state, AppMessage::UndoDraft));
+        assert!(
+            state.active_formatting().code_blocks.iter().any(|block| block.start < block.end),
+            "undo restores the empty code box"
+        );
+
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.drafts_loaded = true;
+        state.formatting_open = true;
+        state.selected_chat = Some("chat:1".into());
+        drop(update(&mut state, AppMessage::DraftChanged("fn main() {}".into())));
+        let key = state.draft_key().expect("chat draft");
+        let end = unicode_segmentation::UnicodeSegmentation::graphemes(state.draft.as_str(), true).count();
+        state.draft_selection = Some((key, 0, end));
+        drop(update(&mut state, AppMessage::ToggleDraftCodeBlock));
+        drop(update(&mut state, AppMessage::RequestDiscardDraft));
+        drop(update(&mut state, AppMessage::ConfirmDiscardDraft));
+        assert!(state.draft.is_empty());
+        assert!(state.active_formatting().code_blocks.is_empty());
+        assert!(state.code_editors.is_empty());
+        assert!(!state.formatting_open);
     }
 
     #[test]
