@@ -360,6 +360,14 @@ fn meet_now_panel(state: &crate::MeetNowState) -> Element<'static, AppMessage> {
     container(content).padding(18).width(360).style(ui_surface(Tone::Surface,true,6.0)).into()
 }
 
+fn capitalize_first(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 fn event_button(
     event: &CalendarEvent,
     height: f32,
@@ -373,17 +381,24 @@ fn event_button(
     };
     let mut label = column![
         text(subject)
-            .size(12)
-            .line_height(1.1)
+            .size(13)
+            .font(semibold())
+            .line_height(1.2)
             .style(ui_text(Tone::Text))
     ]
-    .spacing(3);
-    if height >= 48.0 {
-        label = label.push(text(event.time_range().unwrap_or_default()).size(10).style(ui_text(Tone::Secondary)));
+    .spacing(2);
+    if height >= 44.0 {
+        if let Some(organizer) = event.organizer.as_deref().filter(|v| !v.trim().is_empty()) {
+            label = label.push(text(organizer.to_owned()).size(11).style(ui_text(Tone::Secondary)));
+        } else if let Some(range) = event.time_range() {
+            label = label.push(text(range).size(11).style(ui_text(Tone::Secondary)));
+        }
     }
-    if height >= 78.0 {
-        if let Some(organizer) = &event.organizer {
-            label = label.push(text(organizer.clone()).size(10).style(ui_text(Tone::Muted)));
+    if height >= 76.0 {
+        if event.organizer.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+            if let Some(range) = event.time_range() {
+                label = label.push(text(range).size(10).style(ui_text(Tone::Muted)));
+            }
         }
     }
     let content = container(label).clip(true).height(Fill).width(Fill);
@@ -393,8 +408,8 @@ fn event_button(
                 container(space::vertical())
                     .width(4)
                     .height(Fill)
-                    .style(ui_surface(Tone::CalendarAccent, false, 2.0)),
-                container(content).width(Fill).height(Fill).padding([2, 6])
+                    .style(ui_surface(Tone::Accent, false, 2.0)),
+                container(content).width(Fill).height(Fill).padding([4, 8])
             ]
             .spacing(0),
         )
@@ -413,12 +428,15 @@ fn event_button(
                 },
                 Tone::SelectedHover,
                 Tone::Text,
-                6.0,
+                4.0,
             )(theme, status);
             style.border = iced::Border::default()
-                .rounded(6)
+                .rounded(4)
                 .width(if selected || cancelled { 1.0 } else { 0.0 })
-                .color(crate::appearance::tone(theme, if selected{Tone::Text}else if cancelled{Tone::Border}else{Tone::CalendarAccent}));
+                .color(crate::appearance::tone(
+                    theme,
+                    if selected { Tone::Accent } else if cancelled { Tone::Border } else { Tone::Accent },
+                ));
             style
         }),
         format!(
@@ -472,40 +490,51 @@ fn week(state: &Model) -> Element<'static, AppMessage> {
             tr("Sunday"),
         ];
         let today = date == state.now.date_naive();
+        let weekday_label = capitalize_first(weekdays[date.weekday().num_days_from_monday() as usize]);
+        let mut day_row = row![
+            column![
+                text(format!("{:02}", date.day()))
+                    .size(20)
+                    .font(if today { semibold() } else { crate::typography::regular() })
+                    .style(ui_text(if today { Tone::Accent } else { Tone::Secondary })),
+                text(weekday_label)
+                    .size(12)
+                    .style(ui_text(if today { Tone::Accent } else { Tone::Muted })),
+            ]
+            .spacing(0)
+            .width(Fill),
+        ]
+        .align_y(Alignment::Center);
+        if today {
+            day_row = day_row.push(hint(
+                button(
+                    container(text("+").size(14).font(semibold()).style(ui_text(Tone::OnPrimary)))
+                        .center_x(Fill)
+                        .center_y(Fill),
+                )
+                .width(22)
+                .height(22)
+                .padding(0)
+                .on_press(AppMessage::ScheduleAt(date, 9 * 60))
+                .style(ui_button(Tone::Primary, Tone::SelectedHover, Tone::OnPrimary, 11.0)),
+                tr("New event"),
+            ));
+        }
         headings = headings.push(
             container(column![
                 container(space::horizontal())
                     .height(3)
                     .width(Fill)
                     .style(ui_surface(
-                        if today {
-                            Tone::CalendarAccent
-                        } else {
-                            Tone::Transparent
-                        },
+                        if today { Tone::Accent } else { Tone::Transparent },
                         false,
-                        0.0
+                        0.0,
                     )),
-                container(
-                    column![
-                        text(format!("{:02}",date.day()))
-                            .size(20)
-                            .style(ui_text(Tone::CalendarAccent)),
-                        text(weekdays[date.weekday().num_days_from_monday() as usize])
-                            .size(12)
-                            .style(ui_text(if today {
-                                Tone::CalendarAccent
-                            } else {
-                                Tone::Muted
-                            }))
-                    ]
-                    .spacing(0)
-                )
-                .padding([6, 12])
+                container(day_row).padding([6, 12]),
             ])
             .width(Fill)
             .height(CALENDAR_DAY_HEADER_HEIGHT)
-            .style(ui_surface(if today{Tone::CalendarTodayCanvas}else{Tone::CalendarCanvas}, false, 0.0)),
+            .style(ui_surface(if today { Tone::CalendarTodayCanvas } else { Tone::CalendarCanvas }, false, 0.0)),
         );
         let mut day_events = column![space::vertical().height(10)].spacing(3);
         let placed = calendar::placements(&events, date);
@@ -525,7 +554,6 @@ fn week(state: &Model) -> Element<'static, AppMessage> {
         let events = std::sync::Arc::clone(&events);
         let selected = state.selected_calendar_event.clone();
         let draft = draft_block(state, date);
-        let now=state.now;
         let now = state.now;
         grid = grid.push(
             responsive(move |size| {
@@ -631,17 +659,17 @@ fn week(state: &Model) -> Element<'static, AppMessage> {
                                 container(space::vertical())
                                     .width(8)
                                     .height(8)
-                                    .style(ui_surface(Tone::CalendarAccent, false, 4.0)),
+                                    .style(ui_surface(Tone::Accent, false, 4.0)),
                                 container(space::horizontal())
                                     .height(2)
                                     .width(Fill)
-                                    .style(ui_surface(Tone::CalendarAccent, false, 0.0))
+                                    .style(ui_surface(Tone::Accent, false, 0.0))
                             ]
                             .spacing(0)
                             .align_y(Alignment::Center),
                         )
                         .padding(iced::Padding {
-                            top,
+                            top: (top - 4.0).max(0.0),
                             ..Default::default()
                         })
                         .into(),
@@ -769,11 +797,11 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,width:
     let mut heading=column![row![text(event.subject.clone()).size(24).font(semibold()).width(Fill),
         hint(button(icon_tone(Icon::Dismiss,Tone::Secondary,18.0)).padding(3).on_press(AppMessage::CloseCalendarEvent)
             .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)),tr("Close details (Esc)"))].spacing(12).align_y(Alignment::Start)].spacing(12);
-    if let Some(label)=event.temporal_label(now){heading=heading.push(row![icon_tone(Icon::Clock,if event.cancelled{Tone::Danger}else{Tone::CalendarAccent},12.),text(label).size(14).style(ui_text(if event.cancelled{Tone::Danger}else{Tone::CalendarAccent}))].spacing(5).align_y(Alignment::Center));}
+    if let Some(label)=event.temporal_label(now){heading=heading.push(row![icon_tone(Icon::Clock,if event.cancelled{Tone::Danger}else{Tone::Accent},12.),text(label).size(14).style(ui_text(if event.cancelled{Tone::Danger}else{Tone::Accent}))].spacing(5).align_y(Alignment::Center));}
     let mut actions=row![].spacing(8).align_y(Alignment::Center);
     if let Some(link)=event.join_url.as_ref().filter(|link|!event.cancelled&&calendar::valid_teams_join_url(link)) {
         actions=actions.push(button(row![icon_tone(Icon::Camera,Tone::CalendarButtonText,18.),text(tr("Join meeting")).size(16).font(semibold())].spacing(7).align_y(Alignment::Center))
-            .padding([8,14]).on_press(AppMessage::OpenCalendarMeeting(link.clone())).style(ui_button(Tone::CalendarAccent,Tone::CalendarAccent,Tone::CalendarButtonText,4.0)));
+            .padding([8,14]).on_press(AppMessage::OpenCalendarMeeting(link.clone())).style(ui_button(Tone::CalendarAccent,Tone::SelectedHover,Tone::CalendarButtonText,4.0)));
     }
     if can_chat && !event.cancelled {actions=actions.push(button(row![icon_tone(Icon::Chat,Tone::Text,18.),text("Chat").size(16).font(semibold())].spacing(7).align_y(Alignment::Center)).padding([8,16]).on_press(AppMessage::OpenCalendarEventChat(event.id.clone())).style(|theme,status|{let mut style=ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)(theme,status);style.border=iced::Border::default().rounded(4).width(1).color(crate::appearance::tone(theme,Tone::MenuBorder));style}));}
     heading=heading.push(actions);
@@ -783,12 +811,12 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,width:
     if let Some(location)=event.location.as_ref().filter(|v|!v.trim().is_empty()) {body=body.push(section(Icon::Location,location.clone()));}
     else if event.is_online{body=body.push(section(Icon::Location,tr("Microsoft Teams meeting").into()));}
     if let Some(organizer)=event.organizer.as_ref().filter(|v|!v.trim().is_empty()) {
-        body=body.push(crate::divider()).push(section(Icon::GroupMembers,format!("Organizer · {organizer}")));
+        body=body.push(crate::divider()).push(section(Icon::GroupMembers,crate::i18n::format("Organizer · {name}", &[("name", organizer)])));
     }
     if let Some(preview)=event.preview.as_ref().filter(|v|!v.trim().is_empty()) {
         body=body.push(crate::divider()).push(section(Icon::Description,crate::preview_line(preview,480)));
     }
-    container(column![container(space::horizontal()).height(4).width(Fill).style(ui_surface(Tone::CalendarAccent,false,2.0)),
+    container(column![container(space::horizontal()).height(4).width(Fill).style(ui_surface(Tone::Accent,false,2.0)),
         container(scrollable(container(body).padding(iced::Padding{right:10.,..Default::default()})).height(iced::Length::Shrink).style(ui_scroll).direction(crate::scroll_axis())).padding(20).width(Fill).max_height((height-4.).max(1.)),
     ]).width(width).max_height(height).style(|theme|{let mut style=ui_surface(Tone::Surface,true,4.0)(theme);style.shadow=iced::Shadow{color:iced::Color::BLACK.scale_alpha(0.3),offset:iced::Vector::new(0.,4.),blur_radius:16.};style})
 }
@@ -1210,19 +1238,21 @@ fn month_sidebar(state: &Model) -> Element<'static, AppMessage> {
             6
         });
     for week in month_cells(month).chunks(7) {
+        let week_active = state.calendar_mode != CalendarView::Day
+            && week.iter().all(|&d| d >= first && d <= last);
         let mut days = row![].spacing(0);
         for &date in week {
-            let today = date == Local::now().date_naive();
-            let active = date >= first && date <= last;
+            let today = date == state.now.date_naive();
+            let active = !week_active && date >= first && date <= last;
             let selected = date == state.calendar_anchor;
             days = days.push(
                 button(
                     container(
                         container(text(date.day().to_string()).size(11))
-                            .width(26)
-                            .height(26)
-                            .center_x(26)
-                            .center_y(26)
+                            .width(24)
+                            .height(24)
+                            .center_x(24)
+                            .center_y(24)
                             .style(ui_surface(
                                 if today {
                                     Tone::Primary
@@ -1230,16 +1260,16 @@ fn month_sidebar(state: &Model) -> Element<'static, AppMessage> {
                                     Tone::Transparent
                                 },
                                 false,
-                                10.0,
+                                12.0,
                             )),
                     )
                     .width(Fill)
-                    .height(30)
+                    .height(28)
                     .center_x(Fill)
-                    .center_y(30),
+                    .center_y(28),
                 )
                 .padding(0)
-                .height(30)
+                .height(28)
                 .width(Fill)
                 .on_press(AppMessage::CalendarDateSelected(date))
                 .style(move |theme, status| {
@@ -1257,24 +1287,32 @@ fn month_sidebar(state: &Model) -> Element<'static, AppMessage> {
                         } else {
                             Tone::Muted
                         },
-                        0.0,
+                        14.0,
                     )(theme, status);
-                    if selected && !today {
+                    if selected && !today && !week_active {
                         style.border = iced::Border::default()
-                            .rounded(3)
+                            .rounded(14)
                             .width(1)
-                            .color(crate::appearance::tone(theme, Tone::CalendarAccent));
+                            .color(crate::appearance::tone(theme, Tone::Accent));
                     }
                     style
                 }),
             );
         }
-        month_grid = month_grid.push(days);
+        month_grid = month_grid.push(
+            container(days)
+                .width(Fill)
+                .style(ui_surface(
+                    if week_active { Tone::CalendarSelection } else { Tone::Transparent },
+                    false,
+                    14.0,
+                )),
+        );
     }
     let header = row![
         text(format!(
             "{} {}",
-            tr(MONTHS[month.month0() as usize]),
+            capitalize_first(tr(MONTHS[month.month0() as usize])),
             month.year()
         ))
         .size(13)
@@ -1311,8 +1349,8 @@ fn month_sidebar(state: &Model) -> Element<'static, AppMessage> {
             container(column![header, month_grid].spacing(8)).padding([8, 12]),
             button(
                 row![
-                    icon_tone(Icon::CalendarAdd, Tone::CalendarAccent, 15.0),
-                    text(tr("Add calendar")).size(13).style(ui_text(Tone::CalendarAccent)),
+                    icon_tone(Icon::CalendarAdd, Tone::Accent, 15.0),
+                    text(tr("Add calendar")).size(13).style(ui_text(Tone::Accent)),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -1320,7 +1358,7 @@ fn month_sidebar(state: &Model) -> Element<'static, AppMessage> {
             .width(Fill)
             .padding([6, 16])
             .on_press(AppMessage::OpenSettings)
-            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::CalendarAccent, 6.0)),
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Accent, 6.0)),
             crate::divider(),
             container(
                 column![
@@ -1404,6 +1442,17 @@ mod tests {
     fn popup_shows_full_date_instead_of_losing_year_and_month_in_today_label(){
         let event=CalendarEvent{start:Some(calendar::CalendarDateTime{value:"2026-11-11T16:00:00".into(),time_zone:None}),end:Some(calendar::CalendarDateTime{value:"2026-11-11T16:30:00".into(),time_zone:None}),..Default::default()};
         assert_eq!(detail_when(&event),"Wed, 11/11/2026  16:00 – 16:30");
+    }
+
+    #[test]
+    fn calendar_headings_capitalize_portuguese_labels_and_localize_organizer() {
+        assert_eq!(capitalize_first("novembro"), "Novembro");
+        assert_eq!(capitalize_first("segunda-feira"), "Segunda-feira");
+        assert_eq!(capitalize_first("terça-feira"), "Terça-feira");
+        assert_eq!(
+            crate::i18n::Language::PortugueseBrazil.translate("Organizer · {name}"),
+            "Organizador · {name}"
+        );
     }
 
 }

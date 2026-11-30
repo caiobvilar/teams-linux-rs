@@ -32,6 +32,8 @@ impl ChatTarget {
 impl std::fmt::Debug for ChatTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ChatTarget([REDACTED])") }
 }
+pub const ECHO_BOT_MRI: &str = "28:cf28171e-fcfd-47e4-a1d6-79460b0b3ca0";
+
 impl JoinLink {
     fn is_meeting_id_path(path: &str) -> bool {
         let Some(id) = path.strip_prefix("/meet/") else { return false; };
@@ -147,6 +149,22 @@ impl JoinLink {
             .map(|id| format!("8:orgid:{id}"))
             .ok_or_else(|| tr("This contact has no valid calling identity.").to_owned())).transpose()?;
         Ok(Self { url: String::new(), chat: Some((thread.into(), peer)), camera:None })
+    }
+    /// Official Microsoft Teams Test Call / Echo Bot target (`teamsEchoBotMri`
+    /// from `config-prod` in the pinned MSIX bundle).
+    pub(crate) fn echo_bot(thread: &str) -> Result<Self, String> {
+        if thread.len() > 2048
+            || !thread.starts_with("19:")
+            || !thread.contains('@')
+            || thread.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+        {
+            return Err(tr("This chat does not have a supported call target.").into());
+        }
+        Ok(Self {
+            url: String::new(),
+            chat: Some((thread.into(), Some(ECHO_BOT_MRI.to_owned()))),
+            camera: None,
+        })
     }
     pub(crate) fn callee(&self) -> Option<&str> {
         self.chat.as_ref()?.1.as_deref()
@@ -441,7 +459,10 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
         .into()
     };
     let camera = container(column![
-        container(preview).width(Fill).height(if narrow { iced::Length::Fixed(preview_height) } else { Fill }),
+        container(preview)
+            .width(Fill)
+            .height(if narrow { iced::Length::Fixed(preview_height) } else { Fill })
+            .style(ui_surface(Tone::TopBar, false, 0.0)),
         crate::divider(),
         row![
             crate::hint(
@@ -468,14 +489,23 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
                 tr("No camera")
             })
             .text_size(13)
+            .padding([6, 10])
+            .style(crate::appearance::ui_pick_list())
             .width(Fill),
             button(text(if camera_on { tr("Turn off") } else { tr("Turn on") }).size(13))
                 .on_press_maybe(
                     (join.selected_camera.is_some() || camera_on)
                         .then_some(AppMessage::ToggleMeetingCamera)
                 )
-                .padding([8, 12])
-                .style(ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)),
+                .padding([8, 14])
+                .style(|theme: &iced::Theme, status| {
+                    let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                    style.border = iced::Border::default()
+                        .rounded(4.0)
+                        .width(1.0)
+                        .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                    style
+                }),
         ]
         .spacing(8)
         .padding(12)
@@ -484,7 +514,8 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
     .height(if narrow { iced::Length::Shrink } else { Fill }))
     .width(Fill)
     .height(if narrow { iced::Length::Shrink } else { Fill })
-    .style(ui_surface(Tone::Surface, true, 4.0));
+    .clip(true)
+    .style(ui_surface(Tone::Surface, true, 8.0));
     let mut audio = column![
         row![
             crate::icon_tone(crate::Icon::AudioSelected, Tone::Accent, 22.0),
@@ -540,6 +571,8 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
                     AppMessage::SelectAudioOutput(choice.key)
                 })
                 .text_size(14)
+                .padding([6, 10])
+                .style(crate::appearance::ui_pick_list())
                 .width(Fill)
             ]
             .spacing(6)
@@ -590,7 +623,7 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
     let audio = container(iced::widget::scrollable(audio).height(if narrow { iced::Length::Shrink } else { Fill }))
         .width(Fill)
         .height(if narrow { iced::Length::Shrink } else { Fill })
-        .style(ui_surface(Tone::Surface, true, 4.0));
+        .style(ui_surface(Tone::Surface, true, 8.0));
     let content_width = (size.width - 40.0).clamp(280.0, 1080.0);
     let panels: Element<'_, AppMessage> = if narrow {
         column![camera, audio].spacing(16).width(Fill).into()
@@ -710,7 +743,14 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
             button(text(tr("Cancel")).size(14))
                 .padding([10, 18])
                 .on_press(AppMessage::CloseMeeting)
-                .style(ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)),
+                .style(|theme: &iced::Theme, status| {
+                    let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                    style.border = iced::Border::default()
+                        .rounded(4.0)
+                        .width(1.0)
+                        .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                    style
+                }),
             button(text(if join.chat_target.as_ref().is_some_and(|t| t.callee().is_some()) { tr("Call now") } else { tr("Join now") }).size(14).font(semibold()))
                 .padding([10, 18])
                 .on_press_maybe(
@@ -979,14 +1019,17 @@ fn person_card<'a>(
     let name = tile_name(person, &state.user_name);
     let mut title = row![
         text(crate::preview_line(&name, 28))
-            .size(13)
+            .size(12)
             .style(ui_text(Tone::Text)),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
     if stage_muted(person, snapshot.muted) {
-        title = title.push(crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Text, 14.0));
+        title = title.push(crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Secondary, 13.0));
     }
+    let title_pill = container(title)
+        .padding([3, 8])
+        .style(ui_surface(Tone::TopBar, false, 4.0));
     let picture: Element<'a, AppMessage> = if let Some((stream, frame, mirror)) = camera {
         container(crate::video_surface::view(stream, frame, mirror))
             .width(Fill)
@@ -1000,7 +1043,7 @@ fn person_card<'a>(
         .height(Fill)
         .center_x(Fill)
         .center_y(Fill);
-    let mut caption = column![title].spacing(6).align_x(Alignment::Start);
+    let mut caption = column![title_pill].spacing(6).align_x(Alignment::Start);
     if person.is_waiting && !person.is_self {
         caption = caption.push(text(tr("In the lobby")).size(11).style(ui_text(Tone::Secondary)));
     }
@@ -1020,12 +1063,22 @@ fn person_card<'a>(
         .height(Fill)
         .align_left(Fill)
         .align_bottom(Fill)
-        .padding(iced::Padding { left: 12.0, bottom: 10.0, right: 12.0, ..Default::default() });
+        .padding(iced::Padding { left: 10.0, bottom: 10.0, right: 10.0, ..Default::default() });
+    let speaking = person.is_self && !snapshot.muted && snapshot.microphone_level >= 22;
     container(stack![face, label])
         .width(width)
         .height(height)
         .clip(true)
-        .style(ui_surface(Tone::Surface, false, 8.0))
+        .style(move |theme: &iced::Theme| {
+            let mut style = ui_surface(Tone::Surface, false, 8.0)(theme);
+            if speaking {
+                style.border = iced::Border::default()
+                    .rounded(8.0)
+                    .width(2.0)
+                    .color(crate::appearance::tone(theme, Tone::Accent));
+            }
+            style
+        })
         .into()
 }
 
@@ -1156,25 +1209,42 @@ fn rail_tile<'a>(
             .center_y(Fill)
             .into()
     };
-    let body = if stage_muted(person, snapshot.muted) {
-        let badge = container(crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Text, 12.0))
-            .padding(4)
-            .style(ui_surface(Tone::Canvas, false, 4.0));
-        let overlay = container(badge)
-            .width(Fill)
-            .height(Fill)
-            .align_left(Fill)
-            .align_bottom(Fill)
-            .padding(6);
-        stack![picture, overlay].into()
-    } else {
-        picture
-    };
+    let max_chars = ((width - 36.0) / 7.0).clamp(6.0, 24.0) as usize;
+    let mut pill = row![
+        text(crate::preview_line(&name, max_chars))
+            .size(11)
+            .style(ui_text(Tone::Text)),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+    if stage_muted(person, snapshot.muted) {
+        pill = pill.push(crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Secondary, 11.0));
+    }
+    let badge = container(pill)
+        .padding([2, 6])
+        .style(ui_surface(Tone::TopBar, false, 4.0));
+    let overlay = container(badge)
+        .width(Fill)
+        .height(Fill)
+        .align_left(Fill)
+        .align_bottom(Fill)
+        .padding(6);
+    let body: Element<'a, AppMessage> = stack![picture, overlay].into();
+    let speaking = person.is_self && !snapshot.muted && snapshot.microphone_level >= 22;
     container(body)
         .width(width)
         .height(height)
         .clip(true)
-        .style(ui_surface(Tone::Surface, false, 8.0))
+        .style(move |theme: &iced::Theme| {
+            let mut style = ui_surface(Tone::Surface, false, 8.0)(theme);
+            if speaking {
+                style.border = iced::Border::default()
+                    .rounded(8.0)
+                    .width(2.0)
+                    .color(crate::appearance::tone(theme, Tone::Accent));
+            }
+            style
+        })
         .into()
 }
 
@@ -1845,12 +1915,50 @@ fn native_view_at<'a>(
         (connected && snapshot.chat_target.is_some()).then_some(AppMessage::ToggleCallPanel(CallPanel::Chat)),
         compact);
     let (leave_label, leave_hint, leave_message) = leave_action(snapshot.phase, direct);
-    let leave = call_control(
-        crate::icon_tone(crate::Icon::Calls, Tone::Danger, 24.0),
-        leave_label,
+    let call_ended = matches!(
+        snapshot.phase,
+        crate::native_call::Phase::Ending
+            | crate::native_call::Phase::Ended
+            | crate::native_call::Phase::Failed
+    );
+    let leave_body: Element<'a, AppMessage> = if compact {
+        crate::icon_tone(crate::Icon::Calls, if call_ended { Tone::Text } else { Tone::OnPrimary }, 18.0)
+    } else {
+        row![
+            crate::icon_tone(crate::Icon::Calls, if call_ended { Tone::Text } else { Tone::OnPrimary }, 16.0),
+            text(leave_label).size(13).font(semibold()),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    let leave = crate::hint(
+        button(leave_body)
+            .padding(if compact { [8, 12] } else { [8, 16] })
+            .on_press(leave_message)
+            .style(move |theme: &iced::Theme, status| {
+                if call_ended {
+                    let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                    style.border = iced::Border::default()
+                        .rounded(4.0)
+                        .width(1.0)
+                        .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                    style
+                } else {
+                    let bg = match status {
+                        button::Status::Hovered => crate::appearance::rgb(0xa8283e),
+                        button::Status::Pressed => crate::appearance::rgb(0x8e2033),
+                        _ => crate::appearance::rgb(0xc4314b),
+                    };
+                    button::Style {
+                        background: Some(bg.into()),
+                        text_color: iced::Color::WHITE,
+                        border: iced::Border::default().rounded(4.0),
+                        ..Default::default()
+                    }
+                }
+            }),
         leave_hint,
-        Some(leave_message),
-        compact,
     );
     let mut heading = row![
         text(if connected { elapsed_label(join.connected_at) } else { snapshot.phase.status(direct).to_owned() })
@@ -1861,12 +1969,46 @@ fn native_view_at<'a>(
         heading = heading.push(text(crate::preview_line(&join.subject, chars)).size(12).font(semibold()).width(Fill)
             .wrapping(iced::widget::text::Wrapping::None).style(ui_text(Tone::Text)));
     }
+    let toolbar_divider = container(space::vertical())
+        .width(1)
+        .height(26)
+        .style(ui_surface(Tone::Border, false, 0.0));
+    let docked = state.call_window.is_none();
+    let dock_toggle = crate::hint(
+        button(text(if docked { tr("Pop out") } else { tr("Dock") }).size(12))
+            .padding([6, 10])
+            .on_press(AppMessage::ToggleCallWindowDock)
+            .style(|theme: &iced::Theme, status| {
+                let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                style.border = iced::Border::default()
+                    .rounded(4.0)
+                    .width(1.0)
+                    .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                style
+            }),
+        if docked {
+            tr("Open call in a separate window")
+        } else {
+            tr("Dock call inside the main window")
+        },
+    );
     let toolbar = container(row![
         container(heading).width(Fill),
-        row![mic, camera, screen_control(snapshot, connected, compact), chat, people].spacing(4).align_y(Alignment::Center),
-        container(leave).width(Fill).align_x(iced::alignment::Horizontal::Right),
+        row![
+            chat,
+            people,
+            toolbar_divider,
+            mic,
+            camera,
+            screen_control(snapshot, connected, compact),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        container(row![dock_toggle, leave].spacing(8).align_y(Alignment::Center))
+            .width(Fill)
+            .align_x(iced::alignment::Horizontal::Right),
     ].align_y(Alignment::Center).padding([8, 16]))
-        .width(Fill).style(ui_surface(Tone::Surface, true, 0.0));
+        .width(Fill).style(ui_surface(Tone::TopBar, true, 0.0));
 
     let mut notices = column![].spacing(4).align_x(Alignment::Center);
     if snapshot.command_failed {

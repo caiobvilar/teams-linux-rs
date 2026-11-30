@@ -10,7 +10,7 @@ use iced::{Border, Element, Event, Length, Rectangle, Size, Theme, Vector};
 pub const TEXT_INPUT: &str = "message-composer";
 pub const RICH_EDITOR: &str = "message-composer-rich";
 const FOCUS_STROKE: f32 = 2.0;
-const RADIUS: f32 = 16.0;
+const RADIUS: f32 = 8.0;
 
 pub fn editor_height_limit(window_height: f32, attachment_height: f32) -> f32 {
     let preferred = (window_height * 0.5).clamp(64.0, 384.0);
@@ -30,6 +30,7 @@ pub fn view<'a>(
             std::env::args().find_map(|arg| match arg.as_str() {
                 "--composer-focus-demo" => Some(false),
                 "--composer-focus-demo=blurred" => Some(true),
+                arg if arg.starts_with("--composer-reference-demo") => Some(false),
                 _ => None,
             })
         })
@@ -37,7 +38,16 @@ pub fn view<'a>(
         None
     };
     Element::new(Frame {
-        inner: inner.style(ui_surface(Tone::Surface, true, RADIUS)).into(),
+        inner: inner
+            .style(|theme| {
+                let mut style = ui_surface(Tone::Surface, true, RADIUS)(theme);
+                style.border = Border::default()
+                    .rounded(RADIUS)
+                    .width(1.0)
+                    .color(tone(theme, Tone::MenuBorder));
+                style
+            })
+            .into(),
         window_focused: window_focused || preview_blur.is_some(),
         editor_id: if rich { RICH_EDITOR } else { TEXT_INPUT },
         preview_blur,

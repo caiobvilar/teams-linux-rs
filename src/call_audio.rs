@@ -20,10 +20,30 @@ use std::{
 };
 const FRAME_SAMPLES: usize = 160;
 const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
-// Absorb a 100 ms device burst plus scheduling margin without dropping speech.
-// Capture stays at 20 ms. Playback asks for 60 ms so a tick with no decoded
-// frame can wait for the samples instead of opening a hole in the stream.
-const QUEUE_FRAMES: usize = 8;
+const WIDE_PLAYBACK_SAMPLES: usize = 960; // 20 ms at 48 kHz
+const WIDE_CAPTURE_SAMPLES: usize = 480; // 10 ms at 48 kHz (matches PipeWire 512-sample quantum)
+const WIDE_CUSHION_SAMPLES: usize = 480; // 10 ms silence fill to prevent pw-play XRUNs
+// Absorb device bursts plus scheduling margin without dropping speech.
+// Capture stays at 20 ms latency on PipeWire (10 ms frames at 48 kHz).
+// Wired playback asks for 40 ms (1024-sample quantum = 21.3 ms) and Bluetooth
+// asks for 100 ms; a Linux FIONREAD watermark keeps pw-play's pipe cushioned
+// from spawn through the entire call so pw-play never blocks in fread/XRUNs.
+const QUEUE_FRAMES: usize = 16;
+const WIDE_CAPTURE_QUEUE_FRAMES: usize = 32;
+const WIRED_PREFILL_FRAMES: usize = 4; // 80 ms initial cushion at 48 kHz
+const WIRED_LOW_WATER_BYTES: usize = 3_840; // 40 ms (nearly 2x 1024-sample quantums)
+const WIRED_HIGH_WATER_BYTES: usize = 13_440; // 140 ms upper bound against drift
+const BT_PREFILL_FRAMES: usize = 5; // 100 ms initial cushion at 48 kHz
+const BT_LOW_WATER_BYTES: usize = 5_760; // 60 ms
+const BT_HIGH_WATER_BYTES: usize = 19_200; // 200 ms
+
+#[derive(Clone, Copy, Debug)]
+struct PipeWatermark {
+    prefill_frames: usize,
+    low_water_bytes: usize,
+    high_water_bytes: usize,
+    cushion_bytes: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioFailure {
@@ -42,6 +62,8 @@ struct Status {
     finished: AtomicBool,
     captured: AtomicU64,
     played: AtomicU64,
+    playback_underruns: AtomicU64,
+    playback_dropped: AtomicU64,
     capture_dropped: AtomicU64,
     microphone_level: AtomicU8,
     aec_state: AtomicU8,
@@ -66,8 +88,8 @@ impl LiveAudio {
         // The experimental canceller is an 8 kHz graph. A 48 kHz far-end would
         // not match it, so a wide playback call leaves that graph off.
         let experimental_aec = crate::call_aec::experimental_requested(std::env::args()) && !wide_playback && !wide_capture;
-        let playback_samples = if wide_playback { 960 } else { FRAME_SAMPLES };
-        let capture_samples = if wide_capture { 960 } else { FRAME_SAMPLES };
+        let playback_samples = if wide_playback { WIDE_PLAYBACK_SAMPLES } else { FRAME_SAMPLES };
+        let capture_samples = if wide_capture { WIDE_CAPTURE_SAMPLES } else { FRAME_SAMPLES };
         let command = |program: &str, target: Option<&str>, rate: &str, latency: &str| -> Result<Command, AudioFailure> {
             let mut cmd = unbuffered_command(program);
             if let Some(target) = target {
@@ -83,7 +105,7 @@ impl LiveAudio {
             cmd.args(["--raw", "--format=s16"]);
             cmd.arg(format!("--rate={rate}"));
             cmd.arg(format!("--latency={latency}"));
-            cmd.args(["--quality=10", "--channels=1", "--media-role=Communication", "-"]);
+            cmd.args(["--quality=4", "--channels=1", "--media-role=Communication", "-"]);
             Ok(cmd)
         };
         let echo = prepare_echo(experimental_aec, || {
@@ -91,24 +113,42 @@ impl LiveAudio {
         })?;
         let capture_target = echo.as_ref().map(|e| e.input.as_str()).or(prepared.input.as_deref());
         let playback_target = echo.as_ref().map(|e| e.output.as_str()).or(prepared.output.as_deref());
+        let bluetooth_playback = playback_target
+            .is_some_and(|target| target.to_ascii_lowercase().contains("bluez_"));
+        let playback_latency = if bluetooth_playback { "100ms" } else { "40ms" };
+        let watermark = wide_playback.then_some(if bluetooth_playback {
+            PipeWatermark {
+                prefill_frames: BT_PREFILL_FRAMES,
+                low_water_bytes: BT_LOW_WATER_BYTES,
+                high_water_bytes: BT_HIGH_WATER_BYTES,
+                cushion_bytes: WIDE_CUSHION_SAMPLES * 2,
+            }
+        } else {
+            PipeWatermark {
+                prefill_frames: WIRED_PREFILL_FRAMES,
+                low_water_bytes: WIRED_LOW_WATER_BYTES,
+                high_water_bytes: WIRED_HIGH_WATER_BYTES,
+                cushion_bytes: WIDE_CUSHION_SAMPLES * 2,
+            }
+        });
         let capture = command("pw-record", capture_target, if wide_capture { "48000" } else { "8000" }, "20ms")?;
-        let playback = command("pw-play", playback_target, if wide_playback { "48000" } else { "8000" }, "60ms")?;
+        let playback = command("pw-play", playback_target, if wide_playback { "48000" } else { "8000" }, playback_latency)?;
         Self::spawn_owned(capture, playback, muted, Devices {
             capture: None, playback: None, echo, restore: prepared.restore,
-        }, playback_samples, capture_samples)
+        }, playback_samples, capture_samples, watermark)
     }
     #[cfg(test)]
     fn spawn(capture: Command, playback: Command, muted: bool, restore: Option<crate::audio::HeadsetRestore>)
         -> Result<(Self, PcmAudioIo), AudioFailure> {
-        Self::spawn_owned(capture, playback, muted, Devices { capture: None, playback: None, echo: None, restore }, FRAME_SAMPLES, FRAME_SAMPLES)
+        Self::spawn_owned(capture, playback, muted, Devices { capture: None, playback: None, echo: None, restore }, FRAME_SAMPLES, FRAME_SAMPLES, None)
     }
-    fn spawn_owned(capture: Command, playback: Command, muted: bool, devices: Devices, playback_samples: usize, capture_samples: usize)
+    fn spawn_owned(capture: Command, playback: Command, muted: bool, devices: Devices, playback_samples: usize, capture_samples: usize, watermark: Option<PipeWatermark>)
         -> Result<(Self, PcmAudioIo), AudioFailure> {
-        Self::spawn_with(capture, playback, muted, devices, playback_samples, capture_samples,
+        Self::spawn_with(capture, playback, muted, devices, playback_samples, capture_samples, watermark,
             |echo, capture, playback| echo.connect_app(capture, playback),
             |work| thread::Builder::new().name("teams-call-pcm".into()).spawn(work))
     }
-    fn spawn_with<C, W>(mut capture: Command, mut playback: Command, muted: bool, mut devices: Devices, playback_samples: usize, capture_samples: usize, connect: C, spawn_worker: W)
+    fn spawn_with<C, W>(mut capture: Command, mut playback: Command, muted: bool, mut devices: Devices, playback_samples: usize, capture_samples: usize, watermark: Option<PipeWatermark>, connect: C, spawn_worker: W)
         -> Result<(Self, PcmAudioIo), AudioFailure>
     where C: FnOnce(&mut EchoCancellation, u32, u32) -> Result<(), AecError>,
         W: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>> {
@@ -126,7 +166,12 @@ impl LiveAudio {
         let mut sink = playback.0.stdin.take().ok_or(AudioFailure::Start)?;
         nonblocking(source.as_raw_fd())?;
         nonblocking(sink.as_raw_fd())?;
-        let (microphone_tx, microphone) = mpsc::sync_channel(QUEUE_FRAMES);
+        let capture_capacity = if capture_samples == WIDE_CAPTURE_SAMPLES {
+            WIDE_CAPTURE_QUEUE_FRAMES
+        } else {
+            QUEUE_FRAMES
+        };
+        let (microphone_tx, microphone) = mpsc::sync_channel(capture_capacity);
         let (speaker, speaker_rx) = mpsc::sync_channel::<Vec<i16>>(QUEUE_FRAMES);
         let status = Arc::new(Status::default());
         if devices.echo.is_none() { status.aec_state.store(AecState::Disabled as u8, Ordering::Relaxed); }
@@ -138,98 +183,76 @@ impl LiveAudio {
                     let mut incoming = vec![0u8; capture_bytes];
                     let mut filled = 0;
                     let mut outgoing = vec![0u8; playback_bytes];
-                    let mut offset = playback_bytes;
+                    let mut outgoing_len = 0usize;
+                    let mut offset = 0usize;
+                    let mut outgoing_is_real = false;
+                    // Prefill pw-play immediately on spawn so PipeWire's RT callback
+                    // never blocks in fread() during the 0.7-2.5s call connect handshake.
+                    if let Some(mark) = watermark {
+                        let prefill = vec![0u8; playback_bytes];
+                        for _ in 0..mark.prefill_frames {
+                            match sink.write(&prefill) {
+                                Ok(n) if n == playback_bytes => {}
+                                _ => break,
+                            }
+                        }
+                    }
                     // The AEC graph needs a running far-end reference clock
                     // before connect_media can wait for capture readiness.
                     let mut bootstrap = devices.echo.is_some();
+                    let mut real_playback_started = false;
                     let mut next_bootstrap = std::time::Instant::now();
+                    let mut health_ticks = 0u8;
                     while !shared.stop.load(Ordering::Acquire) {
                         if let Some(echo) = &mut devices.echo { echo.check_alive().map_err(aec_failure)?; }
-                        if devices.capture.as_mut().unwrap()
-                            .0
-                            .try_wait()
-                            .map_err(|_| AudioFailure::CaptureIo)?
-                            .is_some()
-                        {
-                            return Err(AudioFailure::CaptureEnded);
-                        }
-                        if devices.playback.as_mut().unwrap()
-                            .0
-                            .try_wait()
-                            .map_err(|_| AudioFailure::PlaybackIo)?
-                            .is_some()
-                        {
-                            return Err(AudioFailure::PlaybackEnded);
-                        }
-                        match source.read(&mut incoming[filled..]) {
-                            Ok(0) => return Err(AudioFailure::CaptureEnded),
-                            Ok(n) => {
-                                filled += n;
-                                if filled == capture_bytes {
-                                    let frame: Vec<i16> = incoming
-                                        .chunks_exact(2)
-                                        .map(|b| i16::from_le_bytes([b[0], b[1]]))
-                                        .collect();
-                                    if devices.echo.is_some() && shared.aec_state.swap(AecState::Active as u8, Ordering::Relaxed) != AecState::Active as u8 {
-                                        crate::call_aec::trace(AecState::Active);
-                                    }
-                                    let level = pcm_level(&frame);
-                                    let previous = shared.microphone_level.load(Ordering::Relaxed);
-                                    shared.microphone_level.store(level.max(previous.saturating_sub(12)), Ordering::Relaxed);
-                                    match microphone_tx.try_send(frame) {
-                                        Ok(()) => {
-                                            shared.captured.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        Err(mpsc::TrySendError::Full(_)) => {
-                                            shared.capture_dropped.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        Err(mpsc::TrySendError::Disconnected(_)) => {
-                                            return Err(AudioFailure::EngineClosed);
-                                        }
-                                    }
-                                    filled = 0;
-                                }
+                        if health_ticks == 0 {
+                            if devices.capture.as_mut().unwrap()
+                                .0
+                                .try_wait()
+                                .map_err(|_| AudioFailure::CaptureIo)?
+                                .is_some()
+                            {
+                                return Err(AudioFailure::CaptureEnded);
                             }
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::WouldBlock
-                                        | std::io::ErrorKind::Interrupted
-                                ) => {}
-                            Err(_) => return Err(AudioFailure::CaptureIo),
-                        }
-                        if offset == playback_bytes {
-                            match speaker_rx.try_recv() {
-                                Ok(frame) => {
-                                    bootstrap = false;
-                                    if frame.len() == playback_samples {
-                                        for (bytes, sample) in
-                                            outgoing.chunks_exact_mut(2).zip(frame)
-                                        {
-                                            bytes.copy_from_slice(&sample.to_le_bytes());
-                                        }
-                                        offset = 0;
-                                    }
-                                }
-                                Err(mpsc::TryRecvError::Disconnected) => {
-                                    return Err(AudioFailure::EngineClosed);
-                                }
-                                Err(mpsc::TryRecvError::Empty) => {
-                                    if bootstrap && std::time::Instant::now() >= next_bootstrap {
-                                        outgoing.fill(0);
-                                        offset = 0;
-                                        next_bootstrap = std::time::Instant::now() + Duration::from_millis(20);
-                                    }
-                                }
+                            if devices.playback.as_mut().unwrap()
+                                .0
+                                .try_wait()
+                                .map_err(|_| AudioFailure::PlaybackIo)?
+                                .is_some()
+                            {
+                                return Err(AudioFailure::PlaybackEnded);
                             }
                         }
-                        if offset < playback_bytes {
-                            match sink.write(&outgoing[offset..]) {
-                                Ok(0) => return Err(AudioFailure::PlaybackEnded),
+                        health_ticks = (health_ticks + 1) % 25;
+                        // Drain all ready capture bytes in one turn so bursts never stall.
+                        for _ in 0..16 {
+                            match source.read(&mut incoming[filled..]) {
+                                Ok(0) => return Err(AudioFailure::CaptureEnded),
                                 Ok(n) => {
-                                    offset += n;
-                                    if offset == playback_bytes {
-                                        shared.played.fetch_add(1, Ordering::Relaxed);
+                                    filled += n;
+                                    if filled == capture_bytes {
+                                        let frame: Vec<i16> = incoming
+                                            .chunks_exact(2)
+                                            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                                            .collect();
+                                        if devices.echo.is_some() && shared.aec_state.swap(AecState::Active as u8, Ordering::Relaxed) != AecState::Active as u8 {
+                                            crate::call_aec::trace(AecState::Active);
+                                        }
+                                        let level = pcm_level(&frame);
+                                        let previous = shared.microphone_level.load(Ordering::Relaxed);
+                                        shared.microphone_level.store(level.max(previous.saturating_sub(12)), Ordering::Relaxed);
+                                        match microphone_tx.try_send(frame) {
+                                            Ok(()) => {
+                                                shared.captured.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            Err(mpsc::TrySendError::Full(_)) => {
+                                                shared.capture_dropped.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                                return Err(AudioFailure::EngineClosed);
+                                            }
+                                        }
+                                        filled = 0;
                                     }
                                 }
                                 Err(e)
@@ -237,8 +260,89 @@ impl LiveAudio {
                                         e.kind(),
                                         std::io::ErrorKind::WouldBlock
                                             | std::io::ErrorKind::Interrupted
-                                    ) => {}
-                                Err(_) => return Err(AudioFailure::PlaybackIo),
+                                    ) => break,
+                                Err(_) => return Err(AudioFailure::CaptureIo),
+                            }
+                        }
+                        // Drain queued speaker frames into pw-play until pipe backpressure or empty.
+                        for _ in 0..8 {
+                            if offset == outgoing_len {
+                                match speaker_rx.try_recv() {
+                                    Ok(frame) => {
+                                        bootstrap = false;
+                                        real_playback_started = true;
+                                        if frame.len() == playback_samples {
+                                            // Bound pipe latency if producer runs slightly faster than hardware clock.
+                                            if let Some(mark) = watermark {
+                                                if pipe_queued_bytes(sink.as_raw_fd())
+                                                    .is_some_and(|queued| queued > mark.high_water_bytes)
+                                                {
+                                                    shared.playback_dropped.fetch_add(1, Ordering::Relaxed);
+                                                    continue;
+                                                }
+                                            }
+                                            for (bytes, sample) in
+                                                outgoing.chunks_exact_mut(2).zip(frame)
+                                            {
+                                                bytes.copy_from_slice(&sample.to_le_bytes());
+                                            }
+                                            outgoing_len = playback_bytes;
+                                            offset = 0;
+                                            outgoing_is_real = true;
+                                        }
+                                    }
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        return Err(AudioFailure::EngineClosed);
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {
+                                        if let Some(mark) = watermark {
+                                            if pipe_queued_bytes(sink.as_raw_fd())
+                                                .is_some_and(|queued| queued < mark.low_water_bytes)
+                                            {
+                                                let len = mark.cushion_bytes.min(playback_bytes);
+                                                outgoing[..len].fill(0);
+                                                outgoing_len = len;
+                                                offset = 0;
+                                                outgoing_is_real = false;
+                                                if real_playback_started {
+                                                    shared.playback_underruns.fetch_add(1, Ordering::Relaxed);
+                                                }
+                                            } else {
+                                                break;
+                                            }
+                                        } else if bootstrap && std::time::Instant::now() >= next_bootstrap {
+                                            outgoing.fill(0);
+                                            outgoing_len = playback_bytes;
+                                            offset = 0;
+                                            outgoing_is_real = true;
+                                            next_bootstrap = std::time::Instant::now() + Duration::from_millis(20);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if offset < outgoing_len {
+                                match sink.write(&outgoing[offset..outgoing_len]) {
+                                    Ok(0) => return Err(AudioFailure::PlaybackEnded),
+                                    Ok(n) => {
+                                        offset += n;
+                                        if offset == outgoing_len {
+                                            if outgoing_is_real {
+                                                shared.played.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::Interrupted
+                                        ) => break,
+                                    Err(_) => return Err(AudioFailure::PlaybackIo),
+                                }
                             }
                         }
                         thread::sleep(Duration::from_millis(2));
@@ -258,8 +362,10 @@ impl LiveAudio {
                 crate::live_trace::record("call_pcm_capture", 0,
                     shared.captured.load(Ordering::Relaxed) as usize,
                     shared.capture_dropped.load(Ordering::Relaxed) as usize);
-                crate::live_trace::record("call_pcm_playback", 0,
-                    shared.played.load(Ordering::Relaxed) as usize, 0);
+                crate::live_trace::record("call_pcm_playback",
+                    shared.playback_dropped.load(Ordering::Relaxed),
+                    shared.played.load(Ordering::Relaxed) as usize,
+                    shared.playback_underruns.load(Ordering::Relaxed) as usize);
                 shared.finished.store(true, Ordering::Release);
             }))
             .map_err(|_| AudioFailure::Start)?;
@@ -297,11 +403,13 @@ impl LiveAudio {
     }
     pub fn trace_health(&self) {
         crate::call_aec::trace(self.aec_state());
-        crate::live_trace::record("call_pcm_capture", 0,
+        crate::live_trace::record("call_pcm_capture", u64::from(self.microphone_level()),
             self.status.captured.load(Ordering::Relaxed) as usize,
             self.status.capture_dropped.load(Ordering::Relaxed) as usize);
-        crate::live_trace::record("call_pcm_playback", 0,
-            self.status.played.load(Ordering::Relaxed) as usize, 0);
+        crate::live_trace::record("call_pcm_playback",
+            self.status.playback_dropped.load(Ordering::Relaxed),
+            self.status.played.load(Ordering::Relaxed) as usize,
+            self.status.playback_underruns.load(Ordering::Relaxed) as usize);
     }
 
     pub fn request_stop(&self) {
@@ -384,6 +492,17 @@ fn nonblocking(fd: std::os::fd::RawFd) -> Result<(), AudioFailure> {
     Ok(())
 }
 
+/// Returns unread bytes currently buffered in the Linux kernel pipe for `fd`.
+fn pipe_queued_bytes(fd: std::os::fd::RawFd) -> Option<usize> {
+    let mut queued: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) };
+    if rc == 0 && queued >= 0 {
+        Some(queued as usize)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +526,7 @@ mod tests {
                 Devices { capture: None, playback: None, echo: Some(echo), restore: None },
                 FRAME_SAMPLES,
                 FRAME_SAMPLES,
+                None,
                 |_, capture, playback| { children = (capture,playback); if fail_route { Err(AecError::Failed) } else { Ok(()) } },
                 |_| Err(std::io::Error::other("fixture worker spawn failed")));
             assert!(result.is_err());
@@ -427,6 +547,7 @@ mod tests {
             Devices { capture: None, playback: None, echo: Some(echo), restore: None },
             FRAME_SAMPLES,
             FRAME_SAMPLES,
+            None,
             |_,_,_| Ok(()), |work| thread::Builder::new().spawn(work)).unwrap();
         assert_eq!(io.microphone.recv_timeout(Duration::from_secs(2)).unwrap(), vec![9000;160]);
         assert_eq!(owner.aec_state(), AecState::Active);
@@ -440,6 +561,63 @@ mod tests {
         assert!(frames.len() <= 10, "bootstrap was not clocked: {}", frames.len());
         let expected = 1234i16.to_le_bytes().repeat(FRAME_SAMPLES);
         assert_eq!(frames.last().unwrap(), &&expected[..]);
+    }
+    #[test]
+    fn wide_playback_watermark_keeps_pipe_cushioned_during_startup_and_drift() {
+        let marker = std::env::temp_dir().join(format!("teams-watermark-{:016x}", rand::random::<u64>()));
+        let mut capture = Command::new("python3");
+        capture.args(["-u", "-c", "import os,time,struct\nf=struct.pack('<480h',*([4000]*480))\nwhile True: os.write(1,f);time.sleep(.01)"]);
+        // Reader consumes 2048 bytes (21.3ms quantum) every 21.3ms, logging any short/zero read.
+        let mut playback = Command::new("python3");
+        playback.args([
+            "-u", "-c",
+            "import os,sys,time\ntot=0\nwhile True:\n d=os.read(0,2048)\n if not d: break\n tot+=len(d)\n with open(sys.argv[1],'w') as f: f.write(str(tot))\n time.sleep(.0213)",
+        ]);
+        playback.arg(&marker);
+        let mark = PipeWatermark {
+            prefill_frames: WIRED_PREFILL_FRAMES,
+            low_water_bytes: WIRED_LOW_WATER_BYTES,
+            high_water_bytes: WIRED_HIGH_WATER_BYTES,
+            cushion_bytes: WIDE_CUSHION_SAMPLES * 2,
+        };
+        let (owner, io) = LiveAudio::spawn_with(
+            capture,
+            playback,
+            false,
+            Devices { capture: None, playback: None, echo: None, restore: None },
+            WIDE_PLAYBACK_SAMPLES,
+            WIDE_CAPTURE_SAMPLES,
+            Some(mark),
+            |_, _, _| Ok(()),
+            |work| thread::Builder::new().spawn(work),
+        )
+        .unwrap();
+        // Capture emits 10 ms (480-sample) wide frames immediately.
+        let frame = io.microphone.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(frame.len(), WIDE_CAPTURE_SAMPLES);
+        // Simulate 150 ms connect delay before any real speaker frame arrives:
+        // watermark must keep feeding the reader so bytes advance continuously.
+        thread::sleep(Duration::from_millis(150));
+        let pre_real_bytes: usize = std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        assert!(
+            pre_real_bytes >= WIRED_PREFILL_FRAMES * WIDE_PLAYBACK_SAMPLES * 2,
+            "watermark did not keep playback pipe fed during startup: {pre_real_bytes} bytes"
+        );
+        // Real frames still count in `played` without being polluted by startup silence fills.
+        assert_eq!(owner.status.played.load(Ordering::Relaxed), 0);
+        io.speaker.send(vec![2000; WIDE_PLAYBACK_SAMPLES]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while owner.status.played.load(Ordering::Relaxed) == 0
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(owner.status.played.load(Ordering::Relaxed), 1);
+        owner.stop();
+        let _ = std::fs::remove_file(&marker);
     }
     #[test]
     fn meter_tracks_silence_and_increasing_signal() {

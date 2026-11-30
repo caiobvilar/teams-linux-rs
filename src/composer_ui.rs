@@ -91,37 +91,38 @@ pub fn toolbar(state: &TeamsApp) -> Element<'_, AppMessage> {
     ] {
         tools = tools.push(control(icon, label, Some(AppMessage::ToggleDraftList(kind)), formatting.has_list(&state.draft, line_selection, kind)));
     }
-    tools = tools.push(control(
-        Icon::QuoteReply,
-        tr("Block quote"),
-        Some(AppMessage::ToggleDraftQuote),
-        formatting.has_quote(&state.draft, line_selection),
-    ));
-    let table_menu = (state.composer_menu == Some(Menu::Table)).then(|| table_picker());
-    tools = tools.push(crate::composer_popover::view(
-        control(Icon::Table, tr("Insert table"), Some(AppMessage::ToggleComposerMenu(Menu::Table)), table_menu.is_some()), table_menu));
     tools = tools.push(separator());
-    let color = key.as_ref().and_then(|key| state.draft_active_colors.get(key)).copied();
-    let color = selection.map_or(Some(color), |(start, end)| formatting.color_for_range(start, end)).flatten();
-    let color_menu = (state.composer_menu == Some(Menu::TextColor)).then(|| color_palette(color));
-    tools = tools.push(crate::composer_popover::view(
-        control(Icon::TextColor, tr("Font color"), Some(AppMessage::ToggleComposerMenu(Menu::TextColor)), color_menu.is_some()), color_menu));
     let highlight = key.as_ref().and_then(|key| state.draft_active_highlights.get(key)).copied();
     let highlight = selection.map_or(Some(highlight), |(start, end)| formatting.highlight_for_range(start, end)).flatten();
     let highlight_menu = (state.composer_menu == Some(Menu::Highlight)).then(|| highlight_palette(highlight));
     tools = tools.push(crate::composer_popover::view(
         control(Icon::TextHighlight, tr("Highlight text"), Some(AppMessage::ToggleComposerMenu(Menu::Highlight)), highlight_menu.is_some()), highlight_menu));
+    let color = key.as_ref().and_then(|key| state.draft_active_colors.get(key)).copied();
+    let color = selection.map_or(Some(color), |(start, end)| formatting.color_for_range(start, end)).flatten();
+    let color_menu = (state.composer_menu == Some(Menu::TextColor)).then(|| color_palette(color));
+    tools = tools.push(crate::composer_popover::view(
+        control(Icon::TextColor, tr("Font color"), Some(AppMessage::ToggleComposerMenu(Menu::TextColor)), color_menu.is_some()), color_menu));
     let size = key.as_ref().and_then(|key| state.draft_active_sizes.get(key)).copied().unwrap_or(100);
     let size = selection.and_then(|(start, end)| formatting.size_for_range(start, end)).unwrap_or(size);
     let font_menu = (state.composer_menu == Some(Menu::FontSize)).then(|| font_sizes(size));
     tools = tools.push(crate::composer_popover::view(
         control(Icon::TextSize, tr("Font size"), Some(AppMessage::ToggleComposerMenu(Menu::FontSize)), font_menu.is_some()), font_menu));
     tools = tools.push(separator());
+    tools = tools.push(control(
+        Icon::QuoteReply,
+        tr("Block quote"),
+        Some(AppMessage::ToggleDraftQuote),
+        formatting.has_quote(&state.draft, line_selection),
+    ));
     let link_menu = state.link_editor_open.then(|| link_dialog(state));
     tools = tools.push(crate::composer_popover::view(
         control(Icon::Link, tr("Insert link"), Some(AppMessage::OpenDraftLink), state.link_editor_open), link_menu));
     tools = tools.push(control(Icon::CodeBlock, tr("Code block"), Some(AppMessage::ToggleDraftCodeBlock), formatting.has_code_block(&state.draft, line_selection)));
-    let more_menu = (state.composer_menu == Some(Menu::More)).then(|| more_options(state));
+    let more_menu = match state.composer_menu {
+        Some(Menu::More) => Some(more_options(state)),
+        Some(Menu::Table) => Some(table_picker()),
+        _ => None,
+    };
     tools = tools.push(crate::composer_popover::view(
         control(Icon::More, tr("More formatting options"), Some(AppMessage::ToggleComposerMenu(Menu::More)), more_menu.is_some()), more_menu));
     let clear = control(Icon::Delete, tr("Discard draft"), Some(AppMessage::RequestDiscardDraft), false);
@@ -172,26 +173,77 @@ fn color_palette(selected: Option<u32>) -> Element<'static, AppMessage> {
 fn font_sizes(selected: u16) -> Element<'static, AppMessage> {
     let mut content = column![].spacing(2);
     for size in message_body::ComposerFontSize::ALL {
-        let label = match size {
-            message_body::ComposerFontSize::Small => tr("Small"),
-            message_body::ComposerFontSize::Normal => tr("Medium"),
-            message_body::ComposerFontSize::Large => tr("Large"),
+        let (label, preview_px) = match size {
+            message_body::ComposerFontSize::Large => (tr("Large"), 18),
+            message_body::ComposerFontSize::Normal => (tr("Medium"), 15),
+            message_body::ComposerFontSize::Small => (tr("Small"), 12),
         };
-        content = content.push(button(row![text(label).size(16).width(Fill),
-            text(if selected == size.percent() { "✓" } else { "" }).size(16)].spacing(8))
-            .width(Fill).padding([6, 8]).on_press(AppMessage::DraftFontSizeSelected(size))
-            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)));
+        content = content.push(
+            button(
+                row![
+                    text(label).size(preview_px).width(Fill),
+                    text(if selected == size.percent() { "✓" } else { "" }).size(14),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Fill)
+            .padding([6, 10])
+            .on_press(AppMessage::DraftFontSizeSelected(size))
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+        );
     }
-    popup(content, 180.0)
+    popup(content, 168.0)
 }
 
 fn more_options(state: &TeamsApp) -> Element<'_, AppMessage> {
-    popup(column![
-        crate::message_menu_action(Icon::CodeBlock, tr("Inline code"), Some(AppMessage::ApplyDraftMark(message_body::InlineMark::Code)), Tone::Text),
-        crate::message_menu_action(Icon::QuoteReply, tr("Block quote"), Some(AppMessage::ToggleDraftQuote), Tone::Text),
-        crate::message_menu_action(Icon::Table, tr("Insert table"), Some(AppMessage::ToggleComposerMenu(Menu::Table)), Tone::Text),
-        crate::message_menu_action(Icon::Delete, tr("Clear formatting"), state.selected_draft_range().map(|_| AppMessage::ClearDraftFormatting), Tone::Text),
-    ].spacing(4), 250.0)
+    let key = state.draft_key();
+    let can_undo = key.as_deref().is_some_and(|key| state.draft_history.can_undo(key));
+    let can_redo = key.as_deref().is_some_and(|key| state.draft_history.can_redo(key));
+    popup(
+        column![
+            crate::message_menu_action(
+                Icon::CodeBlock,
+                tr("Inline code"),
+                Some(AppMessage::ApplyDraftMark(message_body::InlineMark::Code)),
+                Tone::Text,
+            ),
+            crate::message_menu_action(
+                Icon::Delete,
+                tr("Clear all formatting"),
+                state.selected_draft_range().map(|_| AppMessage::ClearDraftFormatting),
+                Tone::Text,
+            ),
+            crate::divider(),
+            crate::message_menu_action(
+                Icon::QuoteReply,
+                tr("Block quote"),
+                Some(AppMessage::ToggleDraftQuote),
+                Tone::Text,
+            ),
+            crate::message_menu_action(
+                Icon::Table,
+                tr("Insert table"),
+                Some(AppMessage::ToggleComposerMenu(Menu::Table)),
+                Tone::Text,
+            ),
+            crate::divider(),
+            crate::message_menu_action(
+                Icon::ChevronLeft,
+                tr("Undo typing"),
+                can_undo.then_some(AppMessage::UndoDraft),
+                Tone::Text,
+            ),
+            crate::message_menu_action(
+                Icon::ChevronRight,
+                tr("Redo typing"),
+                can_redo.then_some(AppMessage::RedoDraft),
+                Tone::Text,
+            ),
+        ]
+        .spacing(4),
+        256.0,
+    )
 }
 
 fn table_picker() -> Element<'static, AppMessage> {
@@ -217,6 +269,20 @@ fn table_picker() -> Element<'static, AppMessage> {
     popup(content, 300.0)
 }
 
+fn dark_highlight_swatch(choice: message_body::ComposerHighlightColor) -> u32 {
+    // Official Teams dark-mode highlight swatches measured from 2026-11-10 22-33-37.png.
+    match choice {
+        message_body::ComposerHighlightColor::Rose => 0x87464d,
+        message_body::ComposerHighlightColor::Orange => 0x854538,
+        message_body::ComposerHighlightColor::Yellow => 0x6d5401,
+        message_body::ComposerHighlightColor::Lime => 0x4e5d02,
+        message_body::ComposerHighlightColor::Green => 0x196245,
+        message_body::ComposerHighlightColor::Teal => 0x275f61,
+        message_body::ComposerHighlightColor::Blue => 0x384352,
+        message_body::ComposerHighlightColor::Pink => 0x4b3a44,
+    }
+}
+
 fn highlight_palette(selected: Option<u32>) -> Element<'static, AppMessage> {
     let mut content = column![button(text(tr("No highlight")).size(14)).width(Fill).padding([6, 8])
         .on_press(AppMessage::ClearDraftHighlight)
@@ -228,11 +294,19 @@ fn highlight_palette(selected: Option<u32>) -> Element<'static, AppMessage> {
     for colors in message_body::ComposerHighlightColor::PALETTE.chunks(4) {
         let mut choices = row![].spacing(10);
         for choice in colors {
-            let value = choice.value();
-            let is_selected = selected == Some(value);
+            let light_value = choice.value();
+            let dark_value = dark_highlight_swatch(*choice);
+            let is_selected = selected == Some(light_value);
             choices = choices.push(hint(button(container(space::horizontal()).width(18).height(18)
-                .style(move |_| container::Style { background: Some(rgb(value).into()),
-                    border: Border::default().rounded(3), ..Default::default() }))
+                .style(move |theme: &Theme| {
+                    let bg = theme.palette().background;
+                    let dark = bg.r + bg.g + bg.b < 1.5;
+                    container::Style {
+                        background: Some(rgb(if dark { dark_value } else { light_value }).into()),
+                        border: Border::default().rounded(3),
+                        ..Default::default()
+                    }
+                }))
                 .padding(3).on_press(AppMessage::DraftHighlightSelected(*choice))
                 .style(ui_button(if is_selected { Tone::Selected } else { Tone::Transparent }, Tone::Hover, Tone::Text, 4.0)), choice.to_string()));
         }
@@ -241,24 +315,57 @@ fn highlight_palette(selected: Option<u32>) -> Element<'static, AppMessage> {
     popup(content, 160.0)
 }
 
+fn dialog_input(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: tone(theme, Tone::Canvas).into(),
+        border: Border::default().rounded(4).width(1.0).color(match status {
+            text_input::Status::Focused { .. } => tone(theme, Tone::Accent),
+            _ => tone(theme, Tone::MenuBorder),
+        }),
+        icon: tone(theme, Tone::Secondary),
+        placeholder: tone(theme, Tone::Muted),
+        value: tone(theme, Tone::Text),
+        selection: tone(theme, Tone::SelectedHover),
+    }
+}
+
 fn link_dialog(state: &TeamsApp) -> Element<'_, AppMessage> {
     let valid = !state.link_text.trim().is_empty() && message_body::valid_link(&state.link_url).is_some();
     let mut content = column![
         text(tr("Insert link")).size(18).font(semibold()).style(ui_text(Tone::Text)),
-        text(tr("Text to display")).size(16).style(ui_text(Tone::Text)),
-        text_input(tr("Text to display"), &state.link_text).id("draft-link-text")
-            .on_input(AppMessage::DraftLinkTextChanged).size(16).padding([8, 12]).style(ui_input(true)),
-        text(tr("Address")).size(16).style(ui_text(Tone::Text)),
-        text_input(tr("Link to a file or page"), &state.link_url).id("draft-link-url")
-            .on_input(AppMessage::DraftLinkChanged).on_submit(AppMessage::ApplyDraftLink).size(16).padding([8, 12]).style(ui_input(true)),
-    ].spacing(16);
+        column![
+            text(tr("Text to display")).size(14).style(ui_text(Tone::Text)),
+            text_input(tr("Text to display"), &state.link_text).id("draft-link-text")
+                .on_input(AppMessage::DraftLinkTextChanged).size(15).padding([8, 12]).style(dialog_input),
+        ].spacing(6),
+        column![
+            text(tr("Address")).size(14).style(ui_text(Tone::Text)),
+            text_input(tr("Link to a file or page"), &state.link_url).id("draft-link-url")
+                .on_input(AppMessage::DraftLinkChanged).on_submit(AppMessage::ApplyDraftLink).size(15).padding([8, 12]).style(dialog_input),
+        ].spacing(6),
+    ].spacing(14);
     if !state.link_error.is_empty() { content = content.push(text(&state.link_error).size(13).style(ui_text(Tone::Danger))); }
     content = content.push(row![space::horizontal(),
-        button(text(tr("Cancel")).size(16)).padding([8, 16]).on_press(AppMessage::CloseDraftLink)
-            .style(ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)),
-        button(text(tr("Insert")).size(16)).padding([8, 16]).on_press_maybe(valid.then_some(AppMessage::ApplyDraftLink))
-            .style(ui_button(Tone::Primary, Tone::SelectedHover, Tone::OnPrimary, 4.0)),
-    ].spacing(12).align_y(Alignment::Center));
+        button(text(tr("Cancel")).size(14)).padding([8, 18]).on_press(AppMessage::CloseDraftLink)
+            .style(|theme, status| {
+                let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                style.border = Border::default().rounded(4.0).width(1.0).color(tone(theme, Tone::MenuBorder));
+                style
+            }),
+        button(text(tr("Insert")).size(14)).padding([8, 18]).on_press_maybe(valid.then_some(AppMessage::ApplyDraftLink))
+            .style(|theme: &Theme, status| match status {
+                button::Status::Disabled => {
+                    let dark = theme.palette().background.r + theme.palette().background.g + theme.palette().background.b < 1.5;
+                    button::Style {
+                        background: Some(rgb(if dark { 0x1b1b1b } else { 0xe8e8ec }).into()),
+                        text_color: tone(theme, Tone::Muted),
+                        border: Border::default().rounded(4.0),
+                        ..Default::default()
+                    }
+                }
+                _ => ui_button(Tone::Primary, Tone::SelectedHover, Tone::OnPrimary, 4.0)(theme, status),
+            }),
+    ].spacing(10).align_y(Alignment::Center));
     popup(container(content).padding(8), 364.0)
 }
 

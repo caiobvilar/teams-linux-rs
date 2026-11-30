@@ -269,6 +269,7 @@ struct PreparedCall {
     addresses: Vec<IpAddr>,
     stun_service: Option<String>,
     relay_request: Option<crate::call_relay::RelayRequest>,
+    relay_refresh: Option<std::sync::Arc<dyn Fn() -> Option<crate::call_relay::RelayRequest> + Send + Sync>>,
 }
 type Prep = Pin<Box<dyn Future<Output = Result<PreparedCall, Fault>> + Send>>;
 type AudioFactory =
@@ -316,6 +317,12 @@ impl Client {
                     .native_meeting_transport()
                     .map_err(|_| Fault::Session)?;
                 let relay_request = session.native_relay_request().ok();
+                let refresh_session = session.clone();
+                let relay_refresh: Option<
+                    std::sync::Arc<dyn Fn() -> Option<crate::call_relay::RelayRequest> + Send + Sync>,
+                > = Some(std::sync::Arc::new(move || {
+                    refresh_session.native_relay_request_fresh().ok()
+                }));
                 Ok(PreparedCall {
                     resolved_invitation: Some(resolved),
                     offer_profile: OfferProfile::MacSdes,
@@ -325,6 +332,7 @@ impl Client {
                     addresses: host_addresses()?,
                     stun_service,
                     relay_request,
+                    relay_refresh,
                 })
             })
             .await
@@ -383,7 +391,9 @@ impl Client {
         std::thread::Builder::new()
             .name("teams-native-call".into())
             .spawn(move || {
-                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("teams-call-rt")
                     .enable_all()
                     .build()
                 else {
@@ -613,6 +623,7 @@ async fn drive(
         addresses,
         stun_service,
         relay_request,
+        relay_refresh,
     } = prepared?;
     let link = resolved_invitation.unwrap_or(link);
     let chat_target = link.chat_target();
@@ -621,18 +632,102 @@ async fn drive(
     let offered = if webrtc_requested(&link) {
         #[cfg(feature = "libwebrtc-av")]
         {
-            let request = relay_request.ok_or(Fault::Media)?;
-            let grant = tokio::select! { biased;
-                _ = cancel.changed() => return stopped(&subscription),
-                result = request.fetch() => result.map_err(|_| Fault::Media)?,
+            let relay_error_code = |err: crate::call_relay::RelayError| -> u64 {
+                use crate::call_relay::RelayError;
+                match err {
+                    RelayError::UnsupportedCloud => 1,
+                    RelayError::Credential => 2,
+                    RelayError::Network => 3,
+                    RelayError::TimedOut => 4,
+                    RelayError::TooLarge => 5,
+                    RelayError::InvalidResponse => 6,
+                    RelayError::Expired => 7,
+                    RelayError::Http(code) => 1000 + u64::from(code),
+                }
             };
-            let ice = grant.into_webrtc_server().map_err(|_| Fault::Media)?;
+            let request = match relay_request {
+                Some(request) => request,
+                None => {
+                    crate::live_trace::record("call_webrtc_prepare_fail_v1", 0, 1, 1);
+                    return Err(Fault::Media);
+                }
+            };
+            // Retry once on cold-start transient TRAP errors (and refresh the Skype
+            // token if TRAP rejects a cached token with HTTP 401).
+            let mut grant = None;
+            let mut current_request = request;
+            for attempt in 1usize..=2 {
+                let fetched = tokio::select! { biased;
+                    _ = cancel.changed() => return stopped(&subscription),
+                    result = current_request.clone().fetch() => result,
+                };
+                match fetched {
+                    Ok(ok) => {
+                        grant = Some(ok);
+                        break;
+                    }
+                    Err(err) => {
+                        crate::live_trace::record(
+                            "call_webrtc_prepare_fail_v1",
+                            relay_error_code(err),
+                            2,
+                            attempt,
+                        );
+                        if attempt == 2 {
+                            return Err(Fault::Media);
+                        }
+                        if matches!(err, crate::call_relay::RelayError::Http(401)) {
+                            if let Some(refresh) = relay_refresh.as_ref().map(|f| f.clone()) {
+                                if let Ok(Some(fresh)) = tokio::task::spawn_blocking(move || refresh()).await {
+                                    current_request = fresh;
+                                }
+                            }
+                        }
+                        tokio::select! { biased;
+                            _ = cancel.changed() => return stopped(&subscription),
+                            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                        }
+                    }
+                }
+            }
+            let grant = grant.ok_or(Fault::Media)?;
+            let ice = match grant.into_webrtc_server() {
+                Ok(ice) => ice,
+                Err(err) => {
+                    crate::live_trace::record(
+                        "call_webrtc_prepare_fail_v1",
+                        relay_error_code(err),
+                        3,
+                        1,
+                    );
+                    return Err(Fault::Media);
+                }
+            };
             let gallery = if link.callee().is_none() { 9 } else { 0 };
-            let engine = tokio::select! { biased;
-                _ = cancel.changed() => return stopped(&subscription),
-                result = teams_av::engine::Engine::prepare_layout(vec![ice], 48_000, gallery) => result.map_err(|_| Fault::Media)?,
-            };
-            call_join::PreparedMedia::WebRtc(engine)
+            let mut prepared_engine = None;
+            for attempt in 1usize..=2 {
+                let result = tokio::select! { biased;
+                    _ = cancel.changed() => return stopped(&subscription),
+                    result = teams_av::engine::Engine::prepare_layout(vec![ice.clone()], 48_000, gallery) => result,
+                };
+                match result {
+                    Ok(engine) => {
+                        prepared_engine = Some(engine);
+                        break;
+                    }
+                    Err(_) => {
+                        crate::live_trace::record("call_webrtc_prepare_fail_v1", 0, 4, attempt);
+                        if attempt == 2 {
+                            return Err(Fault::Media);
+                        }
+                        tokio::select! { biased;
+                            _ = cancel.changed() => return stopped(&subscription),
+                            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                        }
+                    }
+                }
+            }
+            call_join::PreparedMedia::WebRtc(prepared_engine.ok_or(Fault::Media)?)
         }
         #[cfg(not(feature = "libwebrtc-av"))]
         unreachable!("libwebrtc is unavailable without the build feature")
@@ -1091,6 +1186,17 @@ fn camera_capabilities_request(mid: &str, sequence: u32) -> serde_json::Value {
 }
 
 #[cfg(feature = "libwebrtc-av")]
+fn share_capabilities_request(mid: &str, sequence: u32, width: u32, height: u32) -> serde_json::Value {
+    let capabilities = serde_json::json!({"maxVideoSendCapabilities":{
+        "max-width":width.clamp(320, 1920),"max-height":height.clamp(240, 1080),"max-fps":15,"max-streams":1,
+        "max-layers":1,"sequence-number":sequence
+    }});
+    serde_json::json!({"applyChannelParameters":{"multiChannelParameter":{
+        "mids":[mid],"mediaParameter":capabilities.to_string()
+    }}})
+}
+
+#[cfg(feature = "libwebrtc-av")]
 fn rtc_camera_needs_request(intent: CameraCommand, applied: bool, started: bool, failed: Option<u64>) -> bool {
     (intent.enabled != applied || (intent.enabled && !started)) && failed != Some(intent.generation)
 }
@@ -1208,6 +1314,8 @@ async fn active(
     let mut rtc_share_job: Option<Request> = None;
     #[allow(unused_mut, unused_variables)]
     let mut rtc_capability_job: Option<Request> = None;
+    #[allow(unused_mut, unused_variables)]
+    let mut rtc_share_capability_job: Option<Request> = None;
     #[cfg(feature = "libwebrtc-av")]
     let rtc_active = waiting.session.webrtc_gate(key).is_some();
     #[cfg(feature = "libwebrtc-av")]
@@ -1230,6 +1338,8 @@ async fn active(
         (false, None::<(u32, u32)>, None::<bool>, false, None::<bool>);
     #[cfg(feature = "libwebrtc-av")]
     let mut share_sequence = 0u32;
+    #[cfg(feature = "libwebrtc-av")]
+    let mut last_share_frame: Option<(crate::call_webrtc::ScreenFrame, tokio::time::Instant)> = None;
     let mut share_tick = tokio::time::interval(Duration::from_millis(66));
     share_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     if camera_commands.borrow().enabled { camera_commands.mark_changed(); }
@@ -1278,8 +1388,9 @@ async fn active(
                 share_failed = share_pump.is_none();
                 updates.send_modify(|state| state.screen_sharing = share_pump.is_some());
             }
-            if !enabled && (share_pump.is_some() || share_posted) {
+            if !enabled && (share_pump.is_some() || share_posted || last_share_frame.is_some() || share_failed) {
                 share_pump = None;
+                last_share_frame = None;
                 if let Some(session) = waiting.session.webrtc_mut(key) { session.stop_share(); }
                 if share_posted { share_want = Some(false); }
                 share_posted = false;
@@ -1291,6 +1402,7 @@ async fn active(
                 if pump.finished() && share_size.is_none() {
                     share_failed = true;
                     share_pump = None;
+                    last_share_frame = None;
                     updates.send_modify(|state| state.screen_sharing = false);
                 } else if let Some(frame) = pump.latest() {
                     let size = (frame.width, frame.height);
@@ -1300,7 +1412,19 @@ async fn active(
                             share_want = Some(true);
                             crate::live_trace::record("call_screen_share", 0, 1, 0);
                         }
-                        session.push_share(frame.buffer);
+                        let copy = frame.clone_buffer();
+                        session.push_share(copy);
+                        last_share_frame = Some((frame, tokio::time::Instant::now()));
+                    }
+                } else if let Some((cached, pushed_at)) = last_share_frame.as_mut() {
+                    // Wayland PipeWire screencast is damage-driven: keep feeding
+                    // the latest picture at 5 fps while static so OpenH264 never
+                    // stalls at 0 fps and always answers PLI/FIR keyframe requests.
+                    if pushed_at.elapsed() >= Duration::from_millis(200) {
+                        if let Some(session) = waiting.session.webrtc_mut(key) {
+                            session.push_share(cached.clone_buffer());
+                            *pushed_at = tokio::time::Instant::now();
+                        }
                     }
                 }
             }
@@ -1496,7 +1620,22 @@ async fn active(
                 if live.is_finished() || live.failure().is_some(){return Err(live.failure().map(audio_fault).unwrap_or(Fault::Audio));}
                 if hub.context().is_none(){return Err(Fault::Transport);}
                 if !waiting.session.media_running(){return Err(Fault::Media);}
-                let level = if microphone.is_muted() { 0 } else { live.microphone_level() };
+                let level = if microphone.is_muted() {
+                    0
+                } else {
+                    #[cfg(feature = "libwebrtc-av")]
+                    {
+                        waiting
+                            .session
+                            .webrtc(key)
+                            .map(|session| session.microphone_level())
+                            .unwrap_or_else(|| live.microphone_level())
+                    }
+                    #[cfg(not(feature = "libwebrtc-av"))]
+                    {
+                        live.microphone_level()
+                    }
+                };
                 let level_changed = updates.borrow().microphone_level != level;
                 if level_changed {
                     updates.send_modify(|state| state.microphone_level = level);
@@ -1571,15 +1710,43 @@ async fn active(
                     if result.is_ok() {
                         share_posted = sending;
                         if share_want == Some(sending) { share_want = None; }
+                        if sending {
+                            if let Some(session) = waiting.session.webrtc_mut(key) {
+                                session.nudge_share_keyframe();
+                                if let Some((cached, pushed_at)) = last_share_frame.as_mut() {
+                                    session.push_share(cached.clone_buffer());
+                                    *pushed_at = tokio::time::Instant::now();
+                                }
+                            }
+                            if let (Some(url), Some(mid), Some((width, height))) = (
+                                waiting.apply_channel_parameters.clone(),
+                                waiting.session.webrtc_mut(key).and_then(|session| session.share_mid()),
+                                share_size,
+                            ) {
+                                let transport = waiting.session.transport().clone();
+                                let payload = share_capabilities_request(&mid, share_sequence, width, height);
+                                rtc_share_capability_job = Some(Box::pin(async move {
+                                    transport.post_json(&url, &payload).await.map(|_| ())
+                                }));
+                            }
+                        }
                     }
                 }
                 #[cfg(not(feature = "libwebrtc-av"))]
                 let _ = result;
             },
+            result=request(&mut rtc_share_capability_job)=>{
+                rtc_share_capability_job=None;
+                crate::live_trace::record("call_webrtc_share_capabilities", 0, usize::from(result.is_ok()), 0);
+            },
             _ = share_tick.tick(), if share_live => {},
             changed = share_commands.changed() => {
                 if changed.is_err() { continue; }
                 let _ = share_commands.borrow_and_update();
+                #[cfg(feature = "libwebrtc-av")]
+                {
+                    share_failed = false;
+                }
             },
             result=request(&mut rtc_capability_job)=>{
                 rtc_capability_job=None;
@@ -2196,8 +2363,12 @@ mod tests {
                                         .unwrap_or(Value::Null);
                                     match url.as_str() {
                                         "/leg" => {
-                                            assert_eq!(body, json!({"callParticipantUpdate":{}}));
-                                            count.fetch_add(1, Ordering::SeqCst);
+                                            if req.method().as_str() == "DELETE" {
+                                                assert_eq!(body["callEnd"]["code"], 0);
+                                            } else {
+                                                assert_eq!(body, json!({"callParticipantUpdate":{}}));
+                                                count.fetch_add(1, Ordering::SeqCst);
+                                            }
                                         }
                                         "/mute" => {
                                             mute_attempts += 1;
@@ -2283,6 +2454,7 @@ mod tests {
                     addresses: vec!["127.0.0.1".parse().unwrap()],
                     stun_service: None,
                     relay_request,
+                    relay_refresh: None,
                 })
             });
             let mut invitation=link();
@@ -2528,6 +2700,7 @@ mod tests {
                     addresses: vec!["127.0.0.1".parse().unwrap()],
                     stun_service: None,
                     relay_request: None,
+                    relay_refresh: None,
                 })
             }),
             Box::new(|| LiveAudio::synthetic().map_err(|_| Fault::Audio)),
@@ -2595,7 +2768,7 @@ mod tests {
                     resolved_invitation: None,
                     offer_profile: OfferProfile::Dtls,
                 route, transport, identity: person, addresses: vec!["127.0.0.1".parse().unwrap()],
-                stun_service: None, relay_request: None,
+                stun_service: None, relay_request: None, relay_refresh: None,
             }) }),
             Box::new(|| LiveAudio::synthetic().map_err(|_| Fault::Audio)),
         ).unwrap();
@@ -2651,6 +2824,7 @@ mod tests {
                     addresses: vec!["127.0.0.1".parse().unwrap()],
                     stun_service: None,
                     relay_request: None,
+                    relay_refresh: None,
                 })
             }),
             Box::new(|| panic!("rejected create must not open audio")),
@@ -2709,6 +2883,7 @@ mod tests {
                     addresses: vec!["127.0.0.1".parse().unwrap()],
                     stun_service: None,
                     relay_request: None,
+                    relay_refresh: None,
                 })
             }),
             Box::new(move || {

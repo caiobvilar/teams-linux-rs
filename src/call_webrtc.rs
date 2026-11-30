@@ -5,7 +5,7 @@ use iced::futures::StreamExt;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -35,6 +35,7 @@ pub(crate) struct Session {
     volume: watch::Sender<u8>,
     manager: JoinHandle<()>,
     healthy: Arc<AtomicBool>,
+    microphone_level: Arc<AtomicU8>,
 }
 
 impl Session {
@@ -75,6 +76,7 @@ impl Session {
         }
         let gate = engine.microphone_gate();
         let mut bridge = PcmBridge::start(gate.clone(), io.microphone, io.speaker);
+        let microphone_level = bridge.microphone_level_handle();
         let mut incoming = engine.take_incoming().ok_or(())?;
         let mut candidates = engine.take_candidates();
         let (volume, mut volume_rx) = watch::channel(100u8);
@@ -143,7 +145,12 @@ impl Session {
             volume,
             manager,
             healthy,
+            microphone_level,
         })
+    }
+
+    pub fn microphone_level(&self) -> u8 {
+        self.microphone_level.load(Ordering::Relaxed)
     }
 
     pub fn microphone_gate(&self) -> MicrophoneGate {
@@ -187,7 +194,38 @@ impl Session {
                 stats.packets.min(usize::MAX as u64) as usize,
                 stats.lost.min(usize::MAX as u64) as usize,
             );
+            crate::live_trace::record(
+                "call_webrtc_audio_tx_v1",
+                stats.bytes_sent,
+                stats.packets_sent.min(usize::MAX as u64) as usize,
+                usize::from(self.gate.enabled()),
+            );
+            crate::live_trace::record(
+                "call_webrtc_mic_post_apm_v1",
+                u64::from(self.microphone_level()),
+                0,
+                0,
+            );
             crate::live_trace::record("call_webrtc_audio_jitter_us_v1", stats.jitter_micros, 0, 0);
+        }
+        if self.engine.sharing() {
+            let sender = self.engine.share_sender();
+            if let Ok(Ok(stats)) =
+                tokio::time::timeout(Duration::from_millis(250), sender.get_stats()).await
+            {
+                let (packets, bytes) = stats.into_iter().fold((0u64, 0u64), |(p, b), stat| match stat {
+                    teams_av::rtc::stats::RtcStats::OutboundRtp(stream) => {
+                        (p.saturating_add(stream.sent.packets_sent), b.saturating_add(stream.sent.bytes_sent))
+                    }
+                    _ => (p, b),
+                });
+                crate::live_trace::record(
+                    "call_webrtc_share_tx_v1",
+                    bytes,
+                    packets.min(usize::MAX as u64) as usize,
+                    0,
+                );
+            }
         }
     }
     pub fn start_camera(&mut self) -> Result<(), ()> {
@@ -237,6 +275,9 @@ impl Session {
     }
     pub fn push_share(&self, buffer: I420Buffer) -> bool {
         self.engine.push_share(buffer)
+    }
+    pub fn nudge_share_keyframe(&self) {
+        let _ = self.engine.nudge_share_keyframe();
     }
     pub fn stop_share(&mut self) {
         let _ = self.engine.stop_share();
@@ -303,6 +344,19 @@ pub(crate) struct ScreenFrame {
     pub width: u32,
     pub height: u32,
     pub buffer: I420Buffer,
+}
+
+impl ScreenFrame {
+    pub(crate) fn clone_buffer(&self) -> I420Buffer {
+        let (sy, su, sv) = self.buffer.strides();
+        let (y, u, v) = self.buffer.data();
+        let mut copy = I420Buffer::with_strides(self.width, self.height, sy, su, sv);
+        let (dy, du, dv) = copy.data_mut();
+        dy[..y.len()].copy_from_slice(y);
+        du[..u.len()].copy_from_slice(u);
+        dv[..v.len()].copy_from_slice(v);
+        copy
+    }
 }
 
 impl ScreenPump {

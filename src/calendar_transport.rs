@@ -14,8 +14,10 @@ fn client() -> Result<&'static reqwest::Client, String> {
     HTTP.get_or_init(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(25))
+            .tcp_keepalive(Duration::from_secs(15))
             .build()
             .map_err(|_| "Não foi possível iniciar a conexão do calendário.".into())
     })
@@ -59,6 +61,7 @@ fn parse_instant_meeting(body: &serde_json::Value, fallback: &str) -> Result<Ins
 
 async fn post_instant_meeting(target: &str, credentials: &CalendarCredentials, subject: &str) -> Result<Vec<u8>, String> {
     let mut response = client()?.post(target)
+        .timeout(Duration::from_secs(40))
         .bearer_auth(&credentials.aad)
         .header("X-Skypetoken", &credentials.skype)
         .header("x-ms-client-type", "desktop")
@@ -66,8 +69,13 @@ async fn post_instant_meeting(target: &str, credentials: &CalendarCredentials, s
         .header("X-Client-UI-Language", "pt-BR")
         .header("Origin", "https://teams.microsoft.com")
         .header("Accept", "application/json")
+        .header("Connection", "close")
         .json(&serde_json::json!({"meetingType":"MeetNow", "isStreamEnabled":false, "subject":subject, "unhideChatThread":true}))
-        .send().await.map_err(|_| "Não foi possível confirmar a criação. A reunião pode ter sido criada; confira suas reuniões antes de tentar novamente.".to_owned())?;
+        .send().await.map_err(|err| {
+            let kind = if err.is_timeout() { 1 } else if err.is_connect() { 2 } else if err.is_request() { 3 } else { 4 };
+            crate::live_trace::record("instant_meeting_send_err", 0, kind, 0);
+            "Não foi possível confirmar a criação. A reunião pode ter sido criada; confira suas reuniões antes de tentar novamente.".to_owned()
+        })?;
     let status = response.status();
     crate::live_trace::record("instant_meeting_create", 0, usize::from(status.as_u16()), 0);
     if !status.is_success() {

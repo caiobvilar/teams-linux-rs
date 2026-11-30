@@ -665,6 +665,97 @@ pub fn create_direct_chat(
     Ok((session, chat))
 }
 
+fn echo_bot_thread_body(owner: &str) -> Result<Value, String> {
+    let owner = crate::avatars::person_id(owner)
+        .ok_or("A identidade da conta atual é inválida.")?;
+    Ok(serde_json::json!({
+        "members": [
+            {"id": format!("8:orgid:{owner}"), "role": "Admin"},
+            {"id": crate::meeting::ECHO_BOT_MRI, "role": "Admin"},
+        ],
+        "properties": {
+            "threadType": "chat",
+            "chatFilesIndexId": "2",
+            "fixedRoster": "true",
+            "uniquerosterthread": "true",
+        },
+    }))
+}
+
+fn parse_echo_bot_thread_location(service_url: &str, location: &str) -> Result<String, String> {
+    let service = validated_chat_service_url(service_url)?;
+    let location = url::Url::parse(location)
+        .map_err(|_| "O serviço de chat retornou um destino inválido.".to_owned())?;
+    if location.scheme() != service.scheme()
+        || location.origin() != service.origin()
+        || !location.username().is_empty()
+        || location.password().is_some()
+    {
+        return Err("O serviço de chat retornou um servidor inesperado.".into());
+    }
+    let decoded_path = urlencoding::decode(location.path())
+        .map_err(|_| "O serviço de chat retornou um caminho inválido.".to_owned())?;
+    let thread_id = decoded_path
+        .strip_prefix("/v1/threads/")
+        .ok_or("O serviço de chat não retornou o identificador da conversa de teste.")?;
+    validated_thread_id(thread_id)
+}
+
+async fn ensure_echo_bot_chat_with<F, Fut>(
+    service_url: &str,
+    owner: &str,
+    post: F,
+) -> Result<String, String>
+where
+    F: FnOnce(String, Value) -> Fut,
+    Fut: Future<Output = Result<ThreadCreateReply, String>>,
+{
+    let body = echo_bot_thread_body(owner)?;
+    let service = validated_chat_service_url(service_url)?;
+    let endpoint = service
+        .join("/v1/threads")
+        .map_err(|_| "Não foi possível preparar a chamada de teste.".to_owned())?
+        .to_string();
+    let reply = post(endpoint, body).await?;
+    if !(200..300).contains(&reply.status) {
+        return Err(format!("O serviço de chat retornou HTTP {}.", reply.status));
+    }
+    let location = reply
+        .location
+        .as_deref()
+        .ok_or("O serviço de chat não identificou a conversa de teste.")?;
+    parse_echo_bot_thread_location(service_url, location)
+}
+
+/// Ensures the 1:1 thread with Microsoft Teams' official Echo Bot (`28:cf28171e-...`)
+/// using the regional ChatService `/v1/threads` endpoint.
+pub fn ensure_echo_bot_chat(
+    session: TeamsSession,
+    owner: &str,
+) -> Result<(TeamsSession, String), String> {
+    let client = session.native_client()?;
+    let service_url = client.chat_service_url();
+    let thread_id = runtime()?.block_on(ensure_echo_bot_chat_with(
+        &service_url,
+        owner,
+        |url, body| async move {
+            let response = client
+                .chat_post(&url, &body)
+                .await
+                .map_err(native_error)?;
+            Ok(ThreadCreateReply {
+                status: response.status().as_u16(),
+                location: response
+                    .headers()
+                    .get("Location")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned),
+            })
+        },
+    ))?;
+    Ok((session, thread_id))
+}
+
 const GROUP_CHAT_MAX_TITLE_CHARS: usize = 100;
 
 fn normalized_group_title(title: &str) -> Result<String, String> {
@@ -939,7 +1030,9 @@ pub fn load_group_members(
     let members = runtime()?.block_on(async {
         let response = client.chat_get(&url).await.map_err(native_error)?;
         let value = response.json::<Value>().await.map_err(native_error)?;
-        parse_chat_members(&value)
+        let mut members = parse_chat_members(&value)?;
+        fill_mention_display_names(&client, &mut members).await;
+        Ok::<_, String>(members)
     })?;
     Ok((session, members))
 }
@@ -1005,13 +1098,7 @@ pub fn load_mention_members(
     session: TeamsSession,
     thread_id: &str,
 ) -> Result<(TeamsSession, Vec<ChatMemberSummary>), String> {
-    let (session, mut members) = load_group_members(session, thread_id)?;
-    if let Ok(client) = session.native_client() {
-        if let Ok(runtime) = runtime() {
-            runtime.block_on(fill_mention_display_names(&client, &mut members));
-        }
-    }
-    Ok((session, members))
+    load_group_members(session, thread_id)
 }
 
 async fn mutate_group_with<F, Fut>(
@@ -1216,7 +1303,7 @@ fn quoted_reply_details(raw: &str) -> Option<(String, String)> {
     (!author.is_empty() && !excerpt.is_empty()).then(|| (author.to_owned(), excerpt))
 }
 
-fn own_message_identity(sender: &str, own: &str) -> bool {
+pub(crate) fn own_message_identity(sender: &str, own: &str) -> bool {
     if let Some((sender, own)) = crate::avatars::person_id(sender).zip(crate::avatars::person_id(own)) {
         return sender == own;
     }
@@ -1713,8 +1800,15 @@ fn load_chat_page_with_updates(
             Some((id, message.sender.clone()))
         })
         .collect::<HashMap<_, _>>();
+    let effective_user_id;
+    let owner_id = if !user_id.trim().is_empty() {
+        user_id
+    } else {
+        effective_user_id = session.account_hint().0;
+        effective_user_id.as_str()
+    };
     let messages: Vec<_> = page.messages.into_iter()
-        .map(|message| message_from_native_with_authors(message, user_id, &known_authors)).collect();
+        .map(|message| message_from_native_with_authors(message, owner_id, &known_authors)).collect();
     let own_count = messages.iter().filter(|message| message.is_mine).count();
     crate::live_trace::record("message_ownership_totals", 0, own_count, messages.len() - own_count);
     Ok((
@@ -3470,6 +3564,38 @@ mod avatar_group_transport_tests {
         let context=crate::quoted_reply::Context{message_id:"1793400000000".into(),sender:"8:orgid:22222222-2222-2222-2222-222222222222".into(),author:"Bruno".into(),timestamp_ms:Some(1793400000000),preview:"Original".into()};
         runtime().unwrap().block_on(post_quote_with_client(&client,"test-chat",&context,&document.to_html(),"mention-key",crate::mentions::outgoing_metadata(&document,"test-chat"))).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn echo_bot_chat_posts_official_bot_mri_and_validates_same_origin_location() {
+        let owner = "11111111-1111-1111-1111-111111111111";
+        let thread = "19:28_cf28171e-fcfd-47e4-a1d6-79460b0b3ca0_11111111-1111-1111-1111-111111111111@unq.gbl.spaces";
+        let service = "https://amer.ng.msg.teams.microsoft.com/v1";
+        let mut posted_body = Value::Null;
+        let id = runtime()
+            .unwrap()
+            .block_on(ensure_echo_bot_chat_with(service, owner, |url, body| {
+                assert_eq!(url, "https://amer.ng.msg.teams.microsoft.com/v1/threads");
+                posted_body = body;
+                async move {
+                    Ok(ThreadCreateReply {
+                        status: 201,
+                        location: Some(format!(
+                            "https://amer.ng.msg.teams.microsoft.com/v1/threads/{}",
+                            urlencoding::encode(thread)
+                        )),
+                    })
+                }
+            }))
+            .unwrap();
+        assert_eq!(id, thread);
+        assert_eq!(posted_body["members"][0]["id"], format!("8:orgid:{owner}"));
+        assert_eq!(posted_body["members"][1]["id"], crate::meeting::ECHO_BOT_MRI);
+        let rejected = parse_echo_bot_thread_location(
+            service,
+            "https://evil.example/v1/threads/19:demo@unq.gbl.spaces",
+        );
+        assert!(rejected.is_err());
     }
 
 }

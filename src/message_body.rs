@@ -249,6 +249,174 @@ pub struct CardFallback {
     pub actions: Vec<CardAction>,
     /// Icon that sits beside the line at `line`.
     pub marks: Vec<CardMark>,
+    /// Structured Adaptive Card 1.x layout tree when parsed from AdaptiveCard JSON.
+    pub adaptive: Option<AdaptiveCardTree>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveCardTree {
+    pub body: Vec<AdaptiveNode>,
+    pub actions: Vec<AdaptiveAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveNode {
+    pub spacing: AdaptiveSpacing,
+    pub separator: bool,
+    pub kind: AdaptiveNodeKind,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AdaptiveSpacing {
+    None,
+    Small,
+    #[default]
+    Default,
+    Medium,
+    Large,
+    ExtraLarge,
+    Padding,
+}
+
+impl AdaptiveSpacing {
+    fn px(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Small => 4.0,
+            Self::Default => 8.0,
+            Self::Medium => 12.0,
+            Self::Large => 16.0,
+            Self::ExtraLarge => 20.0,
+            Self::Padding => 14.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AdaptiveContainerStyle {
+    #[default]
+    Default,
+    Emphasis,
+    Accent,
+    Good,
+    Warning,
+    Attention,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AdaptiveFontSize {
+    Small,
+    #[default]
+    Default,
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AdaptiveFontWeight {
+    Lighter,
+    #[default]
+    Default,
+    Bolder,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AdaptiveTextColor {
+    #[default]
+    Default,
+    Dark,
+    Light,
+    Accent,
+    Good,
+    Warning,
+    Attention,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AdaptiveActionStyle {
+    #[default]
+    Default,
+    Positive,
+    Destructive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveAction {
+    pub label: String,
+    pub url: String,
+    pub style: AdaptiveActionStyle,
+    pub icon: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveTextBlock {
+    pub text: String,
+    pub size: AdaptiveFontSize,
+    pub weight: AdaptiveFontWeight,
+    pub color: AdaptiveTextColor,
+    pub subtle: bool,
+    pub align: CellAlignment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveInline {
+    pub text: String,
+    pub size: AdaptiveFontSize,
+    pub weight: AdaptiveFontWeight,
+    pub color: AdaptiveTextColor,
+    pub subtle: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub underline: bool,
+    pub highlight: bool,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptiveColumnWidth {
+    Stretch,
+    Auto,
+    Weight(u16),
+    Pixels(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveColumn {
+    pub width: AdaptiveColumnWidth,
+    pub style: AdaptiveContainerStyle,
+    pub bleed: bool,
+    pub vertical_align: CellVerticalAlignment,
+    pub items: Vec<AdaptiveNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdaptiveNodeKind {
+    TextBlock(AdaptiveTextBlock),
+    RichTextBlock {
+        align: CellAlignment,
+        inlines: Vec<AdaptiveInline>,
+    },
+    Container {
+        style: AdaptiveContainerStyle,
+        bleed: bool,
+        vertical_align: CellVerticalAlignment,
+        items: Vec<AdaptiveNode>,
+    },
+    ColumnSet {
+        style: AdaptiveContainerStyle,
+        bleed: bool,
+        columns: Vec<AdaptiveColumn>,
+    },
+    FactSet {
+        facts: Vec<CardFact>,
+    },
+    ActionSet {
+        actions: Vec<AdaptiveAction>,
+    },
+    ImageMark {
+        kind: CardMarkKind,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardColumnRow {
@@ -395,7 +563,7 @@ pub struct TableRange {
 pub enum ComposerFontSize { Small, Normal, Large }
 
 impl ComposerFontSize {
-    pub const ALL: [Self; 3] = [Self::Small, Self::Normal, Self::Large];
+    pub const ALL: [Self; 3] = [Self::Large, Self::Normal, Self::Small];
     pub fn percent(self) -> u16 {
         match self { Self::Small => 90, Self::Normal => 100, Self::Large => 125 }
     }
@@ -2161,13 +2329,18 @@ fn parse_card_json(text: &str) -> Option<serde_json::Value> {
         .trim();
     let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
     for _ in 0..3 {
-        let Some(inner) = value.get("content").and_then(serde_json::Value::as_str) else {
-            break;
-        };
-        let Some(nested) = serde_json::from_str(inner).ok() else {
-            break;
-        };
-        value = nested;
+        match value.get("content") {
+            Some(serde_json::Value::String(inner)) => {
+                let Some(nested) = serde_json::from_str(inner).ok() else {
+                    break;
+                };
+                value = nested;
+            }
+            Some(serde_json::Value::Object(_)) => {
+                value = value.get("content").cloned().unwrap();
+            }
+            _ => break,
+        }
     }
     value.is_object().then_some(value)
 }
@@ -2202,6 +2375,11 @@ fn card_from_json(value: &serde_json::Value, kind: &str) -> CardFallback {
             CardLineStyle::default(),
         );
     }
+    let adaptive = if kind == "Cartão adaptável" {
+        parse_adaptive_card(value)
+    } else {
+        None
+    };
     CardFallback {
         kind: kind.to_owned(),
         title,
@@ -2212,7 +2390,411 @@ fn card_from_json(value: &serde_json::Value, kind: &str) -> CardFallback {
         action,
         actions,
         marks,
+        adaptive,
     }
+}
+
+fn parse_adaptive_spacing(value: &serde_json::Value) -> AdaptiveSpacing {
+    match card_string(value, &["spacing"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("none") => AdaptiveSpacing::None,
+        Some("small") => AdaptiveSpacing::Small,
+        Some("medium") => AdaptiveSpacing::Medium,
+        Some("large") => AdaptiveSpacing::Large,
+        Some("extralarge") => AdaptiveSpacing::ExtraLarge,
+        Some("padding") => AdaptiveSpacing::Padding,
+        _ => AdaptiveSpacing::Default,
+    }
+}
+
+fn parse_adaptive_container_style(value: &serde_json::Value) -> AdaptiveContainerStyle {
+    match card_string(value, &["style"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("emphasis") => AdaptiveContainerStyle::Emphasis,
+        Some("accent") => AdaptiveContainerStyle::Accent,
+        Some("good") => AdaptiveContainerStyle::Good,
+        Some("warning") => AdaptiveContainerStyle::Warning,
+        Some("attention") => AdaptiveContainerStyle::Attention,
+        _ => AdaptiveContainerStyle::Default,
+    }
+}
+
+fn parse_adaptive_font_size(value: &serde_json::Value) -> AdaptiveFontSize {
+    match card_string(value, &["size"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("small") => AdaptiveFontSize::Small,
+        Some("medium") => AdaptiveFontSize::Medium,
+        Some("large") => AdaptiveFontSize::Large,
+        Some("extralarge") => AdaptiveFontSize::ExtraLarge,
+        _ => AdaptiveFontSize::Default,
+    }
+}
+
+fn parse_adaptive_font_weight(value: &serde_json::Value) -> AdaptiveFontWeight {
+    match card_string(value, &["weight"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("lighter") => AdaptiveFontWeight::Lighter,
+        Some("bolder") => AdaptiveFontWeight::Bolder,
+        _ => AdaptiveFontWeight::Default,
+    }
+}
+
+fn parse_adaptive_text_color(value: &serde_json::Value) -> AdaptiveTextColor {
+    match card_string(value, &["color"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("dark") => AdaptiveTextColor::Dark,
+        Some("light") => AdaptiveTextColor::Light,
+        Some("accent") => AdaptiveTextColor::Accent,
+        Some("good") => AdaptiveTextColor::Good,
+        Some("warning") => AdaptiveTextColor::Warning,
+        Some("attention") => AdaptiveTextColor::Attention,
+        _ => AdaptiveTextColor::Default,
+    }
+}
+
+fn parse_adaptive_alignment(value: &serde_json::Value) -> CellAlignment {
+    match card_string(value, &["horizontalAlignment"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("center") => CellAlignment::Center,
+        Some("right") => CellAlignment::End,
+        _ => CellAlignment::Start,
+    }
+}
+
+fn parse_adaptive_vertical_alignment(value: &serde_json::Value) -> CellVerticalAlignment {
+    match card_string(value, &["verticalContentAlignment"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("center") => CellVerticalAlignment::Center,
+        Some("bottom") => CellVerticalAlignment::Bottom,
+        _ => CellVerticalAlignment::Top,
+    }
+}
+
+fn parse_adaptive_column_width(value: &serde_json::Value) -> Option<AdaptiveColumnWidth> {
+    match value.get("width")? {
+        serde_json::Value::Number(num) => num
+            .as_u64()
+            .filter(|&w| w > 0)
+            .map(|w| AdaptiveColumnWidth::Weight(w.min(100) as u16)),
+        serde_json::Value::String(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed == "auto" {
+                Some(AdaptiveColumnWidth::Auto)
+            } else if trimmed == "stretch" {
+                Some(AdaptiveColumnWidth::Stretch)
+            } else if let Some(px) = trimmed.strip_suffix("px") {
+                px.trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| AdaptiveColumnWidth::Pixels(v.round().clamp(8.0, 480.0) as u16))
+            } else if let Ok(weight) = trimmed.parse::<u16>() {
+                (weight > 0).then_some(AdaptiveColumnWidth::Weight(weight.min(100)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_adaptive_action(value: &serde_json::Value) -> Option<AdaptiveAction> {
+    let style = match card_string(value, &["style"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("positive") => AdaptiveActionStyle::Positive,
+        Some("destructive") => AdaptiveActionStyle::Destructive,
+        _ => AdaptiveActionStyle::Default,
+    };
+    let icon = card_string(value, &["iconUrl"]).is_some();
+    if let Some(open) = parse_card_action(value) {
+        return Some(AdaptiveAction {
+            label: open.label,
+            url: open.url,
+            style,
+            icon,
+        });
+    }
+    let label = card_string(value, &["title", "name", "text"]).and_then(card_text)?;
+    Some(AdaptiveAction {
+        label,
+        url: String::new(),
+        style,
+        icon,
+    })
+}
+
+fn parse_adaptive_actions(value: Option<&serde_json::Value>) -> Vec<AdaptiveAction> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(8)
+        .filter_map(parse_adaptive_action)
+        .collect()
+}
+
+fn parse_adaptive_node(
+    value: &serde_json::Value,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<AdaptiveNode> {
+    const MAX_ADAPTIVE_DEPTH: usize = 16;
+    if depth > MAX_ADAPTIVE_DEPTH || *budget == 0 {
+        return None;
+    }
+    let object = value.as_object()?;
+    if value.get("isVisible").and_then(serde_json::Value::as_bool) == Some(false) {
+        return None;
+    }
+    let kind_name = card_string(value, &["type"])?.to_ascii_lowercase();
+    let spacing = parse_adaptive_spacing(value);
+    let separator = value
+        .get("separator")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    *budget = budget.saturating_sub(1);
+
+    let kind = match kind_name.as_str() {
+        "textblock" => {
+            let text = card_string(value, &["text"]).and_then(card_text)?;
+            AdaptiveNodeKind::TextBlock(AdaptiveTextBlock {
+                text,
+                size: parse_adaptive_font_size(value),
+                weight: parse_adaptive_font_weight(value),
+                color: parse_adaptive_text_color(value),
+                subtle: value
+                    .get("isSubtle")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                align: parse_adaptive_alignment(value),
+            })
+        }
+        "richtextblock" => {
+            let inlines = object
+                .get("inlines")
+                .and_then(serde_json::Value::as_array)?
+                .iter()
+                .take(64)
+                .filter_map(|inline| match inline {
+                    serde_json::Value::String(raw) => {
+                        let text = card_text(raw)?;
+                        Some(AdaptiveInline {
+                            text,
+                            size: AdaptiveFontSize::Default,
+                            weight: AdaptiveFontWeight::Default,
+                            color: AdaptiveTextColor::Default,
+                            subtle: false,
+                            italic: false,
+                            strike: false,
+                            underline: false,
+                            highlight: false,
+                            url: None,
+                        })
+                    }
+                    serde_json::Value::Object(_) => {
+                        let text = card_string(inline, &["text"]).and_then(card_text)?;
+                        let url = inline
+                            .get("selectAction")
+                            .and_then(parse_card_action)
+                            .map(|action| action.url);
+                        Some(AdaptiveInline {
+                            text,
+                            size: parse_adaptive_font_size(inline),
+                            weight: parse_adaptive_font_weight(inline),
+                            color: parse_adaptive_text_color(inline),
+                            subtle: inline
+                                .get("isSubtle")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            italic: inline
+                                .get("italic")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            strike: inline
+                                .get("strikethrough")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            underline: inline
+                                .get("underline")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            highlight: inline
+                                .get("highlight")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            url,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if inlines.is_empty() {
+                return None;
+            }
+            AdaptiveNodeKind::RichTextBlock {
+                align: parse_adaptive_alignment(value),
+                inlines,
+            }
+        }
+        "container" => {
+            let items = object
+                .get("items")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(64)
+                .filter_map(|item| parse_adaptive_node(item, depth + 1, budget))
+                .collect::<Vec<_>>();
+            if items.is_empty() {
+                return None;
+            }
+            AdaptiveNodeKind::Container {
+                style: parse_adaptive_container_style(value),
+                bleed: value
+                    .get("bleed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                vertical_align: parse_adaptive_vertical_alignment(value),
+                items,
+            }
+        }
+        "columnset" => {
+            let columns = object
+                .get("columns")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(12)
+                .filter_map(|column| {
+                    if column.get("isVisible").and_then(serde_json::Value::as_bool) == Some(false) {
+                        return None;
+                    }
+                    let items = column
+                        .get("items")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .take(32)
+                        .filter_map(|item| parse_adaptive_node(item, depth + 1, budget))
+                        .collect::<Vec<_>>();
+                    if items.is_empty() {
+                        return None;
+                    }
+                    let explicit_width = parse_adaptive_column_width(column);
+                    let only_mark = items.len() == 1
+                        && matches!(items[0].kind, AdaptiveNodeKind::ImageMark { .. });
+                    let only_pipe = items.len() == 1
+                        && matches!(
+                            &items[0].kind,
+                            AdaptiveNodeKind::TextBlock(tb)
+                                if matches!(tb.text.trim(), "|" | "│" | "¦")
+                        );
+                    let width = explicit_width.unwrap_or(if only_mark || only_pipe {
+                        AdaptiveColumnWidth::Auto
+                    } else {
+                        AdaptiveColumnWidth::Stretch
+                    });
+                    Some(AdaptiveColumn {
+                        width,
+                        style: parse_adaptive_container_style(column),
+                        bleed: column
+                            .get("bleed")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                        vertical_align: parse_adaptive_vertical_alignment(column),
+                        items,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if columns.is_empty() {
+                return None;
+            }
+            AdaptiveNodeKind::ColumnSet {
+                style: parse_adaptive_container_style(value),
+                bleed: value
+                    .get("bleed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                columns,
+            }
+        }
+        "factset" => {
+            let facts = object
+                .get("facts")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(48)
+                .filter_map(|fact| {
+                    Some(CardFact {
+                        title: card_string(fact, &["title"]).and_then(card_text)?,
+                        value: card_string(fact, &["value"]).and_then(card_text)?,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if facts.is_empty() {
+                return None;
+            }
+            AdaptiveNodeKind::FactSet { facts }
+        }
+        "actionset" => {
+            let actions = parse_adaptive_actions(object.get("actions"));
+            if actions.is_empty() {
+                return None;
+            }
+            AdaptiveNodeKind::ActionSet { actions }
+        }
+        "image" => {
+            let hint = format!(
+                "{} {}",
+                card_string(value, &["altText", "alt"]).unwrap_or(""),
+                card_string(value, &["url"]).unwrap_or("")
+            );
+            AdaptiveNodeKind::ImageMark {
+                kind: mark_kind(&hint),
+            }
+        }
+        _ => return None,
+    };
+
+    Some(AdaptiveNode {
+        spacing,
+        separator,
+        kind,
+    })
+}
+
+fn parse_adaptive_card(value: &serde_json::Value) -> Option<AdaptiveCardTree> {
+    let mut budget = 256usize;
+    let body = value
+        .get("body")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(64)
+        .filter_map(|item| parse_adaptive_node(item, 0, &mut budget))
+        .collect::<Vec<_>>();
+    let actions = parse_adaptive_actions(value.get("actions"));
+    if body.is_empty() && actions.is_empty() {
+        return None;
+    }
+    Some(AdaptiveCardTree { body, actions })
 }
 
 fn parse_raw_card(text: &str) -> Option<CardFallback> {
@@ -2233,7 +2815,7 @@ fn push_card_line(
     value: &str,
     style: CardLineStyle,
 ) {
-    const MAX_CARD_LINES: usize = 24;
+    const MAX_CARD_LINES: usize = 128;
     let Some(value) = card_text(value) else {
         return;
     };
@@ -2351,7 +2933,7 @@ fn collect_column_set(
             pending_mark = own_mark;
         }
     }
-    if ranges.len() >= 2 && column_rows.len() < 12 {
+    if ranges.len() >= 2 && column_rows.len() < 32 {
         column_rows.push(CardColumnRow { columns: ranges });
     }
 }
@@ -2368,7 +2950,7 @@ fn collect_card_content(
     depth: usize,
     in_action_list: bool,
 ) {
-    if depth > 16 || lines.len() >= 24 {
+    if depth > 16 || lines.len() >= 128 {
         return;
     }
     match value {
@@ -2777,6 +3359,7 @@ fn parse_card_attachment(element: ElementRef<'_>) -> Option<CardFallback> {
                 action: None,
                 actions: Vec::new(),
                 marks: Vec::new(),
+                adaptive: None,
             }
         });
 
@@ -5819,8 +6402,562 @@ fn render_card_line(
 }
 
 fn text_card_width(card: &CardFallback) -> Option<f32> {
-    (card.kind == "Cartão adaptável" && card.column_rows.is_empty() && card.fact_sets.is_empty()
-        && !card.marks.iter().any(|mark| mark.kind == CardMarkKind::Brand)).then_some(540.0)
+    if card.kind != "Cartão adaptável" {
+        return None;
+    }
+    if card.adaptive.is_some() {
+        return Some(540.0);
+    }
+    (card.column_rows.is_empty()
+        && card.fact_sets.is_empty()
+        && !card.marks.iter().any(|mark| mark.kind == CardMarkKind::Brand))
+    .then_some(540.0)
+}
+
+fn adaptive_is_dark(theme: &Theme) -> bool {
+    luminance(tone(theme, Tone::Card)) < 0.25
+}
+
+fn adaptive_container_colors(
+    style: AdaptiveContainerStyle,
+    dark: bool,
+) -> Option<(iced::Color, Option<iced::Color>)> {
+    use crate::appearance::rgb;
+    match (style, dark) {
+        (AdaptiveContainerStyle::Default, _) => None,
+        (AdaptiveContainerStyle::Accent, true) => Some((rgb(0x071c3a), None)),
+        (AdaptiveContainerStyle::Accent, false) => Some((rgb(0xe8f1fb), None)),
+        (AdaptiveContainerStyle::Attention, true) => Some((rgb(0x541319), Some(rgb(0x7a222b)))),
+        (AdaptiveContainerStyle::Attention, false) => Some((rgb(0xfde7e9), Some(rgb(0xf1b2b8)))),
+        (AdaptiveContainerStyle::Warning, true) => Some((rgb(0x433519), Some(rgb(0x6e5624)))),
+        (AdaptiveContainerStyle::Warning, false) => Some((rgb(0xfff4ce), Some(rgb(0xe1c571)))),
+        (AdaptiveContainerStyle::Good, true) => Some((rgb(0x14351c), Some(rgb(0x235a30)))),
+        (AdaptiveContainerStyle::Good, false) => Some((rgb(0xdff6dd), Some(rgb(0x9fd89f)))),
+        (AdaptiveContainerStyle::Emphasis, true) => Some((rgb(0x333333), None)),
+        (AdaptiveContainerStyle::Emphasis, false) => Some((rgb(0xf3f2f1), None)),
+    }
+}
+
+fn adaptive_text_color_hex(color: AdaptiveTextColor, subtle: bool, dark: bool) -> u32 {
+    match (color, subtle, dark) {
+        (AdaptiveTextColor::Default, false, true) => 0xffffff,
+        (AdaptiveTextColor::Default, true, true) => 0xa6a6a6,
+        (AdaptiveTextColor::Default, false, false) => 0x242424,
+        (AdaptiveTextColor::Default, true, false) => 0x616161,
+        (AdaptiveTextColor::Accent, false, true) => 0x6aa9ff,
+        (AdaptiveTextColor::Accent, true, true) => 0x689be3,
+        (AdaptiveTextColor::Accent, false, false) => 0x005a9e,
+        (AdaptiveTextColor::Accent, true, false) => 0x2b78b8,
+        (AdaptiveTextColor::Good, false, true) => 0x58c56b,
+        (AdaptiveTextColor::Good, true, true) => 0x54b866,
+        (AdaptiveTextColor::Good, false, false) => 0x107c10,
+        (AdaptiveTextColor::Good, true, false) => 0x2f8a2f,
+        (AdaptiveTextColor::Attention, false, true) => 0xf37c7c,
+        (AdaptiveTextColor::Attention, true, true) => 0xeb7c7c,
+        (AdaptiveTextColor::Attention, false, false) => 0xc4314b,
+        (AdaptiveTextColor::Attention, true, false) => 0xb34558,
+        (AdaptiveTextColor::Warning, false, true) => 0xf2c94c,
+        (AdaptiveTextColor::Warning, true, true) => 0xd9b852,
+        (AdaptiveTextColor::Warning, false, false) => 0x8a5b00,
+        (AdaptiveTextColor::Warning, true, false) => 0x996d1a,
+        (AdaptiveTextColor::Light, false, true) => 0xffffff,
+        (AdaptiveTextColor::Light, true, true) => 0xc8c8c8,
+        (AdaptiveTextColor::Light, _, false) => 0x616161,
+        (AdaptiveTextColor::Dark, false, true) => 0xd6d6d6,
+        (AdaptiveTextColor::Dark, true, true) => 0xa6a6a6,
+        (AdaptiveTextColor::Dark, false, false) => 0x242424,
+        (AdaptiveTextColor::Dark, true, false) => 0x616161,
+    }
+}
+
+fn adaptive_font_size_px(size: AdaptiveFontSize, base: f32) -> f32 {
+    let scale = (base / 14.0).clamp(0.85, 1.35);
+    let nominal = match size {
+        AdaptiveFontSize::Small => 11.5,
+        AdaptiveFontSize::Default => 13.5,
+        AdaptiveFontSize::Medium => 15.5,
+        AdaptiveFontSize::Large => 18.5,
+        AdaptiveFontSize::ExtraLarge => 23.0,
+    };
+    nominal * scale
+}
+
+fn adaptive_divider(dark: bool) -> Element<'static, AppMessage> {
+    let line_color = if dark {
+        iced::Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+    } else {
+        iced::Color::from_rgba(0.0, 0.0, 0.0, 0.11)
+    };
+    container(space::horizontal())
+        .width(Fill)
+        .height(1.0)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(line_color)),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn render_adaptive_action_button(
+    action: &AdaptiveAction,
+    theme: &Theme,
+) -> Element<'static, AppMessage> {
+    let dark = adaptive_is_dark(theme);
+    let mut raw_label = action.label.clone();
+    if (action.icon || raw_label.eq_ignore_ascii_case("notify")) && !raw_label.contains('🔔') {
+        raw_label = format!("🔔 {raw_label}");
+    }
+    let text_color = match action.style {
+        AdaptiveActionStyle::Positive | AdaptiveActionStyle::Destructive => {
+            tone(theme, Tone::OnPrimary)
+        }
+        AdaptiveActionStyle::Default => tone(theme, Tone::Text),
+    };
+    let spans: Vec<Span<'static, ()>> = typography::emoji_segments(&raw_label)
+        .map(|(segment, is_emoji)| {
+            Span::new(segment.to_owned())
+                .font(if is_emoji {
+                    typography::EMOJI
+                } else {
+                    typography::semibold()
+                })
+                .size(12.5)
+                .color(text_color)
+        })
+        .collect();
+    let label = rich_text(spans).size(12.5).wrapping(Wrapping::None);
+    let action_url = valid_link(&action.url);
+    let style_kind = action.style;
+    let btn_style = move |theme: &Theme, status: iced::widget::button::Status| match style_kind {
+        AdaptiveActionStyle::Positive => {
+            crate::appearance::ui_button(Tone::Primary, Tone::Accent, Tone::OnPrimary, 4.0)(
+                theme, status,
+            )
+        }
+        AdaptiveActionStyle::Destructive => {
+            crate::appearance::ui_button(Tone::Danger, Tone::Danger, Tone::OnPrimary, 4.0)(
+                theme, status,
+            )
+        }
+        AdaptiveActionStyle::Default => {
+            let mut s =
+                crate::appearance::ui_button(Tone::Card, Tone::Hover, Tone::Text, 4.0)(
+                    theme, status,
+                );
+            s.border = Border::default()
+                .rounded(4.0)
+                .width(1.0)
+                .color(if dark {
+                    crate::appearance::rgb(0x666666)
+                } else {
+                    crate::appearance::rgb(0xc8c6c4)
+                });
+            s
+        }
+    };
+    if let Some(url) = action_url {
+        button(label)
+            .padding([7, 14])
+            .on_press(AppMessage::OpenMessageLink(url))
+            .style(btn_style)
+            .into()
+    } else {
+        button(label).padding([7, 14]).style(btn_style).into()
+    }
+}
+
+fn render_adaptive_actions_row(
+    actions: &[AdaptiveAction],
+    theme: &Theme,
+) -> Element<'static, AppMessage> {
+    let mut bar = row![].spacing(8).align_y(iced::Alignment::Center);
+    for action in actions.iter().take(8) {
+        bar = bar.push(render_adaptive_action_button(action, theme));
+    }
+    bar.width(Fill).into()
+}
+
+fn render_adaptive_nodes(
+    nodes: &[AdaptiveNode],
+    prefs: &Preferences,
+    theme: &Theme,
+    mine: bool,
+    surface: iced::Color,
+    base_size: f32,
+    top_level: bool,
+) -> Element<'static, AppMessage> {
+    let dark = adaptive_is_dark(theme);
+    let mut stack = column![].width(Fill);
+    for (index, node) in nodes.iter().enumerate() {
+        let is_bleed = top_level
+            && match &node.kind {
+                AdaptiveNodeKind::Container { style, bleed, .. }
+                | AdaptiveNodeKind::ColumnSet { style, bleed, .. } => {
+                    *bleed && *style != AdaptiveContainerStyle::Default
+                }
+                _ => false,
+            };
+        if index > 0 {
+            let gap = node.spacing.px();
+            if node.separator {
+                let half = (gap * 0.6).max(6.0);
+                stack = stack.push(space::vertical().height(half));
+                let div = adaptive_divider(dark);
+                stack = stack.push(if top_level {
+                    container(div).width(Fill).padding([0, 16]).into()
+                } else {
+                    div
+                });
+                stack = stack.push(space::vertical().height(half));
+            } else if gap > 0.0 {
+                stack = stack.push(space::vertical().height(gap));
+            }
+        } else if top_level && !is_bleed {
+            stack = stack.push(space::vertical().height(14.0));
+        }
+
+        let rendered = render_adaptive_node(node, prefs, theme, mine, surface, base_size, top_level);
+        if top_level && !is_bleed {
+            stack = stack.push(container(rendered).width(Fill).padding([0, 16]));
+        } else {
+            stack = stack.push(rendered);
+        }
+    }
+    stack.into()
+}
+
+fn render_adaptive_node(
+    node: &AdaptiveNode,
+    prefs: &Preferences,
+    theme: &Theme,
+    mine: bool,
+    surface: iced::Color,
+    base_size: f32,
+    top_level: bool,
+) -> Element<'static, AppMessage> {
+    let dark = adaptive_is_dark(theme);
+    match &node.kind {
+        AdaptiveNodeKind::TextBlock(tb) => {
+            let size = adaptive_font_size_px(tb.size, base_size);
+            let color_hex = adaptive_text_color_hex(tb.color, tb.subtle, dark);
+            let bold = tb.weight == AdaptiveFontWeight::Bolder;
+            let mut runs = card_markdown_runs(&tb.text);
+            if runs.is_empty() {
+                runs.push(Run {
+                    text: tb.text.clone(),
+                    style: Style::default(),
+                });
+            }
+            for run in &mut runs {
+                if bold {
+                    run.style.bold = true;
+                }
+                if run.style.color.is_none() && run.style.link.is_none() {
+                    run.style.color = Some(color_hex);
+                }
+            }
+            let rendered = render_runs(
+                &runs,
+                size,
+                prefs,
+                theme,
+                mine,
+                false,
+                false,
+                Some(surface),
+                Some(tb.align),
+                None,
+                0,
+            );
+            if is_status_pill(&tb.text) {
+                container(rendered)
+                    .padding([2, 8])
+                    .style(ui_surface(Tone::Hover, false, 10.0))
+                    .into()
+            } else {
+                rendered
+            }
+        }
+        AdaptiveNodeKind::RichTextBlock { align, inlines } => {
+            let default_size = adaptive_font_size_px(AdaptiveFontSize::Default, base_size);
+            let mut runs = Vec::with_capacity(inlines.len());
+            for inline in inlines {
+                let inline_size = adaptive_font_size_px(inline.size, base_size);
+                let size_pct = ((inline_size / default_size) * 100.0).round().clamp(70.0, 220.0) as u16;
+                let color_hex = adaptive_text_color_hex(inline.color, inline.subtle, dark);
+                runs.push(Run {
+                    text: inline.text.clone(),
+                    style: Style {
+                        bold: inline.weight == AdaptiveFontWeight::Bolder,
+                        italic: inline.italic,
+                        underline: inline.underline,
+                        strike: inline.strike,
+                        link: inline.url.clone(),
+                        color: if inline.url.is_some() { None } else { Some(color_hex) },
+                        background: inline.highlight.then_some(if dark { 0x5c4d1a } else { 0xfff1a8 }),
+                        size: size_pct,
+                        ..Style::default()
+                    },
+                });
+            }
+            render_runs(
+                &runs,
+                default_size,
+                prefs,
+                theme,
+                mine,
+                false,
+                false,
+                Some(surface),
+                Some(*align),
+                None,
+                0,
+            )
+        }
+        AdaptiveNodeKind::Container {
+            style,
+            bleed,
+            vertical_align,
+            items,
+        } => {
+            let styled = adaptive_container_colors(*style, dark);
+            let inner_surface = styled.map(|(bg, _)| bg).unwrap_or(surface);
+            let inner = render_adaptive_nodes(items, prefs, theme, mine, inner_surface, base_size, false);
+            if let Some((bg, border_color)) = styled {
+                let full_bleed = top_level && *bleed;
+                let pad = if full_bleed { [12, 16] } else { [10, 14] };
+                let radius = if full_bleed { 0.0 } else { 4.0 };
+                container(inner)
+                    .width(Fill)
+                    .padding(pad)
+                    .align_y(vertical_align.iced())
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg)),
+                        border: match border_color {
+                            Some(bc) => Border::default().rounded(radius).width(1.0).color(bc),
+                            None => Border::default().rounded(radius),
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+            } else {
+                container(inner)
+                    .width(Fill)
+                    .align_y(vertical_align.iced())
+                    .into()
+            }
+        }
+        AdaptiveNodeKind::ColumnSet {
+            style,
+            bleed,
+            columns,
+        } => {
+            let styled = adaptive_container_colors(*style, dark);
+            let inner_surface = styled.map(|(bg, _)| bg).unwrap_or(surface);
+            let mut row_widget = row![].spacing(12).width(Fill);
+            for col in columns {
+                let col_styled = adaptive_container_colors(col.style, dark);
+                let col_surface = col_styled.map(|(bg, _)| bg).unwrap_or(inner_surface);
+                let col_body = render_adaptive_nodes(
+                    &col.items,
+                    prefs,
+                    theme,
+                    mine,
+                    col_surface,
+                    base_size,
+                    false,
+                );
+                let col_width = match col.width {
+                    AdaptiveColumnWidth::Stretch => iced::Length::FillPortion(1),
+                    AdaptiveColumnWidth::Weight(w) => iced::Length::FillPortion(w.max(1)),
+                    AdaptiveColumnWidth::Auto => iced::Length::Shrink,
+                    AdaptiveColumnWidth::Pixels(px) => iced::Length::Fixed(f32::from(px)),
+                };
+                let mut cell = container(col_body)
+                    .width(col_width)
+                    .align_y(col.vertical_align.iced());
+                if let Some((bg, border_color)) = col_styled {
+                    cell = cell.padding([8, 10]).style(move |_| container::Style {
+                        background: Some(Background::Color(bg)),
+                        border: match border_color {
+                            Some(bc) => Border::default().rounded(4.0).width(1.0).color(bc),
+                            None => Border::default().rounded(4.0),
+                        },
+                        ..Default::default()
+                    });
+                }
+                row_widget = row_widget.push(cell);
+            }
+            if let Some((bg, border_color)) = styled {
+                let full_bleed = top_level && *bleed;
+                let pad = if full_bleed { [12, 16] } else { [10, 14] };
+                let radius = if full_bleed { 0.0 } else { 4.0 };
+                container(row_widget)
+                    .width(Fill)
+                    .padding(pad)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg)),
+                        border: match border_color {
+                            Some(bc) => Border::default().rounded(radius).width(1.0).color(bc),
+                            None => Border::default().rounded(radius),
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+            } else {
+                row_widget.into()
+            }
+        }
+        AdaptiveNodeKind::FactSet { facts } => {
+            let fact_size = adaptive_font_size_px(AdaptiveFontSize::Default, base_size) - 0.5;
+            let text_hex = adaptive_text_color_hex(AdaptiveTextColor::Default, false, dark);
+            let mut list = column![].spacing(8).width(Fill);
+            for fact in facts {
+                let mut title_runs = card_markdown_runs(&fact.title);
+                if title_runs.is_empty() {
+                    title_runs.push(Run {
+                        text: fact.title.clone(),
+                        style: Style::default(),
+                    });
+                }
+                for run in &mut title_runs {
+                    run.style.bold = true;
+                    if run.style.color.is_none() && run.style.link.is_none() {
+                        run.style.color = Some(text_hex);
+                    }
+                }
+                let mut value_runs = card_markdown_runs(&fact.value);
+                if value_runs.is_empty() {
+                    value_runs.push(Run {
+                        text: fact.value.clone(),
+                        style: Style::default(),
+                    });
+                }
+                for run in &mut value_runs {
+                    if run.style.color.is_none() && run.style.link.is_none() {
+                        run.style.color = Some(text_hex);
+                    }
+                }
+                let title_el = render_runs(
+                    &title_runs,
+                    fact_size,
+                    prefs,
+                    theme,
+                    mine,
+                    false,
+                    false,
+                    Some(surface),
+                    None,
+                    None,
+                    0,
+                );
+                let value_el = render_runs(
+                    &value_runs,
+                    fact_size,
+                    prefs,
+                    theme,
+                    mine,
+                    false,
+                    false,
+                    Some(surface),
+                    None,
+                    None,
+                    0,
+                );
+                list = list.push(
+                    row![
+                        container(title_el).width(iced::Length::FillPortion(36)),
+                        container(value_el).width(iced::Length::FillPortion(64)),
+                    ]
+                    .spacing(12)
+                    .align_y(iced::Alignment::Start)
+                    .width(Fill),
+                );
+            }
+            list.into()
+        }
+        AdaptiveNodeKind::ActionSet { actions } => render_adaptive_actions_row(actions, theme),
+        AdaptiveNodeKind::ImageMark { kind } => card_mark_view(*kind),
+    }
+}
+
+fn render_adaptive_card(
+    card: &CardFallback,
+    tree: &AdaptiveCardTree,
+    prefs: &Preferences,
+    theme: &Theme,
+    mine: bool,
+) -> Element<'static, AppMessage> {
+    let base_size = f32::from(prefs.message_size);
+    let surface = tone(theme, if mine { Tone::Outgoing } else { Tone::Card });
+    let mut stack = column![].width(Fill);
+    if let Some(title) = &card.title {
+        let first_text = tree.body.first().and_then(|node| match &node.kind {
+            AdaptiveNodeKind::TextBlock(tb) => Some(tb.text.as_str()),
+            _ => None,
+        });
+        if first_text != Some(title.as_str()) {
+            stack = stack.push(
+                container(
+                    text(title.clone())
+                        .size(adaptive_font_size_px(AdaptiveFontSize::Medium, base_size))
+                        .font(typography::semibold())
+                        .style(ui_text(Tone::Text)),
+                )
+                .width(Fill)
+                .padding(iced::Padding {
+                    top: 14.0,
+                    left: 16.0,
+                    right: 16.0,
+                    bottom: 0.0,
+                }),
+            );
+        }
+    }
+    if !tree.body.is_empty() {
+        stack = stack.push(render_adaptive_nodes(
+            &tree.body, prefs, theme, mine, surface, base_size, true,
+        ));
+    }
+    if !tree.actions.is_empty() {
+        stack = stack.push(
+            container(render_adaptive_actions_row(&tree.actions, theme))
+                .width(Fill)
+                .padding(iced::Padding {
+                    top: 12.0,
+                    left: 16.0,
+                    right: 16.0,
+                    bottom: 0.0,
+                }),
+        );
+    }
+    let last_bleed = tree.actions.is_empty()
+        && tree.body.last().is_some_and(|node| match &node.kind {
+            AdaptiveNodeKind::Container { style, bleed, .. }
+            | AdaptiveNodeKind::ColumnSet { style, bleed, .. } => {
+                *bleed && *style != AdaptiveContainerStyle::Default
+            }
+            _ => false,
+        });
+    if !last_bleed {
+        stack = stack.push(space::vertical().height(14.0));
+    }
+    container(stack)
+        .width(Fill)
+        .max_width(text_card_width(card).unwrap_or(f32::INFINITY))
+        .clip(true)
+        .style(move |theme: &Theme| {
+            let role = if mine { Tone::Outgoing } else { Tone::Card };
+            container::Style {
+                background: Some(Background::Color(tone(theme, role))),
+                border: Border::default()
+                    .rounded(8.0)
+                    .color(tone(theme, Tone::Border))
+                    .width(1.0),
+                ..Default::default()
+            }
+        })
+        .into()
 }
 
 fn render_card(
@@ -5829,6 +6966,9 @@ fn render_card(
     theme: &Theme,
     mine: bool,
 ) -> Element<'static, AppMessage> {
+    if let Some(tree) = &card.adaptive {
+        return render_adaptive_card(card, tree, prefs, theme, mine);
+    }
     let adaptive = card.kind == "Cartão adaptável";
     let mut content = column![].spacing(10);
     if !adaptive {
@@ -7662,5 +8802,207 @@ mod tests {
         assert_eq!(bubble_width(1600.0, false, false), 976.0);
         assert_eq!(bubble_width(880.0, false, false), 790.0);
         assert!(bubble_width(363.0, false, true) + 42.0 + 24.0 <= 363.0);
+    }
+
+    #[test]
+    fn workflows_monitoring_adaptive_card_preserves_full_tree_styles_alignment_and_actions() {
+        let payload = serde_json::json!({
+            "type": "AdaptiveCard",
+            "version": "1.4",
+            "body": [
+                {
+                    "type": "Container",
+                    "style": "accent",
+                    "bleed": true,
+                    "items": [
+                        {"type": "TextBlock", "text": "🔵 Renovação de Ciclo", "weight": "Bolder", "size": "Medium"},
+                        {"type": "TextBlock", "text": "Cobrança de madrugada · 2026-11-30 · cron 04:00 UTC", "size": "Small", "isSubtle": true, "spacing": "None"}
+                    ]
+                },
+                {
+                    "type": "TextBlock",
+                    "text": "O que é isto: o resultado do 1º disparo de cada ciclo que venceu hoje.",
+                    "size": "Small",
+                    "isSubtle": true,
+                    "wrap": true
+                },
+                {
+                    "type": "TextBlock",
+                    "text": "INDICADORES",
+                    "size": "Small",
+                    "weight": "Bolder",
+                    "color": "Accent",
+                    "separator": true
+                },
+                {
+                    "type": "ColumnSet",
+                    "columns": [
+                        {
+                            "type": "Column",
+                            "width": "stretch",
+                            "items": [
+                                {"type": "TextBlock", "text": "99.5%", "size": "ExtraLarge", "weight": "Bolder", "color": "Good", "horizontalAlignment": "Center"},
+                                {"type": "TextBlock", "text": "Saúde do motor", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                            ]
+                        },
+                        {
+                            "type": "Column",
+                            "width": "stretch",
+                            "items": [
+                                {"type": "TextBlock", "text": "68.9%", "size": "ExtraLarge", "weight": "Bolder", "horizontalAlignment": "Center"},
+                                {"type": "TextBlock", "text": "Sucesso de pagamento", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "type": "TextBlock",
+                    "text": "PROVISIONADAS: 185 · R$ 77.852,83",
+                    "size": "Small",
+                    "weight": "Bolder",
+                    "color": "Accent",
+                    "separator": true
+                },
+                {
+                    "type": "ColumnSet",
+                    "columns": [
+                        {"type": "Column", "width": "stretch", "items": [
+                            {"type": "TextBlock", "text": "104", "size": "ExtraLarge", "weight": "Bolder", "color": "Good", "horizontalAlignment": "Center"},
+                            {"type": "TextBlock", "text": "Pagas", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center"}
+                        ]},
+                        {"type": "Column", "width": "stretch", "items": [
+                            {"type": "TextBlock", "text": "25", "size": "ExtraLarge", "weight": "Bolder", "horizontalAlignment": "Center"},
+                            {"type": "TextBlock", "text": "Aguardando", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center"}
+                        ]},
+                        {"type": "Column", "width": "stretch", "items": [
+                            {"type": "TextBlock", "text": "47", "size": "ExtraLarge", "weight": "Bolder", "color": "Attention", "horizontalAlignment": "Center"},
+                            {"type": "TextBlock", "text": "Falharam", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center"}
+                        ]},
+                        {"type": "Column", "width": "stretch", "items": [
+                            {"type": "TextBlock", "text": "1", "size": "ExtraLarge", "weight": "Bolder", "color": "Attention", "horizontalAlignment": "Center"},
+                            {"type": "TextBlock", "text": "Falha técnica", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center"}
+                        ]}
+                    ]
+                },
+                {
+                    "type": "Container",
+                    "style": "attention",
+                    "items": [
+                        {"type": "TextBlock", "text": "⚠️ 1 com falha técnica do motor: o ciclo de hoje não virou cobrança no PSP.", "weight": "Bolder", "wrap": true}
+                    ]
+                },
+                {
+                    "type": "TextBlock",
+                    "text": "DAS QUE FALHARAM HOJE",
+                    "size": "Small",
+                    "weight": "Bolder",
+                    "color": "Accent",
+                    "separator": true
+                },
+                {
+                    "type": "FactSet",
+                    "facts": [
+                        {"title": "Entram no retry de amanhã, 11:00 UTC (só CC)", "value": "42"},
+                        {"title": "Esgotaram, mas voltam no próximo ciclo", "value": "5"},
+                        {"title": "Esgotaram no ÚLTIMO ciclo (não voltam)", "value": "0"}
+                    ]
+                },
+                {
+                    "type": "TextBlock",
+                    "text": "RECUSAS POR CAUSA",
+                    "size": "Small",
+                    "weight": "Bolder",
+                    "color": "Accent",
+                    "separator": true
+                },
+                {
+                    "type": "TextBlock",
+                    "text": "• 18x · 1016 · Saldo insuficiente\n• 9x · 1007 · Bloqueado/restrito\n• 7x · 2000 · Não autorizado",
+                    "size": "Small",
+                    "wrap": true
+                },
+                {
+                    "type": "TextBlock",
+                    "text": "Gerado em 30/11 05:01 UTC · fonte Motor+GW2 PRD",
+                    "size": "Small",
+                    "isSubtle": true,
+                    "horizontalAlignment": "Right",
+                    "separator": true
+                },
+                {
+                    "type": "TextBlock",
+                    "text": "Pedro Rago Da Silva used a Workflow template to send this card. [Get template](https://example.com/template)",
+                    "size": "Small",
+                    "isSubtle": true,
+                    "separator": true
+                }
+            ],
+            "actions": [
+                {
+                    "type": "Action.OpenUrl",
+                    "title": "📄 Ver lista completa (Confluence)",
+                    "url": "https://example.com/confluence"
+                }
+            ]
+        });
+        let html = format!(
+            r#"<attachment contenttype="application/vnd.microsoft.card.adaptive">{payload}</attachment>"#
+        );
+        let doc = Document::from_html(&html).unwrap();
+        assert_eq!(doc.standalone_text_card_width(), Some(540.0));
+        let card = doc.blocks[0].card.as_ref().unwrap();
+        let tree = card.adaptive.as_ref().expect("structured AdaptiveCard tree");
+        assert_eq!(tree.body.len(), 13);
+        assert_eq!(tree.actions.len(), 1);
+        assert_eq!(tree.actions[0].style, AdaptiveActionStyle::Default);
+        assert_eq!(tree.actions[0].url, "https://example.com/confluence");
+
+        // Header Container keeps style=Accent and bleed=true
+        match &tree.body[0].kind {
+            AdaptiveNodeKind::Container { style, bleed, items, .. } => {
+                assert_eq!(*style, AdaptiveContainerStyle::Accent);
+                assert!(*bleed);
+                assert_eq!(items.len(), 2);
+            }
+            other => panic!("expected Accent bleed header container, got {other:?}"),
+        }
+        // Indicators ColumnSet keeps stretch columns + ExtraLarge Good centered KPI
+        match &tree.body[3].kind {
+            AdaptiveNodeKind::ColumnSet { columns, .. } => {
+                assert_eq!(columns.len(), 2);
+                assert_eq!(columns[0].width, AdaptiveColumnWidth::Stretch);
+                match &columns[0].items[0].kind {
+                    AdaptiveNodeKind::TextBlock(tb) => {
+                        assert_eq!(tb.text, "99.5%");
+                        assert_eq!(tb.size, AdaptiveFontSize::ExtraLarge);
+                        assert_eq!(tb.color, AdaptiveTextColor::Good);
+                        assert_eq!(tb.align, CellAlignment::Center);
+                    }
+                    other => panic!("expected KPI TextBlock, got {other:?}"),
+                }
+            }
+            other => panic!("expected ColumnSet, got {other:?}"),
+        }
+        // Attention Container keeps style=Attention
+        match &tree.body[6].kind {
+            AdaptiveNodeKind::Container { style, bleed, .. } => {
+                assert_eq!(*style, AdaptiveContainerStyle::Attention);
+                assert!(!*bleed);
+            }
+            other => panic!("expected Attention container, got {other:?}"),
+        }
+        // FactSet and trailing lines past line 24 are NOT truncated
+        assert!(matches!(&tree.body[8].kind, AdaptiveNodeKind::FactSet { facts } if facts.len() == 3));
+        match &tree.body[11].kind {
+            AdaptiveNodeKind::TextBlock(tb) => {
+                assert_eq!(tb.align, CellAlignment::End);
+                assert!(tb.subtle);
+                assert!(tree.body[11].separator);
+            }
+            other => panic!("expected right-aligned footer, got {other:?}"),
+        }
+        assert!(card.lines.iter().any(|l| l.contains("Saldo insuficiente")));
+        assert!(card.lines.iter().any(|l| l.contains("Gerado em 30/11")));
+        assert_eq!(card.fact_sets.len(), 1);
     }
 }

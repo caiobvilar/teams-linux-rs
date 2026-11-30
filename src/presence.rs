@@ -67,6 +67,13 @@ impl Availability {
         }
     }
 
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::Away => tr("Appear away"),
+            _ => self.label(),
+        }
+    }
+
     fn api_values(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Available => Some(("Available", "Available")),

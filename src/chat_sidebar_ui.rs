@@ -5,7 +5,12 @@ use crate::*;
 use iced::widget::{column, rule};
 use std::collections::{HashMap, HashSet};
 
-pub fn view(state: &TeamsApp, shared_header: bool) -> Element<'static, AppMessage> {
+pub fn view(state: &TeamsApp, width: iced::Length) -> Element<'static, AppMessage> {
+    let shared_header = matches!(width, iced::Length::Fixed(_));
+    let fixed_width = match width {
+        iced::Length::Fixed(value) => Some(value),
+        _ => None,
+    };
     performance::chat_list_built();
     let search_button = hint(
         button(icon_tone(Icon::Search, if state.chat_list_search.is_some() { Tone::Accent } else { Tone::Secondary }, 18.0))
@@ -117,7 +122,7 @@ pub fn view(state: &TeamsApp, shared_header: bool) -> Element<'static, AppMessag
                     continue;
                 }
                 count += 1;
-                conversations = conversations.push(chat_row(state, chat));
+                conversations = conversations.push(chat_row_in(state, chat, fixed_width));
             }
             if count == 0 && state.chat_list_filter == ChatListFilter::Recent {
                 conversations = conversations.push(
@@ -235,7 +240,7 @@ pub fn view(state: &TeamsApp, shared_header: bool) -> Element<'static, AppMessag
                 continue;
             }
             visible_count += 1;
-            conversations = conversations.push(chat_row(state, chat));
+            conversations = conversations.push(chat_row_in(state, chat, fixed_width));
         }
     }
     if visible_count == 0 && (!grouped || !state.chat_organization.chats_collapsed) {
@@ -312,7 +317,16 @@ pub fn view(state: &TeamsApp, shared_header: bool) -> Element<'static, AppMessag
         .into()
 }
 
+#[cfg(test)]
 fn chat_row(state: &TeamsApp, chat: &ChatSummary) -> Element<'static, AppMessage> {
+    chat_row_in(state, chat, None)
+}
+
+fn chat_row_in(
+    state: &TeamsApp,
+    chat: &ChatSummary,
+    sidebar_width: Option<f32>,
+) -> Element<'static, AppMessage> {
     let selected = state.selected_chat.as_deref() == Some(chat.id.as_str());
     let draft_preview = draft_preview(state, &chat.id);
     let loaded_preview = (state.chat_messages_loaded_for.as_deref() == Some(chat.id.as_str())
@@ -341,14 +355,22 @@ fn chat_row(state: &TeamsApp, chat: &ChatSummary) -> Element<'static, AppMessage
         chat.last_message_time.as_deref(),
         chrono::Local::now().fixed_offset(),
     );
+    // Available horizontal budget for title and preview inside the fixed desktop sidebar:
+    // outer list padding (20 + 8) + row padding (20 + 12) + avatar (48) + gap (12) = 120.
+    let text_budget = sidebar_width.map(|w| (w - 120.0).max(60.0));
+    let title_face = if unread { semibold() } else { typography::regular() };
+    let title_budget = text_budget.map(|b| {
+        let time_reserve = activity.as_ref().map_or(0.0, |t| (t.chars().count() as f32 * 8.0 + 10.0).max(44.0));
+        (b - time_reserve).max(40.0)
+    });
+    let fitted_title = match title_budget {
+        Some(budget) => header_title::fit_with_font(&chat.title, budget, appearance::metrics::CHAT_TITLE, title_face),
+        None => preview_line(&chat.title, 160),
+    };
     let mut heading = row![container(conversation_label(
-        preview_line(&chat.title, 160),
+        fitted_title,
         appearance::metrics::CHAT_TITLE,
-        if unread {
-            semibold()
-        } else {
-            typography::regular()
-        },
+        title_face,
         if selected || unread {
             Tone::Text
         } else {
@@ -368,10 +390,11 @@ fn chat_row(state: &TeamsApp, chat: &ChatSummary) -> Element<'static, AppMessage
     let typing = state
         .typing_indicators
         .has_typing_users(&chat.id, std::time::Instant::now());
+    let preview_budget = text_budget.map(|b| if unread { (b - 18.0).max(40.0) } else { b });
     let preview_row: Element<'_, AppMessage> = if typing {
         typing_dots(state.typing_pulse, false)
     } else {
-        chat_preview_line(preview, chat.is_group, unread)
+        chat_preview_line(preview, chat.is_group, unread, preview_budget)
     };
     let preview_row: Element<'_, AppMessage> = if unread {
         row![
@@ -478,12 +501,21 @@ fn sidebar_avatar(state: &TeamsApp, chat: &ChatSummary) -> Element<'static, AppM
     })
 }
 
-fn chat_preview_line(preview: &str, group: bool, unread: bool) -> Element<'static, AppMessage> {
+fn chat_preview_line(
+    preview: &str,
+    group: bool,
+    unread: bool,
+    budget: Option<f32>,
+) -> Element<'static, AppMessage> {
     let face = if unread { semibold() } else { typography::regular() };
     let body_tone = if unread { Tone::Text } else { Tone::Muted };
+    let fit = |value: &str, available: Option<f32>| match available {
+        Some(width) => header_title::fit_with_font(value, width, appearance::metrics::CHAT_PREVIEW, face),
+        None => preview_line(value, 160),
+    };
     let Some((sender, body)) = graph::split_preview_sender(preview, group) else {
         return container(conversation_label(
-            preview_line(preview, 160),
+            fit(preview, budget),
             appearance::metrics::CHAT_PREVIEW,
             face,
             body_tone,
@@ -492,13 +524,18 @@ fn chat_preview_line(preview: &str, group: bool, unread: bool) -> Element<'stati
         .clip(true)
         .into();
     };
+    let sender_label = format!("{sender}:");
+    let sender_width = budget.map(|_| {
+        (sender_label.chars().count() as f32 * appearance::metrics::CHAT_PREVIEW * 0.56) + 8.0
+    });
+    let body_budget = budget.zip(sender_width).map(|(b, s)| (b - s).max(32.0));
     row![
-        text(format!("{sender}:"))
+        text(sender_label)
             .size(appearance::metrics::CHAT_PREVIEW)
             .font(face)
             .style(ui_text(if unread { Tone::Text } else { Tone::Secondary })),
         container(conversation_label(
-            preview_line(body, 160),
+            fit(body, body_budget),
             appearance::metrics::CHAT_PREVIEW,
             face,
             body_tone,

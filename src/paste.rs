@@ -192,7 +192,9 @@ fn shortcut_with_search(
         return None;
     };
     if image_viewer_open {
-        if matches!(key, Key::Named(Named::Escape)) {
+        if matches!(key, Key::Named(Named::Escape))
+            || matches!(physical_key, Physical::Code(Code::Escape))
+        {
             return Some(AppMessage::CloseImageViewer);
         }
         if modifiers.control() && modifiers.shift() && !modifiers.alt() {
@@ -487,9 +489,16 @@ impl<R: iced::advanced::text::Renderer> Widget<AppMessage, Theme, R> for Observe
             state.modifiers = *modifiers;
         }
         if let Some(dismiss) = self.search_escape.as_ref().filter(|_| !self.shortcuts_suspended)
-            && matches!(event, Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), ..
-            }))
+            && matches!(
+                event,
+                Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                } | iced::keyboard::Event::KeyPressed {
+                    physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+                    ..
+                })
+            )
         {
             shell.publish(dismiss.clone());
             shell.capture_event();

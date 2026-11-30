@@ -97,7 +97,15 @@ impl TeamsSession {
     }
 
     pub(crate) fn native_relay_request(&self)->Result<crate::call_relay::RelayRequest,crate::call_relay::RelayError>{
-        let token=self.calling_token(CallingTokenRequest{source:CallingTokenSource::MediaRelay,supported_types:&[CallingTokenType::Skype],challenge:None,force_renew:false}).map_err(|_|crate::call_relay::RelayError::Credential)?;
+        self.native_relay_request_with(false)
+    }
+
+    pub(crate) fn native_relay_request_fresh(&self)->Result<crate::call_relay::RelayRequest,crate::call_relay::RelayError>{
+        self.native_relay_request_with(true)
+    }
+
+    fn native_relay_request_with(&self, force_renew: bool)->Result<crate::call_relay::RelayRequest,crate::call_relay::RelayError>{
+        let token=self.calling_token(CallingTokenRequest{source:CallingTokenSource::MediaRelay,supported_types:&[CallingTokenType::Skype],challenge:None,force_renew}).map_err(|_|crate::call_relay::RelayError::Credential)?;
         crate::call_relay::RelayRequest::commercial(&self.config.authz_url,token)
     }
 

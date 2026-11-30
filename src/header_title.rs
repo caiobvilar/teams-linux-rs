@@ -15,27 +15,36 @@ pub fn wrapped(title: &str, size: f32) -> iced::Element<'static, crate::AppMessa
         .into()
 }
 
-fn measured_width(value: &str, size: f32) -> f32 {
+fn measured_width_with_font(value: &str, size: f32, font: iced::Font) -> f32 {
     graphics::text::Paragraph::with_text(text::Text {
         content: value, bounds: Size::new(1_000_000.0, size * 2.0), size: Pixels(size),
-        line_height: text::LineHeight::Relative(1.0), font: crate::typography::semibold(),
+        line_height: text::LineHeight::Relative(1.0), font,
         align_x: text::Alignment::Default, align_y: iced::alignment::Vertical::Top,
         shaping: text::Shaping::Advanced, wrapping: text::Wrapping::None,
     }).min_width()
 }
 
+#[cfg(test)]
+fn measured_width(value: &str, size: f32) -> f32 {
+    measured_width_with_font(value, size, crate::typography::semibold())
+}
+
 pub fn fit(value: &str, width: f32, size: f32) -> String {
+    fit_with_font(value, width, size, crate::typography::semibold())
+}
+
+pub fn fit_with_font(value: &str, width: f32, size: f32, font: iced::Font) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
     let width = (width - 1.0).max(0.0);
-    if measured_width(&value, size) <= width { return value; }
-    if measured_width("…", size) > width { return String::new(); }
+    if measured_width_with_font(&value, size, font) <= width { return value; }
+    if measured_width_with_font("…", size, font) > width { return String::new(); }
     let ends: Vec<_> = value.grapheme_indices(true).map(|(start,g)|start+g.len()).collect();
     let mut low=0; let mut high=ends.len();
     while low<high {
         let mid=(low+high).div_ceil(2);
         let candidate=format!("{}…",value[..ends[mid-1]].trim_end());
-        if measured_width(&candidate,size)<=width { low=mid; } else { high=mid-1; }
+        if measured_width_with_font(&candidate,size,font)<=width { low=mid; } else { high=mid-1; }
     }
     let end=if low==0 {0} else {ends[low-1]};
     format!("{}…",value[..end].trim_end())

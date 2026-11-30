@@ -185,3 +185,234 @@ fn alert_history_renders_previous_cards_when_opened_from_cache() {
     assert!(painted_card_rows >= 20, "earlier workflow card reserves a readable area: {painted_card_rows} drawn rows, previous {prior:?}, latest {last:?}");
     eprintln!("Alert history: {} messages, previous message {:.1} logical px tall, {painted_card_rows} visible card scanlines", state.messages.len(), prior.height);
 }
+
+#[test]
+fn workflows_adaptive_card_renders_containers_colors_columns_and_facts() {
+    let payload = serde_json::json!({
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "body": [
+            {
+                "type": "Container",
+                "style": "accent",
+                "bleed": true,
+                "items": [
+                    {"type": "TextBlock", "text": "🔵 Renovação de Ciclo", "weight": "Bolder", "size": "Medium"},
+                    {"type": "TextBlock", "text": "Cobrança de madrugada · 2026-11-30 · cron 04:00 UTC", "size": "Small", "isSubtle": true, "spacing": "None"}
+                ]
+            },
+            {
+                "type": "TextBlock",
+                "text": "O que é isto: o resultado do 1º disparo de cada ciclo que venceu hoje. Mostra se o motor cobrou tudo que devia e como cada cobrança terminou.",
+                "size": "Small",
+                "isSubtle": true,
+                "wrap": true
+            },
+            {
+                "type": "TextBlock",
+                "text": "INDICADORES",
+                "size": "Small",
+                "weight": "Bolder",
+                "color": "Accent",
+                "separator": true
+            },
+            {
+                "type": "ColumnSet",
+                "columns": [
+                    {"type": "Column", "width": "stretch", "items": [
+                        {"type": "TextBlock", "text": "99.5%", "size": "ExtraLarge", "weight": "Bolder", "color": "Good", "horizontalAlignment": "Center"},
+                        {"type": "TextBlock", "text": "Saúde do motor", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                    ]},
+                    {"type": "Column", "width": "stretch", "items": [
+                        {"type": "TextBlock", "text": "68.9%", "size": "ExtraLarge", "weight": "Bolder", "horizontalAlignment": "Center"},
+                        {"type": "TextBlock", "text": "Sucesso de pagamento", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                    ]}
+                ]
+            },
+            {
+                "type": "TextBlock",
+                "text": "PROVISIONADAS: 185 · R$ 77.852,83",
+                "size": "Small",
+                "weight": "Bolder",
+                "color": "Accent",
+                "separator": true
+            },
+            {
+                "type": "TextBlock",
+                "text": "Desfecho dos ciclos renovados hoje (soma = provisionadas):",
+                "size": "Small",
+                "isSubtle": true,
+                "spacing": "None"
+            },
+            {
+                "type": "ColumnSet",
+                "columns": [
+                    {"type": "Column", "width": "stretch", "items": [
+                        {"type": "TextBlock", "text": "104", "size": "ExtraLarge", "weight": "Bolder", "color": "Good", "horizontalAlignment": "Center"},
+                        {"type": "TextBlock", "text": "Pagas", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                    ]},
+                    {"type": "Column", "width": "stretch", "items": [
+                        {"type": "TextBlock", "text": "25", "size": "ExtraLarge", "weight": "Bolder", "horizontalAlignment": "Center"},
+                        {"type": "TextBlock", "text": "Aguardando", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                    ]},
+                    {"type": "Column", "width": "stretch", "items": [
+                        {"type": "TextBlock", "text": "47", "size": "ExtraLarge", "weight": "Bolder", "color": "Attention", "horizontalAlignment": "Center"},
+                        {"type": "TextBlock", "text": "Falharam", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                    ]},
+                    {"type": "Column", "width": "stretch", "items": [
+                        {"type": "TextBlock", "text": "1", "size": "ExtraLarge", "weight": "Bolder", "color": "Attention", "horizontalAlignment": "Center"},
+                        {"type": "TextBlock", "text": "Falha técnica", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                    ]}
+                ]
+            },
+            {
+                "type": "ColumnSet",
+                "columns": [
+                    {"type": "Column", "width": "stretch", "items": [
+                        {"type": "TextBlock", "text": "✓ Entrou: **R$ 42.952,33**", "size": "Small", "color": "Good", "horizontalAlignment": "Center"}
+                    ]},
+                    {"type": "Column", "width": "stretch", "items": [
+                        {"type": "TextBlock", "text": "✗ Em risco: **R$ 20.294,50**", "size": "Small", "color": "Attention", "horizontalAlignment": "Center"}
+                    ]}
+                ]
+            },
+            {
+                "type": "TextBlock",
+                "text": "(8 canceladas no dia, fora do desfecho)",
+                "size": "Small",
+                "isSubtle": true,
+                "spacing": "Small"
+            },
+            {
+                "type": "Container",
+                "style": "attention",
+                "items": [
+                    {"type": "TextBlock", "text": "⚠️ 1 com falha técnica do motor: o ciclo de hoje não virou cobrança no PSP (G-SUB-409, VGAT-1080). Pode haver boleto de ciclo anterior ainda em aberto.", "weight": "Bolder", "size": "Small", "wrap": true}
+                ]
+            },
+            {
+                "type": "TextBlock",
+                "text": "DAS QUE FALHARAM HOJE",
+                "size": "Small",
+                "weight": "Bolder",
+                "color": "Accent",
+                "separator": true
+            },
+            {
+                "type": "TextBlock",
+                "text": "Só cartão tem retry automático. Boleto/PIX não voltam pela escada.",
+                "size": "Small",
+                "isSubtle": true,
+                "spacing": "None"
+            },
+            {
+                "type": "FactSet",
+                "facts": [
+                    {"title": "Entram no retry de amanhã, 11:00 UTC (só CC)", "value": "42"},
+                    {"title": "Esgotaram, mas voltam no próximo ciclo", "value": "5"},
+                    {"title": "Esgotaram no ÚLTIMO ciclo (não voltam)", "value": "0"}
+                ]
+            },
+            {
+                "type": "TextBlock",
+                "text": "RECUSAS POR CAUSA",
+                "size": "Small",
+                "weight": "Bolder",
+                "color": "Accent",
+                "separator": true
+            },
+            {
+                "type": "TextBlock",
+                "text": "• 18x · 1016 · Saldo insuficiente\n• 9x · 1007 · Bloqueado/restrito\n• 7x · 2000 · Não autorizado\n• 3x · 5000\n• 3x · 9200 · Erro PSP irreversível\n• 2x · 1040",
+                "size": "Small",
+                "wrap": true
+            },
+            {
+                "type": "TextBlock",
+                "text": "Gerado em 30/11 05:01 UTC · fonte Motor+GW2 PRD",
+                "size": "Small",
+                "isSubtle": true,
+                "horizontalAlignment": "Right",
+                "separator": true
+            },
+            {
+                "type": "TextBlock",
+                "text": "Pedro Rago Da Silva used a Workflow template to send this card. [Get template](https://example.com/template)",
+                "size": "Small",
+                "isSubtle": true,
+                "separator": true
+            }
+        ],
+        "actions": [
+            {
+                "type": "Action.OpenUrl",
+                "title": "📄 Ver lista completa (Confluence)",
+                "url": "https://example.com/confluence"
+            }
+        ]
+    });
+    let html = format!(
+        r#"<attachment contenttype="application/vnd.microsoft.card.adaptive">{payload}</attachment>"#
+    );
+    let doc = message_body::Document::from_html(&html).unwrap();
+    let prefs = preferences::Preferences {
+        appearance: preferences::Appearance::Dark,
+        message_size: 14,
+        ..preferences::Preferences::default()
+    };
+    let theme = teams_theme(prefs.appearance);
+    let media = images::MediaCache::default();
+    let mut element: Element<'_, AppMessage> = container(message_body::view_with_media(
+        Some(&doc), "", &prefs, &theme, false, &media, 540.0, None,
+    ))
+    .width(560.0)
+    .padding(16)
+    .into();
+    let mut renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let size = Size::new(560, 960);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+    let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let rgba = capture(&mut renderer, &element, &tree, &node, &theme, size, 1.0);
+    save_snapshot("workflow-card.png", size, &rgba);
+
+    let navy = appearance::rgb(0x071c3a).into_rgba8();
+    let crimson = appearance::rgb(0x541319).into_rgba8();
+    let navy_pixels = rgba.chunks_exact(4).filter(|px| *px == navy).count();
+    let crimson_pixels = rgba.chunks_exact(4).filter(|px| *px == crimson).count();
+    assert!(navy_pixels > 5_000, "accent bleed header should paint navy background: {navy_pixels}");
+    assert!(crimson_pixels > 5_000, "attention container should paint crimson background: {crimson_pixels}");
+}
+
+#[test]
+fn incoming_call_toast_stays_compact_in_bottom_right() {
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.preferences.appearance = preferences::Appearance::Dark;
+    state.incoming_call_notices.push_back(IncomingCallNotice {
+        id: "call-toast-1".into(),
+        caller_id: None,
+        caller_name: "Andre Henrique Dos Santos Moura".into(),
+        is_video: false,
+        alert_visible: true,
+    });
+    let theme = teams_theme(state.preferences.appearance);
+    let size = Size::new(900, 600);
+    let mut element = state.incoming_call_banners_view(Size::new(size.width as f32, size.height as f32));
+    let mut renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+    let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let toast_bounds = node.children()[0].bounds();
+    assert!(
+        toast_bounds.height > 90.0 && toast_bounds.height < 210.0,
+        "incoming call toast must stay compact, got height={}",
+        toast_bounds.height
+    );
+    assert!(
+        toast_bounds.y > 350.0,
+        "incoming call toast should anchor in the bottom-right corner, got y={}",
+        toast_bounds.y
+    );
+    let rgba = capture(&mut renderer, &element, &tree, &node, &theme, size, 1.0);
+    save_snapshot("incoming-call-toast.png", size, &rgba);
+}

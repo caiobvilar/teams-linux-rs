@@ -34,6 +34,8 @@ pub struct AudioMetrics {
     pub lost: u64,
     pub concealed_samples: u64,
     pub jitter_micros: u64,
+    pub packets_sent: u64,
+    pub bytes_sent: u64,
 }
 
 /// Closing a partially initialized peer is as important as closing a joined one.
@@ -319,7 +321,9 @@ impl Engine {
             return Ok(());
         }
         let _ = self.stop_share();
-        let source = NativeVideoSource::new(VideoResolution { width, height }, true);
+        // Keep is_screencast=false: OpenH264 rejects WebRTC's SPS/PPS strategy
+        // in screen-content mode and stalls at 0 fps on damage-driven Wayland frames.
+        let source = NativeVideoSource::new(VideoResolution { width, height }, false);
         let track = self.factory.create_video_track("screen", source.clone());
         self.share
             .set_direction(RtpTransceiverDirection::SendRecv)
@@ -330,7 +334,47 @@ impl Engine {
             .map_err(|_| Error::Engine)?;
         self.share_source = Some(source);
         self.share_size = Some((width, height));
+        let _ = self.configure_share_sender(1.0, Some(15.0), Some(2_500_000));
         Ok(())
+    }
+
+    pub fn share_sender(&self) -> RtpSender {
+        self.share.sender()
+    }
+
+    /// Briefly nudging scale triggers a fresh IDR keyframe in libwebrtc once
+    /// Teams acknowledges `UpdateMediaDescriptions` for screen sharing.
+    pub fn nudge_share_keyframe(&self) -> Result<()> {
+        if self.share_source.is_none() {
+            return Ok(());
+        }
+        let _ = self.configure_share_sender(
+            crate::send_control::KEYFRAME_NUDGE,
+            Some(15.0),
+            Some(2_500_000),
+        );
+        self.configure_share_sender(1.0, Some(15.0), Some(2_500_000))
+    }
+
+    fn configure_share_sender(
+        &self,
+        scale_down_by: f64,
+        max_framerate: Option<f64>,
+        max_bitrate: Option<u64>,
+    ) -> Result<()> {
+        let sender = self.share.sender();
+        let mut parameters = sender.parameters();
+        for encoding in &mut parameters.encodings {
+            encoding.active = true;
+            encoding.scale_resolution_down_by = Some(scale_down_by.clamp(1.0, 16.0));
+            if let Some(fps) = max_framerate {
+                encoding.max_framerate = Some(fps.clamp(1.0, 60.0));
+            }
+            if let Some(bitrate) = max_bitrate {
+                encoding.max_bitrate = Some(bitrate.min(50_000_000));
+            }
+        }
+        sender.set_parameters(parameters).map_err(|_| Error::Engine)
     }
 
     pub fn push_share(&self, buffer: I420Buffer) -> bool {
@@ -423,24 +467,32 @@ impl Engine {
     pub async fn audio_metrics(&self) -> Result<AudioMetrics> {
         let mut result = AudioMetrics::default();
         for stat in self.peer.0.get_stats().await.map_err(|_| Error::Engine)? {
-            if let libwebrtc::stats::RtcStats::InboundRtp(stream) = stat {
-                if stream.stream.kind != "audio" {
-                    continue;
+            match stat {
+                libwebrtc::stats::RtcStats::InboundRtp(stream) if stream.stream.kind == "audio" => {
+                    result.packets = result
+                        .packets
+                        .saturating_add(stream.received.packets_received);
+                    result.lost = result
+                        .lost
+                        .saturating_add(stream.received.packets_lost.max(0) as u64);
+                    result.concealed_samples = result
+                        .concealed_samples
+                        .saturating_add(stream.inbound.concealed_samples);
+                    if stream.received.jitter.is_finite() && stream.received.jitter > 0.0 {
+                        result.jitter_micros = result
+                            .jitter_micros
+                            .max((stream.received.jitter * 1_000_000.0) as u64);
+                    }
                 }
-                result.packets = result
-                    .packets
-                    .saturating_add(stream.received.packets_received);
-                result.lost = result
-                    .lost
-                    .saturating_add(stream.received.packets_lost.max(0) as u64);
-                result.concealed_samples = result
-                    .concealed_samples
-                    .saturating_add(stream.inbound.concealed_samples);
-                if stream.received.jitter.is_finite() && stream.received.jitter > 0.0 {
-                    result.jitter_micros = result
-                        .jitter_micros
-                        .max((stream.received.jitter * 1_000_000.0) as u64);
+                libwebrtc::stats::RtcStats::OutboundRtp(stream) if stream.stream.kind == "audio" => {
+                    result.packets_sent = result
+                        .packets_sent
+                        .saturating_add(stream.sent.packets_sent);
+                    result.bytes_sent = result
+                        .bytes_sent
+                        .saturating_add(stream.sent.bytes_sent);
                 }
+                _ => {}
             }
         }
         Ok(result)
@@ -481,12 +533,43 @@ impl Engine {
             return Ok(());
         };
         if let Some(limits) = self.send_filter.admit(&request) {
-            self.send_limits = Some(limits);
+            self.send_limits = Some(limits.clone());
             if self.camera_source.is_some() {
                 self.apply_camera_limits()?;
             }
+            if self.share_source.is_some() {
+                let single_layer = limits.len() == 1 && limits[0].rid.is_none();
+                let large_share = limits.iter().any(|l| l.max_fs.is_some_and(|fs| fs > 3600));
+                if self.camera_source.is_none() || single_layer || large_share {
+                    let _ = self.apply_share_limits(&limits);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn apply_share_limits(&self, limits: &[crate::send_control::SendLimit]) -> Result<()> {
+        let sender = self.share.sender();
+        let rids: Vec<String> = sender
+            .parameters()
+            .encodings
+            .into_iter()
+            .map(|encoding| encoding.rid)
+            .collect();
+        let plans = crate::send_control::plan_layers(limits, self.share_size, &rids);
+        let Some(plan) = plans.first() else {
+            return Ok(());
+        };
+        let scale = plan.limits.map_or(1.0, |limit| limit.scale_down_by);
+        let fps = plan.limits.and_then(|limit| limit.max_framerate).or(Some(15.0));
+        let bitrate = plan
+            .limits
+            .and_then(|limit| limit.max_bitrate)
+            .or(Some(2_500_000));
+        if plan.keyframe {
+            let _ = self.configure_share_sender(scale * crate::send_control::KEYFRAME_NUDGE, fps, bitrate);
+        }
+        self.configure_share_sender(scale, fps, bitrate)
     }
 
     fn apply_camera_limits(&self) -> Result<()> {
@@ -1007,5 +1090,150 @@ mod tests {
             after.1 <= baseline.1 + 3,
             "descriptors: {baseline:?} -> {after:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_to_one_screen_share_delivers_h264_frames_after_answer() {
+        let mut engine = Engine::prepare_layout(Vec::new(), 48_000, 0).await.unwrap();
+        let mut candidates = engine.take_candidates().unwrap();
+        let receiver = engine
+            .factory
+            .create_peer_connection(RtcConfiguration::default())
+            .unwrap();
+        let (return_candidate, mut from_receiver) = mpsc::unbounded_channel::<IceCandidate>();
+        receiver.on_ice_candidate(Some(Box::new(move |candidate| {
+            let _ = return_candidate.send(candidate);
+        })));
+        let (remote_track, mut tracks) = mpsc::unbounded_channel();
+        receiver.on_track(Some(Box::new(move |event| {
+            let _ = remote_track.send((event.transceiver.mid(), event.track));
+        })));
+        let offer = SessionDescription::parse(&engine.browser_offer, SdpType::Offer).unwrap();
+        receiver.set_remote_description(offer).await.unwrap();
+        let answer = receiver
+            .create_answer(AnswerOptions::default())
+            .await
+            .unwrap();
+        receiver
+            .set_local_description(answer.clone())
+            .await
+            .unwrap();
+        let mut number = || rand::thread_rng().gen_range(1..=u32::MAX - 100);
+        let answer = sdp::to_teams_offer(
+            &answer.to_string(),
+            &sdp::OfferPlan {
+                screen_share_mids: vec!["2".into()],
+                ..Default::default()
+            },
+            &mut number,
+        )
+        .unwrap();
+        let mut synthetic_answer = sdp::parse(&answer.sdp).unwrap();
+        for line in &mut synthetic_answer.media {
+            if matches!(line.direction(), Some("recvonly" | "inactive")) {
+                line.attributes.retain(|attribute| {
+                    !matches!(
+                        attribute.name.as_str(),
+                        "x-ssrc-range" | "ssrc" | "ssrc-group"
+                    )
+                });
+            }
+        }
+        engine
+            .apply_answer(&sdp::write(&synthetic_answer))
+            .await
+            .unwrap();
+
+        let local = engine.peer.0.clone();
+        let remote = receiver.clone();
+        let relay = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(c) = candidates.recv() => { let _ = remote.add_ice_candidate(c).await; }
+                    Some(c) = from_receiver.recv() => { let _ = local.add_ice_candidate(c).await; }
+                    else => break,
+                }
+            }
+        });
+
+        engine.start_share(320, 240).unwrap();
+        engine.nudge_share_keyframe().unwrap();
+        let mut share_stream = None;
+        timeout(Duration::from_secs(10), async {
+            while share_stream.is_none() {
+                if let Some((mid, MediaStreamTrack::Video(track))) = tracks.recv().await {
+                    if mid.as_deref() == Some("2") {
+                        share_stream = Some(NativeVideoStream::new(track));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("remote peer receives screen share track on mid 2");
+        let mut share_stream = share_stream.unwrap();
+        let mut decoded_bright = false;
+        let mut tick = interval(Duration::from_millis(70));
+        for step in 0..45u8 {
+            tick.tick().await;
+            let mut buffer = I420Buffer::new(320, 240);
+            let (y, u, v) = buffer.data_mut();
+            y.fill(140 + (step % 40));
+            u.fill(128);
+            v.fill(128);
+            let _ = engine.push_share(buffer);
+            while let Ok(Some(frame)) = timeout(Duration::from_millis(20), share_stream.next()).await {
+                let i420 = frame.buffer.to_i420();
+                let luma = i420.data().0;
+                if luma.iter().map(|&p| u64::from(p)).sum::<u64>() > (luma.len() as u64) * 100 {
+                    decoded_bright = true;
+                    break;
+                }
+            }
+            if decoded_bright {
+                break;
+            }
+        }
+        assert!(decoded_bright, "screen share frames were not decoded on remote peer");
+        let sent_packets = engine
+            .share_sender()
+            .get_stats()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|stat| match stat {
+                libwebrtc::stats::RtcStats::OutboundRtp(stream) => Some(stream.sent.packets_sent),
+                _ => None,
+            })
+            .sum::<u64>();
+        assert!(sent_packets > 0, "no outbound screen share RTP packets sent");
+        // Verify SSRC signaled on mid:2 matches the real outbound RTP SSRC!
+        let signaled = sdp::parse(engine.signaled_offer()).unwrap();
+        let share_line = signaled
+            .media
+            .iter()
+            .find(|line| line.value("label") == Some("applicationsharing-video"))
+            .expect("applicationsharing-video line in signaled offer");
+        let signaled_range = share_line.value("x-ssrc-range").unwrap().to_owned();
+        let outbound_ssrcs: Vec<u32> = engine
+            .share_sender()
+            .get_stats()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|stat| match stat {
+                libwebrtc::stats::RtcStats::OutboundRtp(stream) => Some(stream.stream.ssrc),
+                _ => None,
+            })
+            .collect();
+        let (range_lo, range_hi) = signaled_range.split_once('-').unwrap();
+        let (range_lo, range_hi): (u32, u32) = (range_lo.parse().unwrap(), range_hi.parse().unwrap());
+        assert!(
+            outbound_ssrcs.iter().any(|&ssrc| (range_lo..=range_hi).contains(&ssrc)),
+            "screen share outbound SSRC {outbound_ssrcs:?} outside signaled x-ssrc-range {signaled_range}"
+        );
+        engine.stop_share().unwrap();
+        relay.abort();
+        share_stream.close();
+        receiver.close();
     }
 }

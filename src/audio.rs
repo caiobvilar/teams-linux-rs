@@ -244,6 +244,78 @@ where
     })
 }
 
+fn json_u32(value: Option<&Value>) -> Option<u32> {
+    value.and_then(|v| {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
+    })
+}
+
+/// Identifies ALSA/PipeWire nodes whose physical jack/port is explicitly
+/// reported as unplugged (`available == "no"`) across all `EnumRoute` entries
+/// for that card profile device (e.g. an unplugged 3.5 mm stereo mic jack or
+/// unused HDMI output).
+fn unavailable_device_nodes(objects: &[Value]) -> std::collections::HashSet<String> {
+    let mut route_available: std::collections::HashMap<(u32, u32), bool> =
+        std::collections::HashMap::new();
+    for object in objects {
+        if object.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Device") {
+            continue;
+        }
+        let Some(card_id) = json_u32(object.get("id")) else {
+            continue;
+        };
+        let Some(routes) = object
+            .pointer("/info/params/EnumRoute")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for route in routes {
+            let available = route
+                .get("available")
+                .and_then(Value::as_str)
+                .map(|value| !value.eq_ignore_ascii_case("no"))
+                .unwrap_or(true);
+            let Some(devices) = route.get("devices").and_then(Value::as_array) else {
+                continue;
+            };
+            for device in devices {
+                if let Some(profile_device) = json_u32(Some(device)) {
+                    let entry = route_available
+                        .entry((card_id, profile_device))
+                        .or_insert(false);
+                    *entry |= available;
+                }
+            }
+        }
+    }
+    let mut unavailable = std::collections::HashSet::new();
+    for object in objects {
+        let Some(props) = object.pointer("/info/props").and_then(Value::as_object) else {
+            continue;
+        };
+        let class = props.get("media.class").and_then(Value::as_str);
+        if !matches!(class, Some("Audio/Source" | "Audio/Sink")) {
+            continue;
+        }
+        let Some(key) = props.get("node.name").and_then(Value::as_str) else {
+            continue;
+        };
+        let (Some(card_id), Some(profile_device)) = (
+            json_u32(props.get("device.id")),
+            json_u32(props.get("card.profile.device")),
+        ) else {
+            continue;
+        };
+        if route_available.get(&(card_id, profile_device)) == Some(&false) {
+            unavailable.insert(key.to_owned());
+        }
+    }
+    unavailable
+}
+
 fn parse_device_catalog(
     dump: &str,
     sources: &str,
@@ -254,6 +326,7 @@ fn parse_device_catalog(
     let Some(objects) = document.as_array() else {
         return Err("PipeWire retornou uma lista de dispositivos inválida.".into());
     };
+    let unavailable = unavailable_device_nodes(objects);
 
     let mut descriptions = std::collections::HashMap::new();
     for object in objects {
@@ -274,9 +347,13 @@ fn parse_device_catalog(
         descriptions.insert(key.to_owned(), label.to_owned());
     }
 
+    let filter_available = |mut list: Vec<AudioDevice>| {
+        list.retain(|device| device.is_default || !unavailable.contains(&device.key));
+        list
+    };
     Ok(AudioDeviceCatalog {
-        inputs: parse_wpctl_devices(sources, "audio/source", &descriptions),
-        outputs: parse_wpctl_devices(sinks, "audio/sink", &descriptions),
+        inputs: filter_available(parse_wpctl_devices(sources, "audio/source", &descriptions)),
+        outputs: filter_available(parse_wpctl_devices(sinks, "audio/sink", &descriptions)),
     })
 }
 
@@ -363,8 +440,14 @@ pub(crate) fn prepare_call_devices(input: Option<&str>, output: Option<&str>) ->
     let sources = command_output("wpctl", &["list", "audio", "sources"]).map_err(|_| ())?;
     let sinks = command_output("wpctl", &["list", "audio", "sinks"]).map_err(|_| ())?;
     let catalog = parse_device_catalog(&dump, &sources, &sinks).map_err(|_| ())?;
+    let unavailable = serde_json::from_str::<Value>(&dump)
+        .ok()
+        .and_then(|doc| doc.as_array().map(|objects| unavailable_device_nodes(objects)))
+        .unwrap_or_default();
     let cards = parse_headset_cards(&dump);
-    let plan = plan_call_audio(saved_input, saved_output, &catalog, &cards);
+    let effective_input = if unavailable.contains(saved_input) { "" } else { saved_input };
+    let effective_output = if unavailable.contains(saved_output) { "" } else { saved_output };
+    let plan = plan_call_audio(effective_input, effective_output, &catalog, &cards);
     let mut prepared = PreparedCallAudio {
         input: nonempty(&plan.input),
         output: nonempty(&plan.output),
@@ -1407,5 +1490,64 @@ mod tests {
         assert!(playback_error.contains("saída de áudio"));
         assert!(!playback_error.contains("tom"));
         assert!(generic_playback_error.contains("trecho capturado"));
+    }
+
+    #[test]
+    fn unavailable_unplugged_port_is_hidden_and_falls_back_to_default_mic() {
+        let dump = serde_json::json!([
+            {
+                "id": 44,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "params": {
+                        "EnumRoute": [
+                            {"direction": "Input", "name": "[In] Mic2", "available": "no", "devices": [4]},
+                            {"direction": "Input", "name": "[In] Mic1", "available": "unknown", "devices": [5]}
+                        ]
+                    }
+                }
+            },
+            {
+                "id": 61,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "device.id": "44",
+                        "card.profile.device": "4",
+                        "media.class": "Audio/Source",
+                        "node.name": "alsa_input.HiFi__Mic2__source",
+                        "node.description": "Stereo Microphone"
+                    }
+                }
+            },
+            {
+                "id": 62,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "device.id": "44",
+                        "card.profile.device": "5",
+                        "media.class": "Audio/Source",
+                        "node.name": "alsa_input.HiFi__Mic1__source",
+                        "node.description": "Digital Microphone"
+                    }
+                }
+            }
+        ])
+        .to_string();
+        let sources = "61 alsa_input.HiFi__Mic2__source audio/source\n62 alsa_input.HiFi__Mic1__source audio/source *\n";
+        let catalog = parse_device_catalog(&dump, sources, "").unwrap();
+        assert_eq!(catalog.inputs.len(), 1);
+        assert_eq!(catalog.inputs[0].key, "alsa_input.HiFi__Mic1__source");
+
+        let objects: Vec<Value> = serde_json::from_str(&dump).unwrap();
+        let unavailable = unavailable_device_nodes(&objects);
+        assert!(unavailable.contains("alsa_input.HiFi__Mic2__source"));
+        assert!(!unavailable.contains("alsa_input.HiFi__Mic1__source"));
+
+        let saved_input = "alsa_input.HiFi__Mic2__source";
+        let effective_input = if unavailable.contains(saved_input) { "" } else { saved_input };
+        let plan = plan_call_audio(effective_input, "", &catalog, &[]);
+        assert_eq!(plan.input, "alsa_input.HiFi__Mic1__source");
     }
 }

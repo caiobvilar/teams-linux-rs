@@ -74,7 +74,7 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
             .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
         );
     }
-    let mut panel = column![tabs].spacing(12).height(Fill);
+    let mut panel = column![column![tabs, crate::divider()].spacing(0)].spacing(12).height(Fill);
     if let Some(status) = state.emoji_tab.unavailable() {
         panel = panel.push(
             container(text(status).size(14).style(ui_text(Tone::Secondary)))
@@ -82,12 +82,32 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
                 .center_y(Fill),
         );
     } else {
-        let search = text_input(tr("Find something fun"), &state.emoji_query)
-            .id("composer-emoji-search")
-            .size(16)
-            .padding([8, 12])
-            .on_input(AppMessage::EmojiSearchChanged)
-            .style(ui_input(true));
+        let search = container(
+            row![
+                text_input(tr("Find something fun"), &state.emoji_query)
+                    .id("composer-emoji-search")
+                    .size(15)
+                    .padding([8, 10])
+                    .on_input(AppMessage::EmojiSearchChanged)
+                    .style(|theme, status| text_input::Style {
+                        background: Color::TRANSPARENT.into(),
+                        border: Border::default(),
+                        ..ui_input(false)(theme, status)
+                    })
+                    .width(Fill),
+                container(icon_tone(Icon::Search, Tone::Secondary, 16.0))
+                    .padding(iced::Padding { right: 10.0, ..Default::default() }),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .style(|theme| container::Style {
+            background: Some(Background::Color(tone(theme, Tone::Canvas))),
+            border: Border::default()
+                .rounded(4.0)
+                .width(1.0)
+                .color(tone(theme, Tone::MenuBorder)),
+            ..Default::default()
+        });
         let searching = !state.emoji_query.trim().is_empty();
         let overview = state.emoji_tab == Tab::All;
         let category = if overview {
@@ -147,7 +167,7 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
     container(panel)
         .padding(12)
         .width(380)
-        .height(490)
+        .height(460)
         .style(crate::message_popup_style)
         .into()
 }

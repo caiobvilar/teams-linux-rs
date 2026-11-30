@@ -62,16 +62,16 @@ impl Page {
 pub fn view(state: &TeamsApp, width: f32) -> Element<'_, AppMessage> {
     let page = state.settings_page;
     let narrow = width < 1050.0;
-    let navigation_width = if narrow { 260.0 } else { 600.0_f32.min(width * 0.34) };
+    let navigation_width = if narrow { 260.0 } else { 420.0_f32.min(width * 0.28) };
     let header_height = crate::appearance::metrics::CHAT_HEADER;
-    let title = |label| container(text(label).size(22).font(semibold()).style(ui_text(Tone::Text)))
-        .height(header_height).center_y(header_height).padding([0, 40]).width(Fill);
+    let title = |label| container(text(label).size(20).font(semibold()).style(ui_text(Tone::Text)))
+        .height(header_height).center_y(header_height).padding([0, 28]).width(Fill);
     let mut navigation = column![
         container(iced::widget::text_input(tr("Find a setting (Ctrl+Alt+F)"), &state.settings_query)
             .id("settings-search").on_input(AppMessage::SettingsSearchChanged)
-            .size(18).padding([8, 16]).style(crate::appearance::ui_input(true)))
-            .padding(iced::Padding { left: 20.0, ..Default::default() }),
-    ].spacing(4);
+            .size(14).padding([8, 12]).style(crate::appearance::ui_input(true)))
+            .padding(iced::Padding { bottom: 8.0, ..Default::default() }),
+    ].spacing(2);
     if !state.settings_query.is_empty() {
         navigation = navigation.push(button(text(tr("Clear search")).size(13)).on_press(AppMessage::SettingsSearchChanged(String::new()))
             .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Accent, 4.0)));
@@ -82,20 +82,27 @@ pub fn view(state: &TeamsApp, width: f32) -> Element<'_, AppMessage> {
         count += 1;
         let selected = candidate == page;
         navigation = navigation.push(button(row![
-            crate::icon_tone(candidate.icon(), if selected { Tone::Accent } else { Tone::Secondary }, 20.0),
-            text(candidate.title()).size(18),
-        ].spacing(16).align_y(Alignment::Center))
-            .width(Fill).padding([8, 20]).on_press(AppMessage::SelectSettingsPage(candidate))
+            container(space::vertical())
+                .width(3)
+                .height(18)
+                .style(ui_surface(if selected { Tone::Accent } else { Tone::Transparent }, false, 1.5)),
+            crate::icon_tone(candidate.icon(), if selected { Tone::Accent } else { Tone::Secondary }, 18.0),
+            text(candidate.title())
+                .size(14)
+                .font(if selected { semibold() } else { crate::typography::regular() }),
+        ].spacing(12).align_y(Alignment::Center))
+            .width(Fill).padding([9, 12]).on_press(AppMessage::SelectSettingsPage(candidate))
             .style(ui_button(if selected { Tone::Selected } else { Tone::Transparent }, Tone::Hover, Tone::Text, 4.0)));
     }
     if count == 0 {
         navigation = navigation.push(text(tr("No settings found.")).size(14).style(ui_text(Tone::Secondary)));
     }
     let sidebar = container(column![title(tr("Settings")), crate::divider(),
-        container(scrollable(navigation).style(crate::ui_scroll)).padding([14, 20]).height(Fill),
-        container(button(row![crate::icon_tone(crate::Icon::Back, Tone::Secondary, 18.0),text(tr("Back to Teams")).size(16)].spacing(12).align_y(Alignment::Center))
-            .on_press(AppMessage::CloseSettings).padding([8, 16]).style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)))
-            .padding([18, 24]),
+        container(scrollable(navigation).style(crate::ui_scroll)).padding([14, 16]).height(Fill),
+        crate::divider(),
+        container(button(row![crate::icon_tone(crate::Icon::Back, Tone::Secondary, 16.0),text(tr("Back to Teams")).size(14)].spacing(10).align_y(Alignment::Center))
+            .on_press(AppMessage::CloseSettings).padding([8, 12]).width(Fill).style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)))
+            .padding([12, 16]),
     ].spacing(0)).width(navigation_width).height(Fill).style(ui_surface(Tone::Sidebar, false, 0.0));
     let body = match page {
         Page::Appearance => appearance_content(state),
@@ -125,68 +132,99 @@ pub fn view(state: &TeamsApp, width: f32) -> Element<'_, AppMessage> {
 }
 
 fn card<'a>(body: impl Into<Element<'a, AppMessage>>) -> Element<'a, AppMessage> {
-    container(body).width(Fill).padding(24).style(|theme| {
-        let mut style = ui_surface(Tone::Canvas, true, 8.0)(theme);
-        style.border.color = crate::appearance::tone(theme, Tone::SettingsBorder);
+    container(body).width(Fill).padding([18, 22]).style(|theme| {
+        let mut style = ui_surface(Tone::Canvas, true, 6.0)(theme);
+        style.border.color = crate::appearance::tone(theme, Tone::Border);
         style
     }).into()
+}
+
+fn secondary_button<'a>(
+    label: &'static str,
+    action: Option<AppMessage>,
+) -> Element<'a, AppMessage> {
+    button(text(label).size(13))
+        .padding([8, 14])
+        .on_press_maybe(action)
+        .style(|theme: &iced::Theme, status| {
+            let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+            style.border = iced::Border::default()
+                .rounded(4.0)
+                .width(1.0)
+                .color(crate::appearance::tone(theme, Tone::MenuBorder));
+            style
+        })
+        .into()
 }
 
 fn appearance_content(state: &TeamsApp) -> Element<'_, AppMessage> {
     let prefs = &state.preferences;
     let language_picker =
         iced::widget::pick_list(Language::ALL, Some(prefs.language), AppMessage::SetLanguage)
-            .text_size(16)
-            .padding([6, 12])
+            .text_size(14)
+            .padding([7, 12])
+            .width(220)
             .style(crate::appearance::ui_pick_list());
     let modes = [Appearance::Light, Appearance::Dark];
     let picker = iced::widget::pick_list(modes, Some(prefs.appearance), AppMessage::SetAppearance)
-        .text_size(16).padding([6, 12]).style(crate::appearance::ui_pick_list());
+        .text_size(14)
+        .padding([7, 12])
+        .width(220)
+        .style(crate::appearance::ui_pick_list());
     let mut tones = row![].spacing(14).align_y(Alignment::Center);
     for tone in crate::preferences::SkinTone::ALL {
-        let swatch = button(container(space::horizontal()).width(36).height(36).style(move |_| iced::widget::container::Style {
-            background: Some(crate::rgb(tone.color()).into()), border: iced::Border::default().rounded(18), ..Default::default()
+        let swatch = button(container(space::horizontal()).width(32).height(32).style(move |_| iced::widget::container::Style {
+            background: Some(crate::rgb(tone.color()).into()), border: iced::Border::default().rounded(16), ..Default::default()
         })).padding(0).on_press(AppMessage::SkinToneChanged(tone))
-            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 18.0));
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 16.0));
         tones = tones.push(crate::hint(column![swatch,
-            container(space::horizontal()).width(36).height(4).style(ui_surface(
-                if prefs.skin_tone == tone { Tone::Accent } else { Tone::Transparent }, false, 2.0)),
+            container(space::horizontal()).width(32).height(3).style(ui_surface(
+                if prefs.skin_tone == tone { Tone::Accent } else { Tone::Transparent }, false, 1.5)),
         ].spacing(6), format!("Skin tone: {}", tone.label())));
     }
-    column![card(row![
-        crate::icon_tone(crate::Icon::Settings, Tone::Secondary, 20.0),
-        text(tr("App language")).size(18).width(Fill),
-        language_picker,
-    ].spacing(20).align_y(Alignment::Center)),
-    card(row![
-        crate::icon_tone(crate::Icon::Theme, Tone::Secondary, 20.0),
-        column![text(tr("Theme")).size(18), text(tr("Choose how Teams looks.")).size(14).style(ui_text(Tone::Secondary))].spacing(4).width(Fill),
-        picker,
-    ].spacing(20).align_y(Alignment::Start).height(102)),
-    card(row![crate::icon_tone(crate::Icon::Reaction, Tone::Secondary, 20.0),
-        column![text(tr("Skin tone preference")).size(18),
-            text(tr("Emojis added from the picker use this skin tone.")).size(14).style(ui_text(Tone::Secondary)),
-            container(tones).padding([16, 0]),
-        ].spacing(4).width(Fill),
-    ].spacing(20))].spacing(14).into()
+    column![
+        card(row![
+            crate::icon_tone(crate::Icon::Theme, Tone::Secondary, 20.0),
+            column![
+                text(tr("Theme")).size(15).font(semibold()),
+                text(tr("Choose how Teams looks.")).size(13).style(ui_text(Tone::Secondary)),
+            ].spacing(3).width(Fill),
+            picker,
+        ].spacing(18).align_y(Alignment::Center)),
+        card(row![
+            crate::icon_tone(crate::Icon::Reaction, Tone::Secondary, 20.0),
+            column![
+                text(tr("Skin tone preference")).size(15).font(semibold()),
+                text(tr("Emojis added from the picker use this skin tone.")).size(13).style(ui_text(Tone::Secondary)),
+                container(tones).padding(iced::Padding { top: 14.0, bottom: 2.0, ..Default::default() }),
+            ].spacing(3).width(Fill),
+        ].spacing(18).align_y(Alignment::Start)),
+        card(row![
+            crate::icon_tone(crate::Icon::Settings, Tone::Secondary, 20.0),
+            column![
+                text(tr("App language")).size(15).font(semibold()),
+                text(tr("Choose the display language for Teams Linux.")).size(13).style(ui_text(Tone::Secondary)),
+            ].spacing(3).width(Fill),
+            language_picker,
+        ].spacing(18).align_y(Alignment::Center)),
+    ].spacing(12).into()
 }
 
 fn chats_content(state: &TeamsApp) -> Element<'_, AppMessage> {
     let prefs = &state.preferences;
     column![card(column![heading(tr("Chat and channel list")),
-        text(tr("Chat list width")).size(16),
+        text(tr("Chat list width")).size(15),
         row![slider(240..=560, prefs.chat_sidebar_width, AppMessage::SidebarWidthChanged).step(2u16).on_release(AppMessage::SavePreferences),
             text(format!("{} px", prefs.chat_sidebar_width)).size(14)].spacing(16).align_y(Alignment::Center),
-        button(text(tr("Teams reference proportions")).size(14)).on_press(AppMessage::ApplyTeamsReference).padding([8, 12])
-            .style(ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)),
-    ].spacing(16)),
+        secondary_button(tr("Teams reference proportions"), Some(AppMessage::ApplyTeamsReference)),
+    ].spacing(14)),
     card(column![
         heading(tr("When writing a message, press Enter to")),
-        text(tr("This setting applies to the plain message editor.")).size(14).style(ui_text(Tone::Secondary)),
-        iced::widget::radio(tr("Send the message"), true, Some(prefs.enter_sends), AppMessage::EnterSendsChanged).size(18).text_size(16),
-        iced::widget::radio(tr("Start a new line (select Send or press Ctrl+Enter to send)."), false, Some(prefs.enter_sends), AppMessage::EnterSendsChanged).size(18).text_size(16),
-    ].spacing(16)),
-    ].spacing(14).into()
+        text(tr("This setting applies to the plain message editor.")).size(13).style(ui_text(Tone::Secondary)),
+        iced::widget::radio(tr("Send the message"), true, Some(prefs.enter_sends), AppMessage::EnterSendsChanged).size(18).text_size(15),
+        iced::widget::radio(tr("Start a new line (select Send or press Ctrl+Enter to send)."), false, Some(prefs.enter_sends), AppMessage::EnterSendsChanged).size(18).text_size(15),
+    ].spacing(14)),
+    ].spacing(12).into()
 }
 
 /// The plain composer follows the user's Enter preference. Expanded formatting
@@ -354,16 +392,36 @@ fn audio_content(state: &TeamsApp) -> Element<'_, AppMessage> {
                     .style(crate::text_style(crate::rgb(0xa4262c))),
             );
         }
+        let can_echo_call = !state.echo_bot_call_starting
+            && state.native_call.is_none()
+            && state.prejoin.is_none()
+            && (state.session.is_some() || state.demo_mode);
         content = content.push(
             row![
+                button(text(if state.echo_bot_call_starting {
+                    tr("Starting test call…")
+                } else {
+                    tr("Make a test call")
+                }).size(14))
+                    .height(40)
+                    .padding([8, 16])
+                    .on_press_maybe(can_echo_call.then_some(AppMessage::StartEchoBotTestCall))
+                    .style(ui_button(Tone::Primary, Tone::Primary, Tone::OnPrimary, 4.0)),
                 button(text(tr("Test audio")).size(14))
-                    .height(44)
-                    .padding([10, 16])
+                    .height(40)
+                    .padding([8, 16])
                     .on_press_maybe(
                         (state.audio_test_busy.is_none() && state.audio_wizard_step.is_none())
                             .then_some(AppMessage::OpenAudioWizard),
                     )
-                    .style(ui_button(Tone::Primary, Tone::Primary, Tone::OnPrimary, 6.0)),
+                    .style(|theme: &iced::Theme, status| {
+                        let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                        style.border = iced::Border::default()
+                            .rounded(4.0)
+                            .width(1.0)
+                            .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                        style
+                    }),
                 space::horizontal(),
                 button(
                     text(if state.audio_devices_loading {
