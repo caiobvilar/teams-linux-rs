@@ -416,3 +416,549 @@ fn incoming_call_toast_stays_compact_in_bottom_right() {
     let rgba = capture(&mut renderer, &element, &tree, &node, &theme, size, 1.0);
     save_snapshot("incoming-call-toast.png", size, &rgba);
 }
+
+#[test]
+fn composer_multiline_selection_supports_out_of_bounds_drag_autoscroll_shift_click_and_word_drag() {
+    let sample = concat!(
+        "Kaleo, tudo bem? Tenho 3 casos de cliente que saíram da investigação da VGAT-1248 (cobrança indevida do motor) e que precisam de uma decisão de atendimento: manter ou cancelar a assinatura.\n",
+        "\n",
+        "  Contexto: os 3 contratos foram cancelados automaticamente no back por causa de um estorno, pela regra antiga, em que qualquer estorno cancelava o contrato (corrigida na VGAT-1181). Nenhum dos clientes pediu cancelamento. Só que a assinatura\n",
+        "  continuou ativa no motor, então o contrato aparece cancelado no back e a assinatura ainda pode cobrar.\n",
+        "\n",
+        "  1) CHC 170176 – assinatura voo_REZ56yoT\n",
+        "  - Estornou a 2ª parcela em 24/08 (motivo: comprou errado). As cobranças de 22/09, 22/10 e 22/11 foram recusadas.\n",
+        "  - O motor tenta cobrar de novo em 22/12. Precisa de decisão ANTES de 22/12.\n",
+        "\n",
+        "  2) CHC 131889 – assinatura voo_RrVtQA6y\n",
+        "  - Pagou 10 das 12 parcelas. Os 2 estornos (03/09 e 03/11) foram de cobrança em dobro, ou seja, o cliente não pediu para sair.\n",
+        "  - Hoje está travada no motor, sem cobrança.\n",
+        "  - Tudo indica que deveria continuar ativa, mas vale confirmar com o cliente.\n",
+        "\n",
+        "  3) CHC 45051 – assinatura voo_lFUlPMVW (anual)\n",
+        "  - A renovação de 2025 foi estornada como cobrança em dobro e a de 2026 como comprou errado.\n",
+        "  - Próxima tentativa só em 17/06/2027, então não é urgente."
+    );
+    let mut renderer = headless_renderer();
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.preferences.appearance = preferences::Appearance::Dark;
+    state.preferences.message_size = 16;
+    state.draft = sample.to_owned();
+    state.composer_content = crate::composer_decorations::Content::with_text(sample);
+    let theme = teams_theme(state.preferences.appearance);
+
+    let size = Size::new(1280, 720);
+    let mut tree = Tree::empty();
+    let dispatch = |state: &mut TeamsApp,
+                    tree: &mut Tree,
+                    renderer: &iced::Renderer,
+                    event: Option<(iced::Event, mouse::Cursor)>|
+     -> Rectangle {
+        let mut element = view_impl(state);
+        tree.diff(element.as_widget());
+        let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+        let node = element.as_widget_mut().layout(tree, renderer, &limits);
+        let viewport = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+        let mut messages = Vec::new();
+        if let Some((ev, cur)) = event {
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                tree,
+                &ev,
+                Layout::new(&node),
+                cur,
+                renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        }
+        #[derive(Default)]
+        struct FindEditor(Option<Rectangle>);
+        impl Operation for FindEditor {
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                bounds: Rectangle,
+                _: &mut dyn widget::operation::Focusable,
+            ) {
+                if id == Some(&widget::Id::new(composer_frame::RICH_EDITOR)) {
+                    self.0 = Some(bounds);
+                }
+            }
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+        }
+        let mut finder = FindEditor::default();
+        element.as_widget_mut().operate(tree, Layout::new(&node), renderer, &mut finder);
+        drop(element);
+        for message in messages {
+            let _ = update(state, message);
+        }
+        finder.0.expect("rich editor bounds")
+    };
+
+    let bounds = dispatch(&mut state, &mut tree, &renderer, None);
+
+    // 1) Click in line 0 and drag LEFT outside editor bounds: must select all the way to column 0.
+    let start_pt = iced::Point::new(bounds.x + 115.0, bounds.y + 20.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(start_pt),
+        )),
+    );
+    let far_left = iced::Point::new(bounds.x - 45.0, bounds.y + 20.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::CursorMoved { position: far_left }),
+            mouse::Cursor::Available(far_left),
+        )),
+    );
+    let left_sel = state.composer_content.selection().unwrap_or_default();
+    assert!(
+        left_sel.starts_with("Kaleo"),
+        "dragging past the left edge must select to column 0, got: {left_sel:?}"
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(far_left),
+        )),
+    );
+
+    // 2) Clicking near the previous drag origin right after a drag must NOT falsely trigger double-click!
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(start_pt),
+        )),
+    );
+    assert!(
+        state.composer_content.selection().is_none(),
+        "single click after a drag must clear selection rather than double-clicking, got: {:?}",
+        state.composer_content.selection()
+    );
+
+    // 3) Drag BELOW editor bounds and pump RedrawRequested: must auto-scroll all the way into section 3)!
+    let far_below = iced::Point::new(bounds.x + 320.0, bounds.y + bounds.height + 90.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::CursorMoved { position: far_below }),
+            mouse::Cursor::Available(far_below),
+        )),
+    );
+    let mut now = iced::time::Instant::now();
+    for _ in 0..16 {
+        now += std::time::Duration::from_millis(60);
+        dispatch(
+            &mut state,
+            &mut tree,
+            &renderer,
+            Some((
+                iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                mouse::Cursor::Available(far_below),
+            )),
+        );
+    }
+    let autoscroll_sel = state.composer_content.selection().unwrap_or_default();
+    assert!(
+        autoscroll_sel.contains("CHC 45051"),
+        "dragging below the editor must auto-scroll into off-screen bottom lines, got: {autoscroll_sel:?}"
+    );
+
+    // Snapshot with scrolled multi-paragraph selection + scrollbar!
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let rgba = capture(&mut renderer, &element, &tree, &node, &theme, size, 1.0);
+        save_snapshot("composer-selection-after.png", size, &rgba);
+    }
+
+    // Release and drag UPWARD from section 3 above the top edge: must auto-scroll back to line 0!
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(far_below),
+        )),
+    );
+    let bottom_pt = iced::Point::new(bounds.x + 150.0, bounds.y + bounds.height - 24.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(bottom_pt),
+        )),
+    );
+    let far_above = iced::Point::new(bounds.x + 10.0, bounds.y - 90.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::CursorMoved { position: far_above }),
+            mouse::Cursor::Available(far_above),
+        )),
+    );
+    for _ in 0..16 {
+        now += std::time::Duration::from_millis(60);
+        dispatch(
+            &mut state,
+            &mut tree,
+            &renderer,
+            Some((
+                iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                mouse::Cursor::Available(far_above),
+            )),
+        );
+    }
+    let up_sel = state.composer_content.selection().unwrap_or_default();
+    assert!(
+        up_sel.contains("Kaleo, tudo bem?"),
+        "dragging above the top edge must auto-scroll back up to line 0, got: {up_sel:?}"
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(far_above),
+        )),
+    );
+
+    // 4) Shift + Click extends selection from anchor across scrolled lines!
+    let anchor_pt = iced::Point::new(bounds.x + 14.0, bounds.y + 20.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(anchor_pt),
+        )),
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(anchor_pt),
+        )),
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                iced::keyboard::Modifiers::SHIFT,
+            )),
+            mouse::Cursor::Available(anchor_pt),
+        )),
+    );
+    let shift_target = iced::Point::new(bounds.x + 260.0, bounds.y + 104.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(shift_target),
+        )),
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(shift_target),
+        )),
+    );
+    let shift_sel = state.composer_content.selection().unwrap_or_default();
+    assert!(
+        shift_sel.starts_with("Kaleo") && shift_sel.contains("Contexto:"),
+        "Shift+Click must extend selection across paragraphs, got: {shift_sel:?}"
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                iced::keyboard::Modifiers::empty(),
+            )),
+            mouse::Cursor::Available(shift_target),
+        )),
+    );
+
+    // 5) Double-click selects exact single word (and populates draft_selection), and dragging extends by word!
+    let word_pt = iced::Point::new(bounds.x + 68.0, bounds.y + 20.0); // over "tudo"
+    for _ in 0..2 {
+        dispatch(
+            &mut state,
+            &mut tree,
+            &renderer,
+            Some((
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                mouse::Cursor::Available(word_pt),
+            )),
+        );
+        dispatch(
+            &mut state,
+            &mut tree,
+            &renderer,
+            Some((
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                mouse::Cursor::Available(word_pt),
+            )),
+        );
+    }
+    assert_eq!(
+        state.composer_content.selection().as_deref(),
+        Some("tudo"),
+        "double-clicking 'tudo' must select only 'tudo'"
+    );
+    assert!(
+        state.draft_selection.is_some(),
+        "double-click must populate draft_selection for formatting toolbar"
+    );
+
+    // Double-click + drag across "tudo bem" (without releasing 2nd click)
+    let word_start = iced::Point::new(bounds.x + 68.0, bounds.y + 20.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(word_start),
+        )),
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(word_start),
+        )),
+    );
+    // Use a fresh point on "Tenho" so click count resets cleanly to 1 -> 2
+    let tenho_pt = iced::Point::new(bounds.x + 150.0, bounds.y + 20.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(tenho_pt),
+        )),
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(tenho_pt),
+        )),
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(tenho_pt),
+        )),
+    );
+    let drag_word_pt = iced::Point::new(bounds.x + 215.0, bounds.y + 20.0); // mid "casos"
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::CursorMoved { position: drag_word_pt }),
+            mouse::Cursor::Available(drag_word_pt),
+        )),
+    );
+    let word_drag_sel = state.composer_content.selection().unwrap_or_default();
+    assert_eq!(
+        word_drag_sel, "Tenho 3 casos",
+        "double-click + drag must extend cleanly by whole words"
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(drag_word_pt),
+        )),
+    );
+
+    // 6) Capture top-of-document multi-paragraph selection (including empty-line pill!)
+    let p1_start = iced::Point::new(bounds.x + 14.0, bounds.y + 20.0);
+    let p2_mid = iced::Point::new(bounds.x + 300.0, bounds.y + 124.0);
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(p1_start),
+        )),
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::CursorMoved { position: p2_mid }),
+            mouse::Cursor::Available(p2_mid),
+        )),
+    );
+    dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            mouse::Cursor::Available(p2_mid),
+        )),
+    );
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let rgba = capture(&mut renderer, &element, &tree, &node, &theme, size, 1.0);
+        save_snapshot("composer-selection-top-after.png", size, &rgba);
+    }
+}
+
+#[test]
+fn holding_backspace_across_line_break_continues_deleting_to_empty() {
+    use iced::keyboard::{self, Key, Location, Modifiers, key::{Code, Named, Physical}};
+
+    let renderer = headless_renderer();
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.demo_mode = true;
+    state.drafts_loaded = true;
+    state.preferences.enter_sends = true;
+    let size = Size::new(1024, 720);
+    let viewport = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+    let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+    let mut tree = Tree::empty();
+
+    let send_key = |state: &mut TeamsApp, tree: &mut Tree, key: Key, physical: Code, text: Option<&str>, repeat: bool| {
+        let mut messages = Vec::new();
+        {
+            let mut element = view_impl(state);
+            tree.diff(element.as_widget());
+            let node = element.as_widget_mut().layout(tree, &renderer, &limits);
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: Physical::Code(physical),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: text.map(Into::into),
+                repeat,
+            });
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        }
+        for message in messages {
+            let was_editor = state.composer_uses_editor();
+            let task = update(state, message);
+            let now_editor = state.composer_uses_editor();
+            if was_editor != now_editor {
+                assert!(
+                    task.units() > 0,
+                    "editor mode transition ({was_editor} -> {now_editor}) must schedule focus restoration"
+                );
+                let mut next_el = view_impl(state);
+                tree.diff(next_el.as_widget());
+                let next_node = next_el.as_widget_mut().layout(tree, &renderer, &limits);
+                let next_layout = Layout::new(&next_node);
+                if now_editor {
+                    let mut op = widget::operation::focusable::focus(widget::Id::new(composer_frame::RICH_EDITOR));
+                    next_el.as_widget_mut().operate(tree, next_layout, &renderer, &mut op);
+                } else {
+                    let mut focus_op = widget::operation::focusable::focus(widget::Id::new(composer_frame::TEXT_INPUT));
+                    next_el.as_widget_mut().operate(tree, next_layout, &renderer, &mut focus_op);
+                    let pos = state.mention_composer.caret;
+                    let mut sel_op = widget::operation::text_input::select_range(
+                        widget::Id::new(composer_frame::TEXT_INPUT),
+                        pos,
+                        pos,
+                    );
+                    next_el.as_widget_mut().operate(tree, next_layout, &renderer, &mut sel_op);
+                }
+            }
+        }
+    };
+
+    // Start with "linha 1", break line with Shift+Enter, type "linha 2".
+    let _ = update(&mut state, AppMessage::DraftChanged("linha 1".into()));
+    let _ = update(&mut state, AppMessage::ComposerLineBreak(Some((7, 7))));
+    assert!(state.composer_uses_editor());
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut op = widget::operation::focusable::focus(widget::Id::new(composer_frame::RICH_EDITOR));
+        element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut op);
+    }
+    for ch in "linha 2".chars() {
+        let s = ch.to_string();
+        send_key(&mut state, &mut tree, Key::Character(s.clone().into()), Code::KeyA, Some(&s), false);
+    }
+    assert_eq!(state.draft, "linha 1\nlinha 2");
+
+    // Hold Backspace continuously across "linha 2", "\n", and "linha 1" all the way to empty.
+    for step in 0..15 {
+        send_key(&mut state, &mut tree, Key::Named(Named::Backspace), Code::Backspace, None, step > 0);
+    }
+    assert_eq!(state.draft, "", "held Backspace must continue past the deleted newline to empty");
+    assert!(!state.composer_uses_editor());
+
+    // Immediately typing without clicking must still go into the focused plain input.
+    send_key(&mut state, &mut tree, Key::Character("x".into()), Code::KeyX, Some("x"), false);
+    assert_eq!(state.draft, "x");
+}

@@ -235,12 +235,25 @@ pub fn view(state: &TeamsApp, width: iced::Length) -> Element<'static, AppMessag
             visible_count += 1;
         }
     } else if !grouped || !state.chat_organization.chats_collapsed {
+        let mut has_self_chat = false;
         for chat in &state.chats {
+            if graph::is_self_chat_thread(&chat.id) {
+                has_self_chat = true;
+            }
             if !listed_chat(state, chat, &query, grouped) {
                 continue;
             }
             visible_count += 1;
             conversations = conversations.push(chat_row_in(state, chat, fixed_width));
+        }
+        if !has_self_chat
+            && !query.is_empty()
+            && (state.session.is_some() || state.demo_mode)
+            && matches!(state.chat_list_filter, ChatListFilter::Recent | ChatListFilter::Chats)
+            && crate::self_chat_matches_query(state, &query)
+        {
+            visible_count += 1;
+            conversations = conversations.push(open_self_chat_row(state, fixed_width));
         }
     }
     if visible_count == 0 && (!grouped || !state.chat_organization.chats_collapsed) {
@@ -680,9 +693,76 @@ fn chats_by_id(state: &TeamsApp) -> HashMap<&str, &ChatSummary> {
     chats
 }
 
+fn open_self_chat_row(
+    state: &TeamsApp,
+    sidebar_width: Option<f32>,
+) -> Element<'static, AppMessage> {
+    let title = graph::self_chat_title(&state.user_name);
+    let subtitle = tr("Chat with yourself");
+    let text_budget = sidebar_width.map(|w| (w - 120.0).max(60.0));
+    let fitted_title = match text_budget {
+        Some(budget) => {
+            header_title::fit_with_font(&title, budget, appearance::metrics::CHAT_TITLE, typography::regular())
+        }
+        None => preview_line(&title, 160),
+    };
+    let fitted_subtitle = match text_budget {
+        Some(budget) => header_title::fit_with_font(
+            subtitle,
+            budget,
+            appearance::metrics::CHAT_PREVIEW,
+            typography::regular(),
+        ),
+        None => preview_line(subtitle, 160),
+    };
+    let avatar = state.person_avatar(
+        &state.user_name,
+        avatars::person_id(&state.user_id).as_deref(),
+        appearance::metrics::CHAT_AVATAR,
+    );
+    let details = column![
+        container(conversation_label(
+            fitted_title,
+            appearance::metrics::CHAT_TITLE,
+            typography::regular(),
+            Tone::Secondary,
+        ))
+        .width(Fill)
+        .clip(true),
+        container(conversation_label(
+            fitted_subtitle,
+            appearance::metrics::CHAT_PREVIEW,
+            typography::regular(),
+            Tone::Muted,
+        ))
+        .width(Fill)
+        .clip(true),
+    ]
+    .spacing(2)
+    .width(Fill);
+    button(
+        row![avatar, hint(details, format!("{title}\n{subtitle}"))]
+            .spacing(12)
+            .align_y(Alignment::Center),
+    )
+    .width(Fill)
+    .height(CHAT_ROW_HEIGHT)
+    .padding(iced::Padding {
+        top: 8.0,
+        right: 12.0,
+        bottom: 8.0,
+        left: 20.0,
+    })
+    .on_press(AppMessage::OpenSelfChat)
+    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 7.0))
+    .into()
+}
+
 fn listed_chat(state: &TeamsApp, chat: &ChatSummary, query: &str, grouped: bool) -> bool {
+    let matches_query = title_matches_query(&chat.title, query)
+        || (graph::is_self_chat_thread(&chat.id) && crate::self_chat_matches_query(state, query));
     chat_matches_filter(chat, state.chat_list_filter)
-        && title_matches_query(&chat.title, query)
+        && matches_query
         && !(grouped && state.chat_organization.is_favorite(&chat.id))
         && !(state.chat_list_filter == ChatListFilter::Drafts && !has_draft(state, &chat.id))
 }

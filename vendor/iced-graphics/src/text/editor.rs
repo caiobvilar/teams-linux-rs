@@ -17,9 +17,23 @@ use std::sync::{self, Arc, RwLock};
 #[derive(Debug, PartialEq)]
 pub struct Editor(Option<Arc<Internal>>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SelectionGranularity {
+    #[default]
+    Char,
+    Word {
+        anchor_start: cosmic_text::Cursor,
+        anchor_end: cosmic_text::Cursor,
+    },
+    Line {
+        anchor_line: usize,
+    },
+}
+
 struct Internal {
     editor: cosmic_text::Editor<'static>,
     selection: RwLock<Option<Selection>>,
+    selection_granularity: SelectionGranularity,
     font: Font,
     bounds: Size,
     topmost_line_changed: Option<usize>,
@@ -35,6 +49,46 @@ impl Editor {
     /// Returns the buffer of the [`Editor`].
     pub fn buffer(&self) -> &cosmic_text::Buffer {
         buffer_from_editor(&self.internal().editor)
+    }
+
+    /// Returns `(scroll_y, content_height, viewport_height)` in logical pixels.
+    pub fn scroll_metrics(&self) -> (f32, f32, f32) {
+        let internal = self.internal();
+        let buffer = buffer_from_editor(&internal.editor);
+        let metrics = buffer.metrics();
+        let default_lh = metrics.line_height.max(1.0);
+        let chars_per_line = if internal.bounds.width > 0.0 && metrics.font_size > 0.0 {
+            (internal.bounds.width / (metrics.font_size * 0.52)).max(1.0)
+        } else {
+            80.0
+        };
+        let scroll = buffer.scroll();
+        let mut scroll_y = scroll.vertical;
+        let mut total_height = 0.0;
+        for (idx, line) in buffer.lines.iter().enumerate() {
+            let line_h = if let Some(layout) = line.layout_opt() {
+                if layout.is_empty() {
+                    default_lh
+                } else {
+                    layout
+                        .iter()
+                        .map(|l| l.line_height_opt.unwrap_or(default_lh))
+                        .sum()
+                }
+            } else {
+                let wraps = ((line.text().chars().count() as f32) / chars_per_line)
+                    .ceil()
+                    .max(1.0);
+                wraps * default_lh
+            };
+            if idx < scroll.line {
+                scroll_y += line_h;
+            }
+            total_height += line_h;
+        }
+        let viewport_height = internal.bounds.height.max(0.0);
+        let max_scroll = (total_height - viewport_height).max(0.0);
+        (scroll_y.clamp(0.0, max_scroll), total_height, viewport_height)
     }
 
     /// Creates a [`Weak`] reference to the [`Editor`].
@@ -148,157 +202,227 @@ impl editor::Editor for Editor {
         let cursor = internal.editor.cursor();
         let buffer = buffer_from_editor(&internal.editor);
 
-        let cursor = match internal.editor.selection_bounds() {
-            Some((start, end)) => {
-                let line_height = buffer.metrics().line_height;
-                let selected_lines = end.line - start.line + 1;
+        let selection = match internal.editor.selection_bounds() {
+            Some((start, end)) if start != end => {
+                let mut regions = Vec::new();
+                let newline_pill = (buffer.metrics().font_size * 0.4).max(6.0);
+                let max_width = internal.bounds.width.max(0.0);
+                let mut runs = buffer.layout_runs().peekable();
 
-                let visual_lines_offset =
-                    visual_lines_offset(start.line, buffer);
+                while let Some(run) = runs.next() {
+                    if run.line_i < start.line || run.line_i > end.line {
+                        continue;
+                    }
 
-                let regions = buffer
-                    .lines
-                    .iter()
-                    .skip(start.line)
-                    .take(selected_lines)
-                    .enumerate()
-                    .flat_map(|(i, line)| {
-                        highlight_line(
-                            line,
-                            if i == 0 { start.index } else { 0 },
-                            if i == selected_lines - 1 {
-                                end.index
+                    let from = if run.line_i == start.line {
+                        start.index
+                    } else {
+                        0
+                    };
+                    let to = if run.line_i == end.line {
+                        end.index
+                    } else {
+                        run.text.len()
+                    };
+
+                    let is_last_visual_of_line = runs
+                        .peek()
+                        .is_none_or(|next| next.line_i != run.line_i);
+
+                    if run.glyphs.is_empty() {
+                        if run.line_i < end.line {
+                            let width = if max_width > 0.0 {
+                                newline_pill.min(max_width)
                             } else {
-                                line.text().len()
-                            },
-                        )
-                    })
-                    .enumerate()
-                    .filter_map(|(visual_line, (x, width))| {
-                        if width > 0.0 {
-                            Some(Rectangle {
-                                x,
+                                newline_pill
+                            };
+                            regions.push(Rectangle {
+                                x: 0.0,
+                                y: run.line_top,
                                 width,
-                                y: (visual_line as i32 + visual_lines_offset)
-                                    as f32
-                                    * line_height
-                                    - buffer.scroll().vertical,
-                                height: line_height,
-                            })
-                        } else {
-                            None
+                                height: run.line_height,
+                            });
                         }
-                    })
-                    .collect();
+                        continue;
+                    }
+
+                    let mut current_span: Option<(f32, f32)> = None;
+                    for glyph in run.glyphs {
+                        if glyph.end <= from || glyph.start >= to {
+                            if let Some((min_x, max_x)) = current_span.take() {
+                                if max_x > min_x {
+                                    regions.push(Rectangle {
+                                        x: min_x,
+                                        y: run.line_top,
+                                        width: max_x - min_x,
+                                        height: run.line_height,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+
+                        let (gx0, gx1) = glyph_slice_x(run.text, glyph, from, to);
+                        current_span = match current_span {
+                            Some((min_x, max_x)) => {
+                                Some((min_x.min(gx0), max_x.max(gx1)))
+                            }
+                            None => Some((gx0, gx1)),
+                        };
+                    }
+
+                    if let Some((min_x, mut max_x)) = current_span.take() {
+                        if is_last_visual_of_line && run.line_i < end.line {
+                            max_x += 4.0;
+                            if max_width > 0.0 {
+                                max_x = max_x.min(max_width);
+                            }
+                        }
+                        if max_x > min_x {
+                            regions.push(Rectangle {
+                                x: min_x,
+                                y: run.line_top,
+                                width: max_x - min_x,
+                                height: run.line_height,
+                            });
+                        }
+                    } else if is_last_visual_of_line
+                        && run.line_i < end.line
+                        && from == run.text.len()
+                    {
+                        let x = run
+                            .glyphs
+                            .last()
+                            .map(|g| g.x + g.w)
+                            .unwrap_or(0.0);
+                        let width = if max_width > 0.0 {
+                            (newline_pill).min((max_width - x).max(0.0))
+                        } else {
+                            newline_pill
+                        };
+                        if width > 0.0 {
+                            regions.push(Rectangle {
+                                x,
+                                y: run.line_top,
+                                width,
+                                height: run.line_height,
+                            });
+                        }
+                    }
+                }
 
                 Selection::Range(regions)
             }
             _ => {
-                let line_height = buffer.metrics().line_height;
+                let mut caret_pos = None;
+                let mut prev_same_line: Option<(f32, f32)> = None;
+                let mut runs = buffer.layout_runs().peekable();
 
-                let visual_lines_offset =
-                    visual_lines_offset(cursor.line, buffer);
-
-                let line = buffer
-                    .lines
-                    .get(cursor.line)
-                    .expect("Cursor line should be present");
-
-                let layout =
-                    line.layout_opt().expect("Line layout should be cached");
-
-                let mut lines = layout.iter().enumerate();
-
-                let (visual_line, offset) = lines
-                    .find_map(|(i, line)| {
-                        let start = line
-                            .glyphs
-                            .first()
-                            .map(|glyph| glyph.start)
-                            .unwrap_or(0);
-                        let end = line
-                            .glyphs
-                            .last()
-                            .map(|glyph| glyph.end)
-                            .unwrap_or(0);
-
-                        let is_cursor_before_start = start > cursor.index;
-
-                        let is_cursor_before_end = match cursor.affinity {
-                            cosmic_text::Affinity::Before => {
-                                cursor.index <= end
-                            }
-                            cosmic_text::Affinity::After => cursor.index < end,
-                        };
-
-                        if is_cursor_before_start {
-                            // Sometimes, the glyph we are looking for is right
-                            // between lines. This can happen when a line wraps
-                            // on a space.
-                            // In that case, we can assume the cursor is at the
-                            // end of the previous line.
-                            // i is guaranteed to be > 0 because `start` is always
-                            // 0 for the first line, so there is no way for the
-                            // cursor to be before it.
-                            Some((i - 1, layout[i - 1].w))
-                        } else if is_cursor_before_end {
-                            let offset = line
-                                .glyphs
-                                .iter()
-                                .take_while(|glyph| cursor.index > glyph.start)
-                                .map(|glyph| glyph.w)
-                                .sum();
-
-                            Some((i, offset))
-                        } else {
-                            None
+                while let Some(run) = runs.next() {
+                    if run.line_i != cursor.line {
+                        if run.line_i > cursor.line {
+                            break;
                         }
-                    })
-                    .unwrap_or((
-                        layout.len().saturating_sub(1),
-                        layout.last().map(|line| line.w).unwrap_or(0.0),
-                    ));
+                        continue;
+                    }
 
-                Selection::Caret(Point::new(
-                    offset,
-                    (visual_lines_offset + visual_line as i32) as f32
-                        * line_height
-                        - buffer.scroll().vertical,
-                ))
+                    if run.glyphs.is_empty() {
+                        caret_pos = Some(Point::new(0.0, run.line_top));
+                        break;
+                    }
+
+                    let first_start =
+                        run.glyphs.first().map(|g| g.start).unwrap_or(0);
+                    let last_end =
+                        run.glyphs.last().map(|g| g.end).unwrap_or(0);
+                    let is_last_visual_of_line = runs
+                        .peek()
+                        .is_none_or(|next| next.line_i != run.line_i);
+
+                    if cursor.index < first_start {
+                        if let Some((px, py)) = prev_same_line {
+                            caret_pos = Some(Point::new(px, py));
+                        } else {
+                            caret_pos = Some(Point::new(0.0, run.line_top));
+                        }
+                        break;
+                    }
+
+                    let matches_here = match cursor.affinity {
+                        cosmic_text::Affinity::Before => {
+                            cursor.index <= last_end || is_last_visual_of_line
+                        }
+                        cosmic_text::Affinity::After => {
+                            cursor.index < last_end || is_last_visual_of_line
+                        }
+                    };
+
+                    let end_x = run
+                        .glyphs
+                        .last()
+                        .map(|g| {
+                            if g.level.is_rtl() {
+                                g.x
+                            } else {
+                                g.x + g.w
+                            }
+                        })
+                        .unwrap_or(0.0);
+
+                    if matches_here {
+                        let x = caret_x_in_run(&run, cursor.index)
+                            .unwrap_or(end_x);
+                        caret_pos = Some(Point::new(x, run.line_top));
+                        break;
+                    }
+
+                    prev_same_line = Some((end_x, run.line_top));
+                }
+
+                let point = caret_pos.unwrap_or_else(|| {
+                    Point::new(0.0, -buffer.metrics().line_height * 2.0)
+                });
+                Selection::Caret(point)
             }
         };
 
         *internal.selection.write().expect("Write to cursor cache") =
-            Some(cursor.clone());
+            Some(selection.clone());
 
-        cursor
+        selection
     }
 
     fn cursor(&self) -> Cursor {
         let editor = &self.internal().editor;
+        let active = editor.cursor();
 
-        let position = {
-            let cursor = editor.cursor();
+        if let Some((start, end)) = editor.selection_bounds()
+            && start != end
+        {
+            let (position, selection) = if active == start {
+                (start, end)
+            } else {
+                (end, start)
+            };
 
-            Position {
-                line: cursor.line,
-                column: cursor.index,
-            }
-        };
-
-        let selection = match editor.selection() {
-            cosmic_text::Selection::None => None,
-            cosmic_text::Selection::Normal(cursor)
-            | cosmic_text::Selection::Line(cursor)
-            | cosmic_text::Selection::Word(cursor) => Some(Position {
-                line: cursor.line,
-                column: cursor.index,
-            }),
-        };
+            return Cursor {
+                position: Position {
+                    line: position.line,
+                    column: position.index,
+                },
+                selection: Some(Position {
+                    line: selection.line,
+                    column: selection.index,
+                }),
+            };
+        }
 
         Cursor {
-            position,
-            selection,
+            position: Position {
+                line: active.line,
+                column: active.index,
+            },
+            selection: None,
         }
     }
 
@@ -312,6 +436,8 @@ impl editor::Editor for Editor {
             match action {
                 // Motion events
                 Action::Move(motion) => {
+                    internal.selection_granularity = SelectionGranularity::Char;
+
                     if let Some((start, end)) = editor.selection_bounds() {
                         editor.set_selection(cosmic_text::Selection::None);
 
@@ -345,9 +471,25 @@ impl editor::Editor for Editor {
 
                 // Selection events
                 Action::Select(motion) => {
+                    internal.selection_granularity = SelectionGranularity::Char;
                     let cursor = editor.cursor();
 
-                    if editor.selection_bounds().is_none() {
+                    if let Some((start, end)) = editor.selection_bounds() {
+                        if !matches!(
+                            editor.selection(),
+                            cosmic_text::Selection::Normal(_)
+                        ) {
+                            let (anchor, active) = if cursor == start {
+                                (end, start)
+                            } else {
+                                (start, end)
+                            };
+                            editor.set_selection(
+                                cosmic_text::Selection::Normal(anchor),
+                            );
+                            editor.set_cursor(active);
+                        }
+                    } else {
                         editor.set_selection(cosmic_text::Selection::Normal(
                             cursor,
                         ));
@@ -368,15 +510,76 @@ impl editor::Editor for Editor {
                 }
                 Action::SelectWord => {
                     let cursor = editor.cursor();
+                    let (start_idx, end_idx) = {
+                        let buffer = buffer_from_editor(editor);
+                        buffer
+                            .lines
+                            .get(cursor.line)
+                            .map(|line| {
+                                word_bounds(
+                                    line.text(),
+                                    cursor.index,
+                                    cursor.affinity,
+                                )
+                            })
+                            .unwrap_or((cursor.index, cursor.index))
+                    };
+                    let anchor_start = cosmic_text::Cursor::new(
+                        cursor.line,
+                        start_idx,
+                    );
+                    let anchor_end = cosmic_text::Cursor::new_with_affinity(
+                        cursor.line,
+                        end_idx,
+                        cosmic_text::Affinity::Before,
+                    );
 
-                    editor.set_selection(cosmic_text::Selection::Word(cursor));
+                    if start_idx < end_idx {
+                        editor.set_selection(cosmic_text::Selection::Normal(
+                            anchor_start,
+                        ));
+                        editor.set_cursor(anchor_end);
+                    } else {
+                        editor.set_selection(cosmic_text::Selection::None);
+                    }
+                    internal.selection_granularity =
+                        SelectionGranularity::Word {
+                            anchor_start,
+                            anchor_end,
+                        };
                 }
                 Action::SelectLine => {
                     let cursor = editor.cursor();
-
-                    editor.set_selection(cosmic_text::Selection::Line(cursor));
+                    let line_len = {
+                        let buffer = buffer_from_editor(editor);
+                        buffer
+                            .lines
+                            .get(cursor.line)
+                            .map(|line| line.text().len())
+                            .unwrap_or(0)
+                    };
+                    let line_start = cosmic_text::Cursor::new(cursor.line, 0);
+                    let line_end = cosmic_text::Cursor::new_with_affinity(
+                        cursor.line,
+                        line_len,
+                        cosmic_text::Affinity::Before,
+                    );
+                    if line_len > 0 {
+                        editor.set_selection(cosmic_text::Selection::Normal(
+                            line_start,
+                        ));
+                        editor.set_cursor(line_end);
+                    } else {
+                        editor.set_selection(cosmic_text::Selection::None);
+                        editor.set_cursor(line_start);
+                    }
+                    internal.selection_granularity =
+                        SelectionGranularity::Line {
+                            anchor_line: cursor.line,
+                        };
                 }
                 Action::SelectAll => {
+                    internal.selection_granularity = SelectionGranularity::Char;
                     let buffer = buffer_from_editor(editor);
 
                     if buffer.lines.len() > 1
@@ -406,6 +609,7 @@ impl editor::Editor for Editor {
 
                 // Editing events
                 Action::Edit(edit) => {
+                    internal.selection_granularity = SelectionGranularity::Char;
                     let topmost_line_before_edit = editor
                         .selection_bounds()
                         .map(|(start, _)| start)
@@ -467,29 +671,141 @@ impl editor::Editor for Editor {
 
                 // Mouse events
                 Action::Click(position) => {
-                    editor.action(
-                        font_system.raw(),
-                        cosmic_text::Action::Click {
-                            x: position.x as i32,
-                            y: position.y as i32,
-                        },
-                    );
+                    internal.selection_granularity = SelectionGranularity::Char;
+                    editor.set_selection(cosmic_text::Selection::None);
+                    let hit = {
+                        let buffer = buffer_from_editor(editor);
+                        hit_test(buffer, position.x, position.y)
+                    };
+                    if let Some(new_cursor) = hit {
+                        editor.set_cursor(new_cursor);
+                    }
                 }
                 Action::Drag(position) => {
-                    editor.action(
-                        font_system.raw(),
-                        cosmic_text::Action::Drag {
-                            x: position.x as i32,
-                            y: position.y as i32,
-                        },
-                    );
+                    let hit = {
+                        let buffer = buffer_from_editor(editor);
+                        hit_test(buffer, position.x, position.y)
+                    };
+                    let Some(hit_cursor) = hit else {
+                        return;
+                    };
 
-                    // Deselect if selection matches cursor position
-                    if let Some((start, end)) = editor.selection_bounds()
-                        && start.line == end.line
-                        && start.index == end.index
-                    {
-                        editor.set_selection(cosmic_text::Selection::None);
+                    match internal.selection_granularity {
+                        SelectionGranularity::Char => {
+                            if editor.selection()
+                                == cosmic_text::Selection::None
+                            {
+                                let anchor = editor.cursor();
+                                editor.set_selection(
+                                    cosmic_text::Selection::Normal(anchor),
+                                );
+                            }
+                            editor.set_cursor(hit_cursor);
+
+                            // Deselect if selection matches cursor position
+                            if let Some((start, end)) = editor.selection_bounds()
+                                && start.line == end.line
+                                && start.index == end.index
+                            {
+                                editor.set_selection(
+                                    cosmic_text::Selection::None,
+                                );
+                            }
+                        }
+                        SelectionGranularity::Word {
+                            anchor_start,
+                            anchor_end,
+                        } => {
+                            let (w_start, w_end) = {
+                                let buffer = buffer_from_editor(editor);
+                                buffer
+                                    .lines
+                                    .get(hit_cursor.line)
+                                    .map(|line| {
+                                        word_bounds(
+                                            line.text(),
+                                            hit_cursor.index,
+                                            hit_cursor.affinity,
+                                        )
+                                    })
+                                    .unwrap_or((
+                                        hit_cursor.index,
+                                        hit_cursor.index,
+                                    ))
+                            };
+                            let hit_start = cosmic_text::Cursor::new(
+                                hit_cursor.line,
+                                w_start,
+                            );
+                            let hit_end =
+                                cosmic_text::Cursor::new_with_affinity(
+                                    hit_cursor.line,
+                                    w_end,
+                                    cosmic_text::Affinity::Before,
+                                );
+                            if cursor_order(hit_cursor, anchor_start)
+                                == std::cmp::Ordering::Less
+                            {
+                                editor.set_selection(
+                                    cosmic_text::Selection::Normal(anchor_end),
+                                );
+                                editor.set_cursor(hit_start);
+                            } else {
+                                editor.set_selection(
+                                    cosmic_text::Selection::Normal(
+                                        anchor_start,
+                                    ),
+                                );
+                                editor.set_cursor(hit_end);
+                            }
+                        }
+                        SelectionGranularity::Line { anchor_line } => {
+                            let (anchor_len, hit_len) = {
+                                let buffer = buffer_from_editor(editor);
+                                (
+                                    buffer
+                                        .lines
+                                        .get(anchor_line)
+                                        .map(|l| l.text().len())
+                                        .unwrap_or(0),
+                                    buffer
+                                        .lines
+                                        .get(hit_cursor.line)
+                                        .map(|l| l.text().len())
+                                        .unwrap_or(0),
+                                )
+                            };
+                            if hit_cursor.line < anchor_line {
+                                editor.set_selection(
+                                    cosmic_text::Selection::Normal(
+                                        cosmic_text::Cursor::new(
+                                            anchor_line,
+                                            anchor_len,
+                                        ),
+                                    ),
+                                );
+                                editor.set_cursor(cosmic_text::Cursor::new(
+                                    hit_cursor.line,
+                                    0,
+                                ));
+                            } else {
+                                editor.set_selection(
+                                    cosmic_text::Selection::Normal(
+                                        cosmic_text::Cursor::new(
+                                            anchor_line,
+                                            0,
+                                        ),
+                                    ),
+                                );
+                                editor.set_cursor(
+                                    cosmic_text::Cursor::new_with_affinity(
+                                        hit_cursor.line,
+                                        hit_len,
+                                        cosmic_text::Affinity::Before,
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
                 Action::Scroll { lines } => {
@@ -502,6 +818,7 @@ impl editor::Editor for Editor {
                                     .line_height,
                         },
                     );
+                    editor.shape_as_needed(font_system.raw(), false);
                 }
             }
         });
@@ -509,6 +826,7 @@ impl editor::Editor for Editor {
 
     fn move_to(&mut self, cursor: Cursor) {
         self.with_internal_mut(|internal| {
+            internal.selection_granularity = SelectionGranularity::Char;
             // TODO: Expose `Affinity`
             internal.editor.set_cursor(cosmic_text::Cursor {
                 line: cursor.position.line,
@@ -526,6 +844,8 @@ impl editor::Editor for Editor {
                             affinity: cosmic_text::Affinity::Before,
                         },
                     ));
+            } else {
+                internal.editor.set_selection(cosmic_text::Selection::None);
             }
         });
     }
@@ -650,9 +970,7 @@ impl editor::Editor for Editor {
             .find_map(|(i, line)| {
                 let visible_lines = line
                     .layout_opt()
-                    .as_ref()
-                    .expect("Line layout should be cached")
-                    .len() as i32;
+                    .map_or(1, Vec::len) as i32;
 
                 if window > visible_lines {
                     window -= visible_lines;
@@ -748,6 +1066,7 @@ impl Default for Internal {
                 },
             )),
             selection: RwLock::new(None),
+            selection_granularity: SelectionGranularity::Char,
             font: Font::default(),
             bounds: Size::ZERO,
             topmost_line_changed: None,
@@ -789,66 +1108,315 @@ impl PartialEq for Weak {
     }
 }
 
-fn highlight_line(
-    line: &cosmic_text::BufferLine,
-    from: usize,
-    to: usize,
-) -> impl Iterator<Item = (f32, f32)> + '_ {
-    let layout = line.layout_opt().map(Vec::as_slice).unwrap_or_default();
-
-    layout.iter().map(move |visual_line| {
-        let start = visual_line
-            .glyphs
-            .first()
-            .map(|glyph| glyph.start)
-            .unwrap_or(0);
-        let end = visual_line
-            .glyphs
-            .last()
-            .map(|glyph| glyph.end)
-            .unwrap_or(0);
-
-        let range = start.max(from)..end.min(to);
-
-        if range.is_empty() {
-            (0.0, 0.0)
-        } else if range.start == start && range.end == end {
-            (0.0, visual_line.w)
-        } else {
-            let first_glyph = visual_line
-                .glyphs
-                .iter()
-                .position(|glyph| range.start <= glyph.start)
-                .unwrap_or(0);
-
-            let mut glyphs = visual_line.glyphs.iter();
-
-            let x =
-                glyphs.by_ref().take(first_glyph).map(|glyph| glyph.w).sum();
-
-            let width: f32 = glyphs
-                .take_while(|glyph| range.end > glyph.start)
-                .map(|glyph| glyph.w)
-                .sum();
-
-            (x, width)
-        }
-    })
+fn cursor_order(
+    a: cosmic_text::Cursor,
+    b: cosmic_text::Cursor,
+) -> std::cmp::Ordering {
+    a.line.cmp(&b.line).then_with(|| a.index.cmp(&b.index))
 }
 
-fn visual_lines_offset(line: usize, buffer: &cosmic_text::Buffer) -> i32 {
-    let scroll = buffer.scroll();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharKind {
+    Word,
+    Space,
+    Punct,
+}
 
-    let start = scroll.line.min(line);
-    let end = scroll.line.max(line);
+fn char_kind(c: char) -> CharKind {
+    if c.is_alphanumeric() || c == '_' {
+        CharKind::Word
+    } else if c.is_whitespace() {
+        CharKind::Space
+    } else {
+        CharKind::Punct
+    }
+}
 
-    let visual_lines_offset: usize = buffer.lines[start..]
+fn word_bounds(
+    text: &str,
+    byte_index: usize,
+    affinity: cosmic_text::Affinity,
+) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+
+    let clamped = byte_index.min(text.len());
+    // Choose the character that was clicked: if affinity is Before (right half
+    // of a glyph or end-of-line), prefer the character ending at `clamped`.
+    let target_start = if clamped == text.len()
+        || (clamped > 0 && affinity == cosmic_text::Affinity::Before)
+    {
+        text[..clamped]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    } else {
+        // Snap down to valid char boundary if needed.
+        let mut i = clamped;
+        while i > 0 && !text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    };
+
+    let Some(target_char) = text[target_start..].chars().next() else {
+        return (0, 0);
+    };
+    let kind = char_kind(target_char);
+
+    if kind == CharKind::Punct {
+        return (target_start, target_start + target_char.len_utf8());
+    }
+
+    let mut start = target_start;
+    for (i, c) in text[..target_start].char_indices().rev() {
+        if char_kind(c) == kind {
+            start = i;
+        } else {
+            break;
+        }
+    }
+
+    let mut end = target_start + target_char.len_utf8();
+    for (rel, c) in text[end..].char_indices() {
+        if char_kind(c) == kind {
+            end = target_start + target_char.len_utf8() + rel + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    (start, end)
+}
+
+fn glyph_slice_x(
+    text: &str,
+    glyph: &cosmic_text::LayoutGlyph,
+    from: usize,
+    to: usize,
+) -> (f32, f32) {
+    let sel_start = from.max(glyph.start);
+    let sel_end = to.min(glyph.end);
+    if sel_start <= glyph.start && sel_end >= glyph.end {
+        return (glyph.x, glyph.x + glyph.w);
+    }
+
+    let cluster = text.get(glyph.start..glyph.end).unwrap_or("");
+    let total_chars = cluster.chars().count();
+    if total_chars <= 1 {
+        return (glyph.x, glyph.x + glyph.w);
+    }
+
+    let before_chars = cluster
+        .char_indices()
+        .take_while(|(i, _)| glyph.start + i < sel_start)
+        .count();
+    let end_chars = cluster
+        .char_indices()
+        .take_while(|(i, _)| glyph.start + i < sel_end)
+        .count();
+
+    let step = glyph.w / total_chars as f32;
+    if glyph.level.is_rtl() {
+        let x1 = glyph.x + glyph.w - before_chars as f32 * step;
+        let x0 = glyph.x + glyph.w - end_chars as f32 * step;
+        (x0.min(x1), x0.max(x1))
+    } else {
+        let x0 = glyph.x + before_chars as f32 * step;
+        let x1 = glyph.x + end_chars as f32 * step;
+        (x0, x1)
+    }
+}
+
+fn caret_x_in_run(
+    run: &cosmic_text::LayoutRun<'_>,
+    index: usize,
+) -> Option<f32> {
+    for glyph in run.glyphs {
+        if index == glyph.start {
+            return Some(if glyph.level.is_rtl() {
+                glyph.x + glyph.w
+            } else {
+                glyph.x
+            });
+        }
+        if index > glyph.start && index < glyph.end {
+            let cluster = run.text.get(glyph.start..glyph.end).unwrap_or("");
+            let total = cluster.chars().count().max(1);
+            let before = cluster
+                .char_indices()
+                .take_while(|(i, _)| glyph.start + i < index)
+                .count();
+            let offset = glyph.w * (before as f32 / total as f32);
+            return Some(if glyph.level.is_rtl() {
+                glyph.x + glyph.w - offset
+            } else {
+                glyph.x + offset
+            });
+        }
+        if index == glyph.end {
+            return Some(if glyph.level.is_rtl() {
+                glyph.x
+            } else {
+                glyph.x + glyph.w
+            });
+        }
+    }
+    None
+}
+
+fn hit_test(
+    buffer: &cosmic_text::Buffer,
+    x: f32,
+    y: f32,
+) -> Option<cosmic_text::Cursor> {
+    let runs: Vec<_> = buffer.layout_runs().collect();
+    if runs.is_empty() {
+        return buffer.hit(x, y);
+    }
+
+    // Match the run containing `y`, or clamp cleanly to the first/last visible run.
+    let target_run = if let Some(run) = runs
         .iter()
-        .take(end - start)
-        .map(|line| line.layout_opt().map(Vec::len).unwrap_or_default())
-        .sum();
+        .find(|run| y >= run.line_top && y < run.line_top + run.line_height)
+    {
+        run
+    } else if y < runs[0].line_top {
+        runs.iter()
+            .find(|run| run.line_top + run.line_height > 4.0)
+            .unwrap_or(&runs[0])
+    } else {
+        let last = runs.last().unwrap();
+        // If clicking well below the final line of the entire buffer, go to end of buffer.
+        let is_doc_end = last.line_i + 1 == buffer.lines.len()
+            && buffer.lines[last.line_i]
+                .layout_opt()
+                .is_none_or(|layout| {
+                    layout
+                        .last()
+                        .and_then(|l| l.glyphs.last())
+                        .map(|g| g.end)
+                        == last.glyphs.last().map(|g| g.end)
+                });
+        if is_doc_end && y >= last.line_top + last.line_height {
+            let index = last
+                .glyphs
+                .last()
+                .map(|g| g.end)
+                .unwrap_or(0);
+            return Some(cosmic_text::Cursor::new_with_affinity(
+                last.line_i,
+                index,
+                cosmic_text::Affinity::Before,
+            ));
+        }
+        last
+    };
 
-    visual_lines_offset as i32 * if scroll.line < line { 1 } else { -1 }
+    if target_run.rtl {
+        return buffer.hit(x, target_run.line_top + target_run.line_height * 0.5);
+    }
+
+    Some(hit_ltr_run(target_run, x))
+}
+
+fn hit_ltr_run(
+    run: &cosmic_text::LayoutRun<'_>,
+    x: f32,
+) -> cosmic_text::Cursor {
+    if run.glyphs.is_empty() {
+        return cosmic_text::Cursor::new(run.line_i, 0);
+    }
+
+    let first = &run.glyphs[0];
+    if x <= first.x {
+        return cosmic_text::Cursor::new_with_affinity(
+            run.line_i,
+            first.start,
+            cosmic_text::Affinity::After,
+        );
+    }
+
+    let last = run.glyphs.last().unwrap();
+    if x >= last.x + last.w {
+        return cosmic_text::Cursor::new_with_affinity(
+            run.line_i,
+            last.end,
+            cosmic_text::Affinity::Before,
+        );
+    }
+
+    let mut prev: Option<&cosmic_text::LayoutGlyph> = None;
+    for glyph in run.glyphs {
+        if x < glyph.x {
+            // Fell in a subpixel gap between `prev` and `glyph`: pick closer edge.
+            if let Some(prev) = prev {
+                let dist_prev = (x - (prev.x + prev.w)).abs();
+                let dist_curr = (glyph.x - x).abs();
+                if dist_prev <= dist_curr {
+                    return cosmic_text::Cursor::new_with_affinity(
+                        run.line_i,
+                        prev.end,
+                        cosmic_text::Affinity::Before,
+                    );
+                }
+            }
+            return cosmic_text::Cursor::new_with_affinity(
+                run.line_i,
+                glyph.start,
+                cosmic_text::Affinity::After,
+            );
+        }
+
+        if x <= glyph.x + glyph.w {
+            let cluster = run.text.get(glyph.start..glyph.end).unwrap_or("");
+            let chars: Vec<(usize, char)> = cluster.char_indices().collect();
+            if chars.len() > 1 && glyph.w > 0.0 {
+                let step = glyph.w / chars.len() as f32;
+                let rel = ((x - glyph.x) / step).clamp(0.0, chars.len() as f32);
+                let idx = (rel.floor() as usize).min(chars.len() - 1);
+                let frac = rel - idx as f32;
+                let (char_off, ch) = chars[idx];
+                return if frac >= 0.5 {
+                    cosmic_text::Cursor::new_with_affinity(
+                        run.line_i,
+                        glyph.start + char_off + ch.len_utf8(),
+                        cosmic_text::Affinity::Before,
+                    )
+                } else {
+                    cosmic_text::Cursor::new_with_affinity(
+                        run.line_i,
+                        glyph.start + char_off,
+                        cosmic_text::Affinity::After,
+                    )
+                };
+            }
+
+            return if x >= glyph.x + glyph.w * 0.5 {
+                cosmic_text::Cursor::new_with_affinity(
+                    run.line_i,
+                    glyph.end,
+                    cosmic_text::Affinity::Before,
+                )
+            } else {
+                cosmic_text::Cursor::new_with_affinity(
+                    run.line_i,
+                    glyph.start,
+                    cosmic_text::Affinity::After,
+                )
+            };
+        }
+
+        prev = Some(glyph);
+    }
+
+    cosmic_text::Cursor::new_with_affinity(
+        run.line_i,
+        last.end,
+        cosmic_text::Affinity::Before,
+    )
 }
 
 fn to_motion(motion: Motion) -> cosmic_text::Motion {

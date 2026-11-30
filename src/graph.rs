@@ -149,9 +149,46 @@ struct OwnProfile {
     company_name: Option<String>,
 }
 
-/// Private feeds (48:) are notification/call-log streams, not user chats.
+pub const SELF_CHAT_ID: &str = "48:notes";
+
+/// Microsoft Teams stores the official "Chat with yourself" thread as `48:notes`.
+pub fn is_self_chat_thread(id: &str) -> bool {
+    id.trim().eq_ignore_ascii_case(SELF_CHAT_ID)
+}
+
+pub fn self_chat_title(own_name: &str) -> String {
+    let name = own_name.trim();
+    let you = crate::i18n::tr("You");
+    if name.is_empty() {
+        you.to_owned()
+    } else {
+        format!("{name} ({you})")
+    }
+}
+
+pub fn self_chat_summary(owner: &str, own_name: &str) -> ChatSummary {
+    ChatSummary {
+        id: SELF_CHAT_ID.to_owned(),
+        title: self_chat_title(own_name),
+        peer_name_verified: !own_name.trim().is_empty(),
+        subtitle: crate::i18n::tr("Chat with yourself").into(),
+        preview: "Sem mensagens".into(),
+        person_id: crate::avatars::person_id(owner),
+        is_group: false,
+        group_avatar: Default::default(),
+        last_message_time: None,
+        last_message_is_mine: None,
+        muted: None,
+        hidden: Some(false),
+        unread: Some(false),
+    }
+}
+
+/// Private feeds (48:) are notification/call-log streams, not user chats,
+/// except `48:notes` which is the official "Chat with yourself" thread.
 pub fn is_private_feed_thread(id: &str) -> bool {
-    id.trim().starts_with("48:")
+    let trimmed = id.trim();
+    trimmed.starts_with("48:") && !is_self_chat_thread(trimmed)
 }
 
 /// Order by last message, collapse duplicate thread IDs, and retain the selected
@@ -1554,16 +1591,24 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
             }
         })
         .unwrap_or_else(|| "Sem mensagens".into());
+    let self_chat = is_self_chat_thread(&chat.id);
+    let is_group = !self_chat && chat.is_group;
     ChatSummary {
-        person_id: if chat.is_group {
+        person_id: if self_chat {
+            crate::avatars::person_id(owner)
+        } else if is_group {
             None
         } else {
             crate::avatars::direct_peer(&chat.id, owner)
         },
-        is_group: chat.is_group,
-        group_avatar: crate::avatars::GroupHint {
-            picture: chat.picture,
-            meeting: chat.is_meeting,
+        is_group,
+        group_avatar: if self_chat {
+            Default::default()
+        } else {
+            crate::avatars::GroupHint {
+                picture: chat.picture,
+                meeting: chat.is_meeting,
+            }
         },
         last_message_time: chat.last_message_time,
         last_message_is_mine: mine,
@@ -1571,9 +1616,19 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
         hidden: chat.hidden,
         unread: chat.unread,
         id: chat.id,
-        title: chat.name,
-        peer_name_verified: chat.peer_name_verified,
-        subtitle: if chat.is_group {
+        title: if self_chat {
+            self_chat_title(own_name)
+        } else {
+            chat.name
+        },
+        peer_name_verified: if self_chat {
+            !own_name.trim().is_empty()
+        } else {
+            chat.peer_name_verified
+        },
+        subtitle: if self_chat {
+            crate::i18n::tr("Chat with yourself").into()
+        } else if is_group {
             "Conversa em grupo".into()
         } else {
             "Conversa direta".into()
@@ -2580,12 +2635,47 @@ mod tests {
         };
         let direct = ChatSummary { id: "19:a_b@unq.gbl.spaces".into(), title: "Notifications".into(), ..Default::default() };
         let group = ChatSummary { id: "19:project@thread.v2".into(), title: "Notifications".into(), is_group: true, ..Default::default() };
-        let previous = vec![feed("48:notifications"), feed("48:calllogs"), feed("48:notes")];
+        let previous = vec![feed("48:notifications"), feed("48:calllogs"), feed("48:mentions")];
         let latest = vec![feed("48:notifications"), direct.clone(), feed("48:mentions"), group.clone()];
         let chats = reconcile_chat_directory(&previous, latest, Some("48:notifications"));
         assert_eq!(chats.iter().map(|chat| chat.id.as_str()).collect::<Vec<_>>(), [direct.id.as_str(), group.id.as_str()]);
         assert!(chats.iter().all(|chat| chat.title == "Notifications"));
-        assert!(reconcile_chat_directory(&previous, Vec::new(), Some("48:notes")).is_empty());
+        assert!(reconcile_chat_directory(&previous, Vec::new(), Some("48:calllogs")).is_empty());
+    }
+
+    #[test]
+    fn self_chat_notes_thread_is_preserved_and_titled_for_owner() {
+        let owner = "aaaaaaaa-1111-2222-3333-444444444444";
+        assert!(is_self_chat_thread("48:notes"));
+        assert!(!is_private_feed_thread("48:notes"));
+        assert!(is_private_feed_thread("48:notifications"));
+        let notes = chat_summary(
+            ost::api::ChatInfo {
+                id: "48:notes".into(),
+                name: "Notes".into(),
+                peer_name_verified: false,
+                is_group: false,
+                is_meeting: false,
+                picture: None,
+                last_message_preview: Some("Minha anotação".into()),
+                last_message_sender: Some("Alex Silva".into()),
+                last_message_sender_mri: Some(format!("8:orgid:{owner}")),
+                last_message_time: Some("2026-11-30T10:00:00Z".into()),
+                muted: None,
+                hidden: Some(false),
+                unread: Some(false),
+            },
+            owner,
+            "Alex Silva",
+        );
+        assert_eq!(notes.id, SELF_CHAT_ID);
+        assert_eq!(notes.title, self_chat_title("Alex Silva"));
+        assert_eq!(notes.person_id.as_deref(), Some(owner));
+        assert!(notes.peer_name_verified);
+        assert!(!notes.is_group);
+        let kept = reconcile_chat_directory(&[notes.clone()], Vec::new(), Some(SELF_CHAT_ID));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, SELF_CHAT_ID);
     }
 
     #[test]

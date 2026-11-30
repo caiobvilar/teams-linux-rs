@@ -791,6 +791,7 @@ enum AppMessage {
     OpenForwardedAuthorCard(String),
     OpenReactionParticipantCard(String, String),
     StartPersonCardChat,
+    OpenSelfChat,
     OpenNewConversation,
     CloseNewConversation,
     PeopleSearchChanged(String),
@@ -2160,6 +2161,7 @@ struct TeamsApp {
     recent_incoming_call_ids: VecDeque<String>,
     seen_incoming_call_ids: HashSet<String>,
     clipboard_reading: bool,
+    send_after_clipboard_ready: Option<(u64, String)>,
     clipboard_sequence: u64,
     clipboard_text: Option<(String, u64, String)>,
     clipboard_paste_target: Option<ClipboardPasteTarget>,
@@ -3393,7 +3395,40 @@ fn avatar_colors(label: &str) -> (Color, Color) {
     (rgb(background), rgb(foreground))
 }
 
+pub(crate) fn self_chat_matches_query(state: &TeamsApp, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let title = graph::self_chat_title(&state.user_name);
+    if chat_sidebar_ui::title_matches_query(&title, &query)
+        || chat_sidebar_ui::title_matches_query(tr("Chat with yourself"), &query)
+        || (!state.user_email.trim().is_empty()
+            && chat_sidebar_ui::title_matches_query(&state.user_email, &query))
+    {
+        return true;
+    }
+    const KEYWORDS: &[&str] = &[
+        "you",
+        "você",
+        "voce",
+        "notes",
+        "notas",
+        "self",
+        "chat with yourself",
+        "chat comigo",
+    ];
+    query.chars().count() >= 2 && KEYWORDS.iter().any(|keyword| keyword.contains(&query))
+}
+
+fn supports_read_receipts(chat_id: &str) -> bool {
+    !graph::is_self_chat_thread(chat_id)
+}
+
 fn demo_chat_messages(chat_id: &str, user_name: &str) -> Vec<GraphMessage> {
+    if graph::is_self_chat_thread(chat_id) {
+        return Vec::new();
+    }
     let (first, second, third) = match chat_id {
         "chat-projeto" => (
             (
@@ -4113,6 +4148,15 @@ impl TeamsApp {
 
     fn chat_person_id(&self, chat: &ChatSummary) -> Option<String> {
         self.chat_person(chat).and_then(avatars::person_id)
+    }
+
+    fn is_self_chat(&self, chat: &ChatSummary) -> bool {
+        if graph::is_self_chat_thread(&chat.id) {
+            return true;
+        }
+        !chat.is_group
+            && avatars::person_id(&self.user_id).is_some()
+            && self.chat_person_id(chat) == avatars::person_id(&self.user_id)
     }
 
     fn chat_avatar(&self, chat: &ChatSummary, size: f32) -> Element<'static, AppMessage> {
@@ -4910,6 +4954,9 @@ impl TeamsApp {
         else {
             return Task::none();
         };
+        if graph::is_self_chat_thread(&chat_id) {
+            return Task::none();
+        }
         if self.chat_messages_loaded_for.as_deref() != Some(chat_id.as_str()) {
             return Task::none();
         }
@@ -5141,6 +5188,7 @@ impl TeamsApp {
             self.composer_content = crate::composer_decorations::Content::with_text(&self.draft);
         }
         self.draft_selection = None;
+        self.send_after_clipboard_ready = None;
         self.composer_emoji_open = false;
         self.emoji_query.clear();
         self.composer_menu = None;
@@ -5272,10 +5320,13 @@ impl TeamsApp {
         if self.composer_uses_editor() {
             iced::widget::operation::focus("message-composer-rich")
         } else {
-            Task::batch([
-                iced::widget::operation::focus("message-composer"),
-                iced::widget::operation::select_range("message-composer", selection.0, selection.1),
-            ])
+            iced::widget::operation::focus("message-composer").chain(
+                iced::widget::operation::select_range(
+                    "message-composer",
+                    selection.0,
+                    selection.1,
+                ),
+            )
         }
     }
 
@@ -5522,6 +5573,7 @@ impl TeamsApp {
             recent_incoming_call_ids: VecDeque::new(),
             seen_incoming_call_ids: HashSet::new(),
             clipboard_reading: false,
+            send_after_clipboard_ready: None,
             clipboard_sequence: 0,
             clipboard_text: None,
             clipboard_paste_target: None,
@@ -7985,14 +8037,30 @@ impl TeamsApp {
             history = history.push(space::vertical().height(window.after_height));
         }
         if messages.is_empty() && !tail {
+            let is_self_chat = self.section == Section::Chats
+                && self
+                    .selected_chat
+                    .as_deref()
+                    .is_some_and(graph::is_self_chat_thread);
+            let leading: Element<'_, AppMessage> = if is_self_chat && !selected_chat_hidden && !loading {
+                self.person_avatar(
+                    &self.user_name,
+                    avatars::person_id(&self.user_id).as_deref(),
+                    64.0,
+                )
+            } else {
+                icon_tone(Icon::Chat, Tone::Muted, 32.0)
+            };
             history = history.push(
                 container(
                     column![
-                        icon_tone(Icon::Chat, Tone::Muted, 32.0),
+                        leading,
                         text(if selected_chat_hidden {
                             tr("This chat is hidden")
                         } else if loading {
                             tr("Loading messages…")
+                        } else if is_self_chat {
+                            tr("This is your space")
                         } else {
                             tr("The conversation starts here")
                         })
@@ -8003,6 +8071,8 @@ impl TeamsApp {
                             tr("Restore this chat to load its history and send messages.")
                         } else if loading {
                             tr("Loading this conversation's history.")
+                        } else if is_self_chat {
+                            tr("Send drafts, links, images, and files to yourself.")
                         } else {
                             tr("Type a message to get started.")
                         })
@@ -8493,14 +8563,18 @@ impl TeamsApp {
             .style(ui_surface(Tone::Surface, true, 6.0))
             .into()
         };
+        let self_chat =
+            self.section == Section::Chats && selected_chat.is_some_and(|chat| self.is_self_chat(chat));
         identity = identity
             .push(
                 selected_chat
                     .map(|chat| self.chat_avatar(chat, 44.0))
                     .unwrap_or_else(|| avatar(title, 44.0)),
             )
-            .push(title_block)
-            .push(call_control);
+            .push(title_block);
+        if !self_chat {
+            identity = identity.push(call_control);
+        }
         if selected_chat.is_some_and(|chat| chat.is_group) {
             identity = identity.push(self.group_people_button(false));
         }
@@ -8648,6 +8722,19 @@ impl TeamsApp {
             .is_some_and(|stage| {
                 current_draft_key.as_deref() == Some(stage.draft_key.as_str())
             });
+        let preparing_clipboard = self.clipboard_reading
+            && self.clipboard_paste_target.as_ref().is_some_and(|target| {
+                target.epoch == self.session_epoch
+                    && current_draft_key.as_deref() == Some(target.draft_key.as_str())
+            });
+        let importing_image = self.image_import_active_for.as_ref().is_some_and(|(epoch, key)| {
+            *epoch == self.session_epoch && current_draft_key.as_deref() == Some(key.as_str())
+        });
+        let preparing_image = preparing_clipboard || importing_image;
+        let queued_send_on_paste = preparing_image
+            && self.send_after_clipboard_ready.as_ref().is_some_and(|(epoch, key)| {
+                *epoch == self.session_epoch && current_draft_key.as_deref() == Some(key.as_str())
+            });
         let drafts_ready = self.drafts_loaded || self.demo_mode;
         let draft_empty = self.draft.trim().is_empty();
         let can_send = drafts_ready
@@ -8665,6 +8752,10 @@ impl TeamsApp {
         let formatting = self.active_formatting();
         let send_label = if self.sending_message {
             tr("Sending…")
+        } else if queued_send_on_paste {
+            tr("Preparing image to send…")
+        } else if preparing_image {
+            tr("Preparing image…")
         } else if !self.status.is_empty()
             && self.draft_key().is_some_and(|key| {
                 self.image_attempts.contains_key(&key)
@@ -8709,6 +8800,7 @@ impl TeamsApp {
             let gutter = message_body::composer_gutter(&formatting);
             let mut editor_padding = iced::Padding::from(if compact { [6, 10] } else { [12, 10] });
             editor_padding.left += gutter;
+            editor_padding.right = editor_padding.right.max(14.0);
             let mut editor = text_editor::TextEditor::new(&self.composer_content)
                 .id(composer_frame::RICH_EDITOR)
                 .placeholder(if quote_compose {
@@ -8995,6 +9087,25 @@ impl TeamsApp {
                 )
             };
             compose = compose.push(composer_file_chip(&file.name, body, dismiss));
+        }
+        if preparing_image {
+            let label = if queued_send_on_paste {
+                tr("Preparing image to send…")
+            } else {
+                tr("Preparing image…")
+            };
+            compose = compose.push(
+                container(
+                    row![
+                        permission_spinner(),
+                        text(label).size(12).style(ui_text(Tone::Secondary)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .style(ui_surface(Tone::Canvas, true, 6.0)),
+            );
         }
         if let Some(pictures) = pictures.filter(|pictures| !pictures.is_empty()) {
             let mut previews = row![].spacing(12);
@@ -10550,6 +10661,9 @@ fn load_chat_read_receipts_task(
     chat_id: String,
     epoch: u64,
 ) -> Task<AppMessage> {
+    if !supports_read_receipts(&chat_id) {
+        return Task::none();
+    }
     let request_chat_id = chat_id.clone();
     Task::perform(
         background::run(move || graph::load_chat_read_receipts(session, &request_chat_id)),
@@ -11342,6 +11456,7 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         | AppMessage::ApplyDraftLink | AppMessage::CloseDraftLink
         | AppMessage::TypingIndicatorSent | AppMessage::DraftSaveReady(_, _)
         | AppMessage::DraftsSaved(_, _, _)
+        | AppMessage::PasteClipboard(_) | AppMessage::ClipboardRead(_, _, _) | AppMessage::ImageFileStaged(_, _, _)
         | AppMessage::ComposerSettled | AppMessage::ComposerLineBreak(_)
         | AppMessage::WindowResized(_) | AppMessage::MainWindowMaximized(_, _)
         | AppMessage::MainWindowAction(_, _)
@@ -12470,11 +12585,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::ClearReplyTarget => {
             state.reply_target = None;
             state.status.clear();
-            if state.formatting_open {
-                iced::widget::operation::focus("message-composer-rich")
+            let range = if state.composer_uses_editor() {
+                (0, 0)
             } else {
-                iced::widget::operation::focus("message-composer")
-            }
+                message_body::editor_cursor_range(&state.draft, state.composer_content.cursor())
+            };
+            state.restore_composer_selection(range)
         }
         AppMessage::ReplyInChannelThread(message_id) => {
             if state.section != Section::Teams {
@@ -13006,6 +13122,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             };
             state.clipboard_reading = true;
+            state.send_after_clipboard_ready = None;
             state.clipboard_text = None;
             let epoch = state.session_epoch;
             state.clipboard_paste_selection = None;
@@ -13103,15 +13220,31 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::ImageFileStaged(epoch, key, result) => {
             state.image_import_active_for = None;
+            let mut add_err = None;
             if epoch == state.session_epoch {
                 match result {
                     Ok(image) => {
-                        state.status = state.add_draft_image(key, image).err().unwrap_or_default();
+                        add_err = state.add_draft_image(key.clone(), image).err();
+                        state.status = add_err.clone().unwrap_or_default();
                     }
-                    Err(error) => state.status = error,
+                    Err(error) => {
+                        state.send_after_clipboard_ready = None;
+                        state.status = error;
+                    }
                 }
             }
-            state.start_next_image_import()
+            let next = state.start_next_image_import();
+            if epoch == state.session_epoch
+                && add_err.is_none()
+                && state.image_import_active_for.is_none()
+                && state.image_import_queue.is_empty()
+                && !state.clipboard_reading
+                && state.send_after_clipboard_ready.take() == Some((epoch, key.clone()))
+                && state.draft_key().as_deref() == Some(key.as_str())
+            {
+                return Task::batch([next, update_inner(state, AppMessage::SendMessage)]);
+            }
+            next
         }
         AppMessage::DocumentFileFingerprinted(epoch, key, result) => {
             let matches_pending = state
@@ -13170,20 +13303,33 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     let Some(target) = target.filter(|target| {
                         target.epoch == epoch && target.draft_key == key
                     }) else {
+                        state.send_after_clipboard_ready = None;
                         state.status = tr("Paste lost its original draft. Try again.").into();
                         return Task::none();
                     };
                     if state.draft_key().as_deref() == Some(target.draft_key.as_str())
                         && state.active_channel_reply_target().is_some()
                     {
+                        state.send_after_clipboard_ready = None;
                         state.status = tr("Thread replies support text and formatting. Remove the attachment to send.").into();
                         return Task::none();
                     }
                     // An image does not replace text. Keep its original draft
                     // even if the user typed or switched chats during decoding.
-                    state.status = state.add_draft_image(target.draft_key, image).err().unwrap_or_default();
+                    let add_err = state.add_draft_image(target.draft_key.clone(), image).err();
+                    state.status = add_err.clone().unwrap_or_default();
+                    if add_err.is_none()
+                        && state.send_after_clipboard_ready.take()
+                            == Some((epoch, target.draft_key.clone()))
+                        && state.draft_key().as_deref() == Some(target.draft_key.as_str())
+                        && state.image_import_active_for.is_none()
+                        && state.image_import_queue.is_empty()
+                    {
+                        return update_inner(state, AppMessage::SendMessage);
+                    }
                 }
                 Ok(images::Paste::Text(text)) => {
+                    state.send_after_clipboard_ready = None;
                     let Some(target) = target.filter(|target| target.draft_key == key) else {
                         state.status = tr("Paste lost focus on the draft. Try again.").into();
                         return Task::none();
@@ -13207,6 +13353,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     state.clipboard_text = Some((key, state.clipboard_sequence, text));
                 }
                 Ok(images::Paste::Html { html, plain }) => {
+                    state.send_after_clipboard_ready = None;
                     let Some(target) = target.filter(|target| target.draft_key == key) else {
                         state.status = tr("Paste lost focus on the draft. Try again.").into();
                         return Task::none();
@@ -13230,12 +13377,18 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     }
                     state.status = tr("Could not convert the copied HTML to safe text.").into();
                 }
-                Ok(images::Paste::Empty) => {}
-                Err(error) => state.status = error,
+                Ok(images::Paste::Empty) => {
+                    state.send_after_clipboard_ready = None;
+                }
+                Err(error) => {
+                    state.send_after_clipboard_ready = None;
+                    state.status = error;
+                }
             }
             Task::none()
         }
         AppMessage::RemoveImage(image_key) => {
+            state.send_after_clipboard_ready = None;
             if state
                 .pending_image_send
                 .as_ref()
@@ -14102,6 +14255,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 && (poll_due || receipt_due)
                 && !state.read_receipts_syncing
                 && let Some(chat_id) = state.selected_chat.clone()
+                && supports_read_receipts(&chat_id)
             {
                 state.read_receipts_syncing = true;
                 tasks.push(load_chat_read_receipts_task(
@@ -15803,6 +15957,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::OpenChatCall => {
             if state.native_call.is_some() { return Task::none(); }
             let Some(chat) = state.selected_chat.as_ref().and_then(|id| state.chats.iter().find(|chat| &chat.id == id)) else { return Task::none(); };
+            if graph::is_self_chat_thread(&chat.id) {
+                state.status = tr("Could not identify the contact for this call.").into();
+                return Task::none();
+            }
             let peer = if chat.is_group { None } else { chat.person_id.as_deref() };
             if !chat.is_group && (peer.is_none() || peer.and_then(avatars::person_id) == avatars::person_id(&state.user_id)) {
                 state.status = tr("Could not identify the contact for this call.").into();
@@ -16090,6 +16248,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 && !state.read_receipts_syncing
                 && let (Some(chat_id), Some(session)) =
                     (state.selected_chat.clone(), state.session.clone())
+                && supports_read_receipts(&chat_id)
             {
                 state.read_receipts_syncing = true;
                 tasks.push(load_chat_read_receipts_task(
@@ -16288,24 +16447,34 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             };
             if cached {
                 state.syncing_messages = true;
-                state.read_receipts_syncing = true;
                 let epoch = state.session_epoch;
+                let request_session = session.clone();
+                let receipts_task = if supports_read_receipts(&chat_id) {
+                    state.read_receipts_syncing = true;
+                    load_chat_read_receipts_task(session, state.selected_chat.clone().unwrap_or_default(), epoch)
+                } else {
+                    Task::none()
+                };
                 let request_id = chat_id.clone();
                 let user = state.user_id.clone();
-                let request_session = session.clone();
                 return Task::batch([
                     restore_scroll,
                     Task::perform(background::run_interactive(move || graph::load_chat_page(request_session, &request_id, &user, None)),
                         move |result| AppMessage::RefreshedMessages(epoch, chat_id.clone(), result)),
-                    load_chat_read_receipts_task(session, state.selected_chat.clone().unwrap_or_default(), epoch),
+                    receipts_task,
                 ]);
             }
             state.loading_messages = true;
-            state.read_receipts_syncing = true;
             let user_id = state.user_id.clone();
+            let receipts_task = if supports_read_receipts(&chat_id) {
+                state.read_receipts_syncing = true;
+                load_chat_read_receipts_task(session.clone(), chat_id.clone(), state.session_epoch)
+            } else {
+                Task::none()
+            };
             Task::batch([
-                load_chat_messages_task(state, session.clone(), chat_id.clone(), user_id),
-                load_chat_read_receipts_task(session, chat_id, state.session_epoch),
+                load_chat_messages_task(state, session, chat_id, user_id),
+                receipts_task,
             ])
         }
         AppMessage::SearchChanged(search) => {
@@ -16697,9 +16866,20 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(person_id) = avatars::person_id(&card.person.id) else {
                 return Task::none();
             };
+            if avatars::person_id(&state.user_id).as_deref() == Some(person_id.as_str()) {
+                if state.group_details_open
+                    && (state.saving_group_name || state.group_roster_mutation.is_some())
+                {
+                    return Task::none();
+                }
+                state.person_card = None;
+                if state.group_details_open {
+                    let _ = update_inner(state, AppMessage::CloseNewConversation);
+                }
+                return update_inner(state, AppMessage::OpenSelfChat);
+            }
             if state.demo_mode
                 || state.session.is_none()
-                || avatars::person_id(&state.user_id).as_deref() == Some(person_id.as_str())
                 || (state.group_details_open
                     && (state.saving_group_name || state.group_roster_mutation.is_some()))
             {
@@ -16718,6 +16898,53 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.people_search_error = None;
             state.people_search_loading = false;
             update_inner(state, AppMessage::CreateDirectChat(person))
+        }
+        AppMessage::OpenSelfChat => {
+            if state.session.is_none() && !state.demo_mode {
+                return Task::none();
+            }
+            state.new_conversation_open = false;
+            state.new_conversation_group_mode = false;
+            state.people_search_sequence = state.people_search_sequence.wrapping_add(1);
+            state.people_search_query.clear();
+            state.people_search_results.clear();
+            state.people_search_error = None;
+            state.people_search_loading = false;
+            state.selected_group_people.clear();
+            state.group_title_draft.clear();
+            state.person_card = None;
+            state.search.clear();
+            state.chat_list_search = None;
+            state.settings_open = false;
+            state.call_stage_visible = false;
+            state.section = Section::Chats;
+            if !matches!(
+                state.chat_list_filter,
+                ChatListFilter::Recent | ChatListFilter::Chats
+            ) {
+                state.chat_list_filter = ChatListFilter::Recent;
+            }
+            let chat_id = if let Some(existing) = state
+                .chats
+                .iter_mut()
+                .find(|chat| graph::is_self_chat_thread(&chat.id))
+            {
+                if existing.person_id.is_none() {
+                    existing.person_id = avatars::person_id(&state.user_id);
+                }
+                if existing.title.trim().is_empty() {
+                    existing.title = graph::self_chat_title(&state.user_name);
+                    existing.peer_name_verified = !state.user_name.trim().is_empty();
+                }
+                existing.id.clone()
+            } else {
+                let summary = graph::self_chat_summary(&state.user_id, &state.user_name);
+                let id = summary.id.clone();
+                state.chats.insert(0, summary);
+                id
+            };
+            let select = update_inner(state, AppMessage::SelectConversation(chat_id));
+            Task::batch([select, state.avatar_tasks()])
         }
         AppMessage::OpenNewConversation => {
             if state.section != Section::Chats
@@ -16864,6 +17091,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     .any(|result| result.id == person.id)
             {
                 return Task::none();
+            }
+            if avatars::person_id(&state.user_id).is_some()
+                && avatars::person_id(&person.id) == avatars::person_id(&state.user_id)
+            {
+                return update_inner(state, AppMessage::OpenSelfChat);
             }
             if let Some(existing) = state.chats.iter().find(|chat| {
                 !chat.is_group
@@ -17566,6 +17798,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.media = images::MediaCache::default();
             state.clipboard_text = None;
             state.clipboard_reading = false;
+            state.send_after_clipboard_ready = None;
             state.clipboard_paste_target = None;
             state.clipboard_paste_selection = None;
             state.session_epoch = state.session_epoch.wrapping_add(1);
@@ -18037,7 +18270,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::DraftChanged(draft) => {
             let draft = state.without_superseded_prefix(draft);
             let changed = state.draft != draft;
-            if changed { state.record_draft_undo(); }
+            if changed {
+                state.send_after_clipboard_ready = None;
+                state.record_draft_undo();
+            }
             let was_editor=state.composer_uses_editor();
             let mention_caret=mention_composer::edit_cursor(&state.draft,&draft);
             if let Some(key) = state.draft_key() {
@@ -18079,17 +18315,29 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             if !action.is_edit() {
                 state.composer_content.perform(action);
+                let cursor = state.composer_content.cursor();
+                let range = message_body::editor_cursor_range(&state.draft, cursor);
                 if let Some(key) = state.draft_key() {
-                    let cursor = state.composer_content.cursor();
-                    state.draft_selection = message_body::editor_selection(&state.draft, cursor)
-                        .map(|(start, end)| (key.clone(), start, end));
-                    let range = message_body::editor_cursor_range(&state.draft, cursor);
+                    state.draft_selection = (range.0 < range.1)
+                        .then_some((key.clone(), range.0, range.1));
                     state.sync_active_marks_from_range(key, range);
                 }
-                let range=message_body::editor_cursor_range(&state.draft,state.composer_content.cursor());
-                state.mention_composer.caret=range.1;
-                if range.0!=range.1 {state.mention_composer.close();return Task::none();}
-                return sync_composer_mentions(state);
+                state.mention_composer.caret = range.1;
+                if range.0 != range.1 {
+                    state.mention_composer.close();
+                    return if !state.composer_uses_editor() {
+                        state.restore_composer_selection(range)
+                    } else {
+                        Task::none()
+                    };
+                }
+                let mention_task = sync_composer_mentions(state);
+                let focus = if !state.composer_uses_editor() {
+                    state.restore_composer_selection(range)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([mention_task, focus]);
             }
             let previous = state.draft.clone();
             let key_before_edit = state.draft_key();
@@ -18115,6 +18363,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let draft = state.composer_content.text();
             let changed = draft != previous;
             if changed {
+                state.send_after_clipboard_ready = None;
                 state.record_draft_undo();
                 if let Some(key) = state.draft_key() {
                     state
@@ -18149,8 +18398,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let range=message_body::editor_cursor_range(&state.draft,state.composer_content.cursor());
             state.mention_composer.caret=range.1;
             let mention_task=sync_composer_mentions(state);
-            if changed {return Task::batch([state.typing_indicator_task(),mention_task]);}
-            mention_task
+            let focus = if !state.composer_uses_editor() {
+                state.restore_composer_selection(range)
+            } else {
+                Task::none()
+            };
+            if changed {return Task::batch([state.typing_indicator_task(),mention_task,focus]);}
+            Task::batch([mention_task,focus])
         }
         AppMessage::DraftSelectionChanged(key, selection) => {
             if state.draft_key().as_deref() == Some(key.as_str()) {
@@ -18632,6 +18886,22 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 .is_some_and(|pending| {
                     state.draft_key().as_deref() == Some(pending.draft_key.as_str())
                 });
+            let current_key = state.draft_key();
+            let waiting_clipboard_for_current = state.clipboard_reading
+                && state.clipboard_paste_target.as_ref().is_some_and(|target| {
+                    target.epoch == state.session_epoch
+                        && current_key.as_deref() == Some(target.draft_key.as_str())
+                });
+            let waiting_import_for_current =
+                state.image_import_active_for.as_ref().is_some_and(|(epoch, key)| {
+                    *epoch == state.session_epoch && current_key.as_deref() == Some(key.as_str())
+                });
+            if waiting_clipboard_for_current || waiting_import_for_current {
+                if let Some(key) = current_key {
+                    state.send_after_clipboard_ready = Some((state.session_epoch, key));
+                }
+                return Task::none();
+            }
             if state.clipboard_reading
                 || state.image_file_picker_open
                 || state.image_import_active_for.is_some()
@@ -18644,6 +18914,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 }
                 return Task::none();
             }
+            state.send_after_clipboard_ready = None;
             let content = state.draft.clone();
             let has_document = state
                 .draft_key()
@@ -19232,6 +19503,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.media = images::MediaCache::default();
             state.clipboard_text = None;
             state.clipboard_reading = false;
+            state.send_after_clipboard_ready = None;
             state.clipboard_paste_target = None;
             state.clipboard_paste_selection = None;
             state.draft_versions.clear();
@@ -19336,6 +19608,9 @@ fn new_conversation_view(state: &TeamsApp, size: iced::Size) -> Element<'_, AppM
     };
 
     let query_length = state.people_search_query.trim().chars().count();
+    let show_self_chat = !group_mode
+        && (state.session.is_some() || state.demo_mode)
+        && (query_length == 0 || self_chat_matches_query(state, &state.people_search_query));
     let empty_text = if state.session.is_none() {
         tr("Sign in to search for people.")
     } else if query_length < 2 {
@@ -19348,12 +19623,45 @@ fn new_conversation_view(state: &TeamsApp, size: iced::Size) -> Element<'_, AppM
         tr("No people found.")
     };
     let mut results = column![].spacing(4);
+    if show_self_chat {
+        let self_title = graph::self_chat_title(&state.user_name);
+        let self_id = avatars::person_id(&state.user_id);
+        let self_row = button(
+            row![
+                state.person_avatar(&state.user_name, self_id.as_deref(), 40.0),
+                column![
+                    text(preview_line(&self_title, 64))
+                        .size(14)
+                        .font(semibold())
+                        .style(ui_text(Tone::Text)),
+                    text(tr("Drafts, links, files, and personal notes"))
+                        .size(12)
+                        .style(ui_text(Tone::Secondary)),
+                ]
+                .spacing(4)
+                .width(Fill),
+                text("›").size(20).style(ui_text(Tone::Muted)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([9, 10])
+        .on_press_maybe(
+            (state.creating_person_id.is_none() && !state.creating_group_chat)
+                .then_some(AppMessage::OpenSelfChat),
+        )
+        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 7.0));
+        results = results.push(self_row);
+    }
     if state.people_search_results.is_empty() {
-        results = results.push(
-            container(text(empty_text).size(14).style(ui_text(Tone::Secondary)))
-                .width(Fill)
-                .padding([20, 12]),
-        );
+        if !(show_self_chat && query_length >= 2 && !state.people_search_loading && state.session.is_some()) {
+            results = results.push(
+                container(text(empty_text).size(14).style(ui_text(Tone::Secondary)))
+                    .width(Fill)
+                    .padding([20, 12]),
+            );
+        }
     } else {
         for person in state.people_search_results.iter().take(20) {
             let selected = state.selected_group_people.iter().any(|item| item.id == person.id);
@@ -19669,7 +19977,33 @@ fn global_search_dropdown(state: &TeamsApp, size: iced::Size) -> Element<'_, App
         )
         .padding([8, 12]),
     );
-    if state.global_people_results.is_empty() {
+    let show_self_chat = (state.session.is_some() || state.demo_mode)
+        && self_chat_matches_query(state, query);
+    if show_self_chat {
+        let self_title = graph::self_chat_title(&state.user_name);
+        let self_id = avatars::person_id(&state.user_id);
+        let self_row = button(
+            row![
+                state.person_avatar(&state.user_name, self_id.as_deref(), 36.0),
+                column![
+                    highlighted_line(&preview_line(&self_title, 40), query, 14.0),
+                    text(tr("Chat with yourself"))
+                        .size(12)
+                        .style(ui_text(Tone::Secondary)),
+                ]
+                .spacing(3)
+                .width(Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([8, 12])
+        .on_press(AppMessage::OpenSelfChat)
+        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0));
+        results = results.push(self_row);
+    }
+    if state.global_people_results.is_empty() && !show_self_chat {
         let status = if state.global_people_loading {
             tr("Searching for people…")
         } else if state.global_people_error.is_some() {
@@ -24916,6 +25250,78 @@ mod tests {
     }
 
     #[test]
+    fn enter_pressed_while_pasting_image_sends_automatically_once_staged() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        let key = state.draft_key().unwrap();
+        let epoch = state.session_epoch;
+        state.clipboard_reading = true;
+        state.clipboard_paste_target = Some(ClipboardPasteTarget {
+            epoch,
+            draft_key: key.clone(),
+            revision: 0,
+            selection: (0, 0),
+        });
+
+        // User hits Enter right after Ctrl+V before clipboard decode finishes.
+        let _ = update_inner(&mut state, AppMessage::SendMessage);
+        assert_eq!(state.send_after_clipboard_ready, Some((epoch, key.clone())));
+        assert!(!state.sending_message);
+
+        // Once the pasted image finishes staging, it immediately sends.
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ClipboardRead(epoch, key.clone(), Ok(images::Paste::Image(images::demo_image()))),
+        );
+        assert!(!state.clipboard_reading);
+        assert!(state.send_after_clipboard_ready.is_none());
+        assert!(state.sending_message);
+        assert!(state.pending_image_send.is_some());
+    }
+
+    #[test]
+    fn queued_enter_during_paste_is_cancelled_for_text_or_chat_switch() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        let key = state.draft_key().unwrap();
+        let epoch = state.session_epoch;
+        state.clipboard_reading = true;
+        state.clipboard_paste_target = Some(ClipboardPasteTarget {
+            epoch,
+            draft_key: key.clone(),
+            revision: 0,
+            selection: (0, 0),
+        });
+        let _ = update_inner(&mut state, AppMessage::SendMessage);
+        assert!(state.send_after_clipboard_ready.is_some());
+
+        // Plain text paste must NOT auto-send the queued Enter.
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ClipboardRead(epoch, key.clone(), Ok(images::Paste::Text("hello".into()))),
+        );
+        assert!(state.send_after_clipboard_ready.is_none());
+        assert!(!state.sending_message);
+
+        // Switching chats cancels a queued Enter too.
+        state.clipboard_reading = true;
+        state.clipboard_paste_target = Some(ClipboardPasteTarget {
+            epoch,
+            draft_key: key.clone(),
+            revision: 0,
+            selection: (0, 0),
+        });
+        let _ = update_inner(&mut state, AppMessage::SendMessage);
+        assert!(state.send_after_clipboard_ready.is_some());
+        state.selected_chat = Some("other-chat".into());
+        state.restore_draft();
+        assert!(state.send_after_clipboard_ready.is_none());
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ClipboardRead(epoch, key, Ok(images::Paste::Image(images::demo_image()))),
+        );
+        assert!(!state.sending_message);
+    }
+
+    #[test]
     fn message_menu_tracks_selection_and_copies_silently() {
         let mut state = TeamsApp::from_client_id(String::new());
         let id = "fixture-message-1".to_owned();
@@ -25352,6 +25758,65 @@ mod tests {
         let _ = update(&mut state, AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Insert('N'))));
         assert_eq!(state.draft, format!("{text}\nN"));
         assert!(!state.sending_message);
+    }
+
+    #[test]
+    fn deleting_last_newline_or_emoji_restores_focus_and_caret_to_plain_composer() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        let _ = update(&mut state, AppMessage::DraftChanged("Oi".into()));
+        let _ = update(&mut state, AppMessage::ComposerLineBreak(Some((2, 2))));
+        let _ = update(
+            &mut state,
+            AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Insert('a'))),
+        );
+        assert_eq!(state.draft, "Oi\na");
+        assert!(state.composer_uses_editor());
+
+        // Deleting 'a' keeps the multiline editor active: no focus handoff needed.
+        let stay = update(
+            &mut state,
+            AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Backspace)),
+        );
+        assert_eq!(state.draft, "Oi\n");
+        assert!(state.composer_uses_editor());
+        assert_eq!(stay.units(), 0);
+
+        // Deleting the last '\n' switches back to the single-line text_input:
+        // focus and caret position MUST transfer so held Backspace keeps deleting.
+        let handoff = update(
+            &mut state,
+            AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Backspace)),
+        );
+        assert_eq!(state.draft, "Oi");
+        assert!(!state.composer_uses_editor());
+        assert_eq!(state.mention_composer.caret, 2);
+        assert_eq!(handoff.units(), 2);
+
+        // Joining lines in the middle preserves the exact caret offset (2, not end 4).
+        let _ = update(&mut state, AppMessage::DraftChanged("abcd".into()));
+        let _ = update(&mut state, AppMessage::ComposerLineBreak(Some((2, 2))));
+        assert_eq!(state.draft, "ab\ncd");
+        let mid_handoff = update(
+            &mut state,
+            AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Backspace)),
+        );
+        assert_eq!(state.draft, "abcd");
+        assert!(!state.composer_uses_editor());
+        assert_eq!(state.mention_composer.caret, 2);
+        assert_eq!(mid_handoff.units(), 2);
+
+        // Same handoff when deleting the last color emoji.
+        let _ = update(&mut state, AppMessage::DraftChanged("Oi👍".into()));
+        assert!(state.composer_uses_editor());
+        let emoji_handoff = update(
+            &mut state,
+            AppMessage::DraftAction(text_editor::Action::Edit(text_editor::Edit::Backspace)),
+        );
+        assert_eq!(state.draft, "Oi");
+        assert!(!state.composer_uses_editor());
+        assert_eq!(state.mention_composer.caret, 2);
+        assert_eq!(emoji_handoff.units(), 2);
     }
 
     #[test]
@@ -28257,6 +28722,62 @@ mod tests {
         assert!(state.pending_send.is_none());
         assert_eq!(state.draft, "Text beside the file");
         assert_eq!(state.status, "Wait for the attachment to finish preparing.");
+    }
+
+    #[test]
+    fn open_self_chat_creates_and_selects_notes_without_calls_typing_or_receipts() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.user_id = "aaaaaaaa-1111-2222-3333-444444444444".into();
+        state.user_name = "Alex Silva".into();
+        state.new_conversation_open = true;
+        state.search = "notas".into();
+        state.chat_list_search = Some("você".into());
+
+        let _ = update_inner(&mut state, AppMessage::OpenSelfChat);
+
+        assert!(!state.new_conversation_open);
+        assert!(state.search.is_empty());
+        assert!(state.chat_list_search.is_none());
+        assert_eq!(state.selected_chat.as_deref(), Some(graph::SELF_CHAT_ID));
+        assert!(state.messages.is_empty());
+        assert!(!state.read_receipts_syncing);
+        let self_chat = state
+            .chats
+            .iter()
+            .find(|chat| chat.id == graph::SELF_CHAT_ID)
+            .expect("self chat inserted");
+        assert_eq!(self_chat.title, graph::self_chat_title("Alex Silva"));
+        assert_eq!(self_chat.person_id.as_deref(), Some(state.user_id.as_str()));
+        assert!(state.is_self_chat(self_chat));
+        assert!(self_chat_matches_query(&state, "Alex"));
+        assert!(self_chat_matches_query(&state, "notas"));
+        assert!(self_chat_matches_query(&state, "você"));
+        assert!(self_chat_matches_query(&state, "you"));
+        assert!(!self_chat_matches_query(&state, "zzzzzz"));
+
+        // Opening again reuses the existing 48:notes entry instead of duplicating it.
+        let _ = update_inner(&mut state, AppMessage::OpenSelfChat);
+        assert_eq!(
+            state
+                .chats
+                .iter()
+                .filter(|chat| chat.id == graph::SELF_CHAT_ID)
+                .count(),
+            1
+        );
+
+        // Self-chat can be favorited and rejects call initiation.
+        assert!(state.chat_organization.favorite(graph::SELF_CHAT_ID, true).is_ok());
+        let _ = update_inner(&mut state, AppMessage::OpenChatCall);
+        assert!(state.prejoin.is_none());
+
+        // Typing indicators and read receipts never run for 48:notes.
+        state.demo_mode = false;
+        state.session = Some(TeamsSession::test_fixture());
+        state.draft = "Lembrete".into();
+        let _ = state.typing_indicator_task();
+        assert!(!state.last_typing_sent.contains_key(graph::SELF_CHAT_ID));
+        assert!(!supports_read_receipts(graph::SELF_CHAT_ID));
     }
 
     #[test]

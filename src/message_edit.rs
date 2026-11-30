@@ -13,10 +13,11 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
         .is_some_and(|pending| pending.message_id == id);
     let can_save = !saving && !state.editing_message_text.trim().is_empty();
     let save = id.clone();
+    let edit_padding = iced::Padding::from([8, 12]);
     let mut editor = text_editor(&state.editing_message_content)
         .id("message-edit")
         .placeholder(tr("Edit message"))
-        .padding([8, 12])
+        .padding(edit_padding)
         .size(u32::from(state.preferences.message_size))
         .min_height(f32::from(state.preferences.message_size) * 1.5 + 24.0)
         .max_height(240.0)
@@ -38,6 +39,16 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
     if !saving {
         editor = editor.on_action(AppMessage::MessageEditAction);
     }
+    let editor: Element<'_, AppMessage> = if saving {
+        editor.into()
+    } else {
+        crate::composer_decorations::selectable(
+            editor,
+            edit_padding,
+            state.preferences.message_size,
+            AppMessage::MessageEditAction,
+        )
+    };
     let format = hint(
         button(icon_tone(Icon::Format, Tone::Secondary, 21.0))
             .padding(7)

@@ -1,4 +1,4 @@
-use crate::graph::{ChatSummary, is_private_feed_thread};
+use crate::graph::{ChatSummary, is_private_feed_thread, is_self_chat_thread};
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::{Duration, Instant};
@@ -98,7 +98,7 @@ pub fn apply_incoming_messages(
     };
     let newest_known = previous.iter().filter_map(|chat| timestamp(chat.last_message_time.as_deref())).max();
     for chat in latest {
-        if is_private_feed_thread(&chat.id) { continue; }
+        if is_private_feed_thread(&chat.id) || is_self_chat_thread(&chat.id) { continue; }
         let old = previous.iter().find(|old| old.id == chat.id);
         if chat.hidden.or(old.and_then(|chat| chat.hidden)) == Some(true) { continue; }
         let old_time = old.and_then(|chat| timestamp(chat.last_message_time.as_deref()));
@@ -160,6 +160,9 @@ mod tests {
         new.last_message_time = Some("2026-11-08T09:00:00Z".into());
         assert!(apply_incoming_messages(&[old.clone()], &mut [new.clone()], None).is_empty());
         new.id = "48:notifications".into();
+        assert!(apply_incoming_messages(&[old.clone()], &mut [new.clone()], None).is_empty());
+        new.id = "48:notes".into();
+        new.last_message_time = Some("2026-11-09T10:02:00Z".into());
         assert!(apply_incoming_messages(&[old], &mut [new], None).is_empty());
     }
 

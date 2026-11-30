@@ -8,7 +8,7 @@ pub fn confirmed_names(state: &TeamsApp) -> HashMap<String, String> {
     for chat in state
         .chats
         .iter()
-        .filter(|chat| !chat.is_group && chat.peer_name_verified)
+        .filter(|chat| !chat.is_group && chat.peer_name_verified && !graph::is_self_chat_thread(&chat.id))
     {
         if let Some(id) = chat.person_id.as_deref() {
             sender_names::remember(&mut names, id, &chat.title);
@@ -73,12 +73,16 @@ fn bind_peers(chats: &mut [ChatSummary], owner: &str) -> bool {
     for chat in chats.iter_mut().filter(|chat| !chat.is_group) {
         // Encoded 1:1 IDs and roster IDs are two protocol representations of
         // the same identity. Normalize once on ingestion, never in the view.
-        let peer = avatars::direct_peer(&chat.id, owner).or_else(|| {
-            chat.person_id
-                .as_deref()
-                .and_then(avatars::person_id)
-                .filter(|id| id != owner)
-        });
+        let peer = if graph::is_self_chat_thread(&chat.id) {
+            Some(owner.to_owned())
+        } else {
+            avatars::direct_peer(&chat.id, owner).or_else(|| {
+                chat.person_id
+                    .as_deref()
+                    .and_then(avatars::person_id)
+                    .filter(|id| id != owner)
+            })
+        };
         if peer != chat.person_id {
             chat.person_id = peer;
             chat.peer_name_verified = false;
@@ -89,6 +93,22 @@ fn bind_peers(chats: &mut [ChatSummary], owner: &str) -> bool {
 }
 
 fn update_title(chat: &mut ChatSummary, names: &HashMap<String, String>) -> bool {
+    if graph::is_self_chat_thread(&chat.id) {
+        let own_name = chat
+            .person_id
+            .as_ref()
+            .and_then(|id| names.get(id))
+            .map(String::as_str)
+            .unwrap_or_default();
+        let verified = !own_name.trim().is_empty();
+        let title = graph::self_chat_title(own_name);
+        if chat.title == title && chat.peer_name_verified == verified {
+            return false;
+        }
+        chat.title = title;
+        chat.peer_name_verified = verified;
+        return true;
+    }
     let name = chat.person_id.as_ref().and_then(|id| names.get(id));
     let verified = name.is_some();
     let title = name.map(String::as_str).unwrap_or("Conversa direta");
@@ -211,6 +231,16 @@ mod tests {
         repair_titles(&mut state);
         assert_eq!(state.chats[1].title, state.user_name);
         assert_eq!(state.chats[1].person_id.as_deref(), Some(OWNER));
+        state.chats.push(ChatSummary {
+            id: graph::SELF_CHAT_ID.into(),
+            title: "Notes".into(),
+            ..Default::default()
+        });
+        repair_titles(&mut state);
+        assert_eq!(state.chats[2].title, graph::self_chat_title(&state.user_name));
+        assert_eq!(state.chats[2].person_id.as_deref(), Some(OWNER));
+        assert!(state.chats[2].peer_name_verified);
+        assert_eq!(confirmed_names(&state).get(OWNER), Some(&state.user_name));
     }
     #[test]
     fn refresh_without_a_peer_name_keeps_an_identity_verified_title() {

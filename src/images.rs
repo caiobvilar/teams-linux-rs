@@ -125,46 +125,109 @@ trait ClipboardSource {
 }
 
 struct SystemClipboard {
+    wayland_mimes: Option<HashSet<String>>,
     native: Option<arboard::Clipboard>,
+    native_checked: bool,
+}
+
+impl SystemClipboard {
+    fn new() -> Self {
+        let wayland_mimes = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            wl_clipboard_rs::paste::get_mime_types(
+                wl_clipboard_rs::paste::ClipboardType::Regular,
+                wl_clipboard_rs::paste::Seat::Unspecified,
+            )
+            .ok()
+        } else {
+            None
+        };
+        Self {
+            wayland_mimes,
+            native: None,
+            native_checked: false,
+        }
+    }
+
+    fn native(&mut self) -> Option<&mut arboard::Clipboard> {
+        if !self.native_checked {
+            self.native_checked = true;
+            self.native = arboard::Clipboard::new().ok();
+        }
+        self.native.as_mut()
+    }
 }
 
 impl ClipboardSource for SystemClipboard {
     fn image(&mut self) -> Result<Option<StagedImage>, String> {
-        if let Some(bytes) = read_wayland_clipboard_image()? {
-            return stage_image_bytes(bytes).map(Some);
+        if let Some(offered) = &self.wayland_mimes {
+            if let Some(mime) = clipboard_image_mime(offered) {
+                if let Some(bytes) = read_wayland_clipboard_mime(mime, MAX_BYTES, "Não foi possível ler a imagem copiada.")? {
+                    return stage_image_bytes(bytes).map(Some);
+                }
+            }
+            return Ok(None);
         }
-        match self.native.as_mut().and_then(|clipboard| clipboard.get_image().ok()) {
+        match self.native().and_then(|clipboard| clipboard.get_image().ok()) {
             Some(pixels) => stage_clipboard_pixels(pixels).map(Some),
             None => Ok(None),
         }
     }
 
     fn html(&mut self) -> Option<String> {
-        read_wayland_clipboard_html().or_else(|| {
-            self.native.as_mut().and_then(|clipboard| clipboard.get().html().ok())
-        })
+        if let Some(offered) = &self.wayland_mimes {
+            for mime in ["text/html", "text/html;charset=utf-8"] {
+                if offered.contains(mime)
+                    && let Ok(Some(bytes)) = read_wayland_clipboard_mime(mime, MAX_CLIPBOARD_BYTES, "")
+                    && let Ok(html) = String::from_utf8(bytes)
+                {
+                    return Some(html);
+                }
+            }
+            return None;
+        }
+        self.native().and_then(|clipboard| clipboard.get().html().ok())
     }
 
     fn rtf(&mut self) -> Option<Vec<u8>> {
-        read_wayland_clipboard_rtf()
+        if let Some(offered) = &self.wayland_mimes {
+            for mime in [
+                "text/rtf",
+                "text/rtf;charset=utf-8",
+                "application/rtf",
+                "application/x-rtf",
+                "text/richtext",
+            ] {
+                if offered.contains(mime)
+                    && let Ok(Some(bytes)) = read_wayland_clipboard_mime(mime, MAX_CLIPBOARD_BYTES, "")
+                {
+                    return Some(bytes);
+                }
+            }
+        }
+        None
     }
 
     fn text(&mut self) -> Option<String> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some()
-            && let Some(text) = read_wayland_clipboard_text().filter(|text| !text.is_empty())
-        {
-            return Some(text);
+        if let Some(offered) = &self.wayland_mimes {
+            let has_text = offered
+                .iter()
+                .any(|mime| mime.starts_with("text/") || mime == "UTF8_STRING" || mime == "STRING");
+            if !has_text {
+                return None;
+            }
+            if let Some(text) = read_wayland_clipboard_text().filter(|text| !text.is_empty()) {
+                return Some(text);
+            }
+            return None;
         }
-        self.native
-            .as_mut()
+        self.native()
             .and_then(|clipboard| clipboard.get_text().ok())
-            .or_else(read_wayland_clipboard_text)
     }
 }
 
 fn read_clipboard_blocking() -> Result<Paste, String> {
-    let mut source = SystemClipboard { native: arboard::Clipboard::new().ok() };
-    if source.native.is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    let mut source = SystemClipboard::new();
+    if source.wayland_mimes.is_none() && source.native().is_none() {
         return Err("Não foi possível acessar a área de transferência.".into());
     }
     read_clipboard_from(&mut source)
@@ -195,17 +258,12 @@ fn clipboard_image_mime(offered: &HashSet<String>) -> Option<&'static str> {
         .find(|mime| offered.contains(*mime))
 }
 
-fn read_wayland_clipboard_image() -> Result<Option<Vec<u8>>, String> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return Ok(None);
-    }
-    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents, get_mime_types};
-    let Ok(offered) = get_mime_types(ClipboardType::Regular, Seat::Unspecified) else {
-        return Ok(None);
-    };
-    let Some(mime) = clipboard_image_mime(&offered) else {
-        return Ok(None);
-    };
+fn read_wayland_clipboard_mime(
+    mime: &str,
+    max_bytes: usize,
+    read_error: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
     let Ok((file, _)) = get_contents(
         ClipboardType::Regular,
         Seat::Unspecified,
@@ -214,75 +272,13 @@ fn read_wayland_clipboard_image() -> Result<Option<Vec<u8>>, String> {
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    file.take((MAX_BYTES + 1) as u64)
+    file.take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| "Não foi possível ler a imagem copiada.".to_owned())?;
-    if bytes.len() > MAX_BYTES {
+        .map_err(|_| read_error.to_owned())?;
+    if bytes.len() > max_bytes {
         return Err("A imagem ultrapassa o limite de 32 MB.".into());
     }
     Ok(Some(bytes))
-}
-
-fn read_wayland_clipboard_rtf() -> Option<Vec<u8>> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return None;
-    }
-    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
-
-    for mime in [
-        "text/rtf",
-        "text/rtf;charset=utf-8",
-        "application/rtf",
-        "application/x-rtf",
-        "text/richtext",
-    ] {
-        let Ok((file, _)) = get_contents(
-            ClipboardType::Regular,
-            Seat::Unspecified,
-            MimeType::Specific(mime),
-        ) else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        if file
-            .take((MAX_CLIPBOARD_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .is_ok()
-            && bytes.len() <= MAX_CLIPBOARD_BYTES
-        {
-            return Some(bytes);
-        }
-    }
-    None
-}
-
-fn read_wayland_clipboard_html() -> Option<String> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return None;
-    }
-    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
-
-    for mime in ["text/html", "text/html;charset=utf-8"] {
-        let Ok((file, _)) = get_contents(
-            ClipboardType::Regular,
-            Seat::Unspecified,
-            MimeType::Specific(mime),
-        ) else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        if file
-            .take((MAX_CLIPBOARD_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .is_ok()
-            && bytes.len() <= MAX_CLIPBOARD_BYTES
-        {
-            if let Ok(html) = String::from_utf8(bytes) {
-                return Some(html);
-            }
-        }
-    }
-    None
 }
 
 fn read_wayland_clipboard_text() -> Option<String> {
@@ -1063,11 +1059,31 @@ fn original_extension(bytes: &[u8]) -> &'static str {
 }
 
 pub fn stage_png(png: Vec<u8>) -> Result<StagedImage, String> {
+    use image_codec::ImageDecoder as _;
+
+    if png.len() > MAX_BYTES {
+        return Err("A imagem ultrapassa o limite de 32 MB.".into());
+    }
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("A captura não contém um PNG válido.".into());
     }
-    let (preview, width, height, preview_bytes, _) = decoded_preview(&png)?;
-    Ok(staged_image(png, preview, width, height, preview_bytes))
+    let mut decoder = image_codec::codecs::png::PngDecoder::new(Cursor::new(&png))
+        .map_err(|_| "Não foi possível ler a imagem.".to_owned())?;
+    let (width, height) = decoder.dimensions();
+    check_dimensions(width, height)?;
+    let mut limits = image_codec::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    decoder
+        .set_limits(limits)
+        .map_err(|_| "Não foi possível decodificar a imagem.".to_owned())?;
+    let decoded = image_codec::DynamicImage::from_decoder(decoder)
+        .map_err(|_| "Não foi possível decodificar a imagem.".to_owned())?;
+    let preview = preview_bitmap(decoded);
+    let preview_bytes = preview.as_raw().len();
+    let handle = Handle::from_rgba(preview.width(), preview.height(), preview.into_raw());
+    Ok(staged_image(png, handle, width, height, preview_bytes))
 }
 
 fn stage_clipboard_pixels(pixels: arboard::ImageData<'_>) -> Result<StagedImage, String> {
@@ -1078,19 +1094,60 @@ fn stage_clipboard_pixels(pixels: arboard::ImageData<'_>) -> Result<StagedImage,
     if pixels.bytes.len() as u64 != expected {
         return Err("Os pixels da imagem copiada estão incompletos.".into());
     }
-    let pixels = image_codec::RgbaImage::from_raw(width, height, pixels.bytes.into_owned())
+    let rgba = image_codec::RgbaImage::from_raw(width, height, pixels.bytes.into_owned())
         .ok_or_else(|| "Não foi possível ler os pixels da imagem copiada.".to_owned())?;
-    let original = image_codec::DynamicImage::ImageRgba8(pixels);
-    let preview = preview_bitmap(original.clone());
-    let preview_bytes = preview.as_raw().len();
-    let handle = Handle::from_rgba(preview.width(), preview.height(), preview.into_raw());
-    let mut png = Cursor::new(Vec::new());
-    original.write_to(&mut png, image_codec::ImageFormat::Png)
-        .map_err(|_| "Não foi possível preparar a imagem copiada.".to_owned())?;
-    let png = png.into_inner();
+    stage_decoded_rgba(rgba)
+}
+
+fn encode_rgba_to_png_fast(rgba: &image_codec::RgbaImage) -> Result<Vec<u8>, String> {
+    use image_codec::ImageEncoder as _;
+    use image_codec::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+
+    let mut png = Vec::with_capacity((rgba.as_raw().len() / 4).min(2 * 1024 * 1024));
+    let encoder = PngEncoder::new_with_quality(&mut png, CompressionType::Fast, PngFilterType::Sub);
+    encoder
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            image_codec::ExtendedColorType::Rgba8,
+        )
+        .map_err(|_| "Não foi possível preparar a imagem.".to_owned())?;
     if png.len() > MAX_BYTES {
         return Err("A imagem ultrapassa o limite de 32 MB.".into());
     }
+    Ok(png)
+}
+
+fn preview_rgba_ref(rgba: &image_codec::RgbaImage) -> image_codec::RgbaImage {
+    let (width, height) = (rgba.width(), rgba.height());
+    if width <= 1024 && height <= 768 {
+        return rgba.clone();
+    }
+    let scale = (1024.0 / width as f32).min(768.0 / height as f32);
+    let new_w = ((width as f32 * scale).round() as u32).max(1);
+    let new_h = ((height as f32 * scale).round() as u32).max(1);
+    image_codec::imageops::resize(rgba, new_w, new_h, image_codec::imageops::FilterType::Triangle)
+}
+
+fn stage_decoded_rgba(rgba: image_codec::RgbaImage) -> Result<StagedImage, String> {
+    let (width, height) = (rgba.width(), rgba.height());
+    check_dimensions(width, height)?;
+    let (preview, png) = if u64::from(width) * u64::from(height) > 500_000 {
+        std::thread::scope(|scope| {
+            let preview_task = scope.spawn(|| preview_rgba_ref(&rgba));
+            let png = encode_rgba_to_png_fast(&rgba);
+            let preview = preview_task
+                .join()
+                .unwrap_or_else(|_| preview_rgba_ref(&rgba));
+            (preview, png)
+        })
+    } else {
+        (preview_rgba_ref(&rgba), encode_rgba_to_png_fast(&rgba))
+    };
+    let png = png?;
+    let preview_bytes = preview.as_raw().len();
+    let handle = Handle::from_rgba(preview.width(), preview.height(), preview.into_raw());
     Ok(staged_image(png, handle, width, height, preview_bytes))
 }
 
@@ -1148,18 +1205,9 @@ fn stage_image_bytes(bytes: Vec<u8>) -> Result<StagedImage, String> {
             | image_codec::ImageFormat::Bmp
             | image_codec::ImageFormat::Gif
             | image_codec::ImageFormat::Tiff,
-        ) => stage_png(encode_raster_image_to_png(&bytes)?),
+        ) => stage_decoded_rgba(decoded_original_pixels(&bytes)?),
         _ => Err("Anexe uma imagem PNG, JPEG, WebP, BMP, GIF ou TIFF.".into()),
     }
-}
-
-fn encode_raster_image_to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let pixels = decoded_original_pixels(bytes)?;
-    let mut png = Cursor::new(Vec::new());
-    image_codec::DynamicImage::ImageRgba8(pixels)
-        .write_to(&mut png, image_codec::ImageFormat::Png)
-        .map_err(|_| "Não foi possível preparar a imagem.".to_owned())?;
-    Ok(png.into_inner())
 }
 
 /// Open the system file chooser for one arbitrary attachment. Images continue
@@ -1702,7 +1750,7 @@ fn preview_bitmap(image: image_codec::DynamicImage) -> image_codec::RgbaImage {
         return image.to_rgba8();
     }
     image
-        .resize(1024, 768, image_codec::imageops::FilterType::Lanczos3)
+        .resize(1024, 768, image_codec::imageops::FilterType::Triangle)
         .to_rgba8()
 }
 
@@ -2504,6 +2552,31 @@ mod tests {
         ));
         assert!(wide.width() <= 1024 && wide.height() <= 768);
         assert!(wide.width() > 512);
+    }
+
+    #[test]
+    fn fast_staging_produces_valid_png_and_scaled_preview_for_large_clipboard_pixels() {
+        let width = 1920u32;
+        let height = 1080u32;
+        let mut raw = vec![0u8; (width * height * 4) as usize];
+        for (idx, chunk) in raw.chunks_exact_mut(4).enumerate() {
+            chunk[0] = (idx % 251) as u8;
+            chunk[1] = ((idx / 251) % 251) as u8;
+            chunk[2] = 180;
+            chunk[3] = 255;
+        }
+        let staged = stage_clipboard_pixels(arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: std::borrow::Cow::Owned(raw),
+        })
+        .expect("stage large clipboard pixels");
+        assert!(staged.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!((staged.width, staged.height), (width, height));
+        assert!(staged.preview_bytes <= 1024 * 768 * 4);
+        // Round-trip via stage_png (Wayland PNG path) must also validate cleanly
+        let roundtrip = stage_png((*staged.png).clone()).expect("stage PNG bytes");
+        assert_eq!((roundtrip.width, roundtrip.height), (width, height));
     }
 
     #[test]
