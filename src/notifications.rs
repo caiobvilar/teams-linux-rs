@@ -1,7 +1,7 @@
 use crate::graph::{ChatSummary, is_private_feed_thread, is_self_chat_thread};
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeetingAction { Join, Chat }

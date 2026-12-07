@@ -816,9 +816,21 @@ const OPUS_RECEIVE_FULLBAND: [(&str, &str); 2] = [
     ("sprop-maxcapturerate", "48000"),
 ];
 
+/// Screen sharing runs with `is_screencast=false` for OpenH264 compatibility, so
+/// libwebrtc would otherwise start BWE at 300 kbps and stay blurry on static pages.
+const H264_SHARE_SEND_QUALITY: [(&str, &str); 3] = [
+    ("x-google-start-bitrate", "1800"),
+    ("x-google-min-bitrate", "800"),
+    ("x-google-max-bitrate", "3000"),
+];
+
 /// libwebrtc sizes its Opus encoder from these remote fmtp parameters; without them it picks its own bitrate.
 fn with_opus_send_quality(fmtp: &str) -> String {
     with_fmtp_parameters(fmtp, &OPUS_SEND_QUALITY)
+}
+
+fn with_share_send_quality(fmtp: &str) -> String {
+    with_fmtp_parameters(fmtp, &H264_SHARE_SEND_QUALITY)
 }
 
 fn with_fmtp_parameters(fmtp: &str, parameters: &[(&str, &str)]) -> String {
@@ -916,6 +928,11 @@ fn browser_rtp_line(
         };
         attributes.push(Attribute::new("rtpmap", rewritten));
     }
+    let is_h264_payload = |payload: &str| {
+        answer_rtpmap
+            .get(payload)
+            .is_some_and(|encoding| encoding.to_ascii_lowercase().starts_with("h264/"))
+    };
     let mut fmtp_payloads = HashSet::new();
     for value in teams_line.values("fmtp") {
         let payload = payload_of(value);
@@ -928,6 +945,7 @@ fn browser_rtp_line(
             .collect::<Vec<_>>()
             .join(";");
         let is_opus = codec_payload("opus").is_some_and(|opus| *opus == payload);
+        let is_share_h264 = role == LineRole::ScreenShare && is_h264_payload(&payload);
         fmtp_payloads.insert(payload);
         attributes.push(Attribute::new(
             "fmtp",
@@ -935,10 +953,20 @@ fn browser_rtp_line(
                 // usedtx=1 stops our encoder between words. The meeting
                 // hears those holes as chopped speech.
                 force_fmtp_parameter(&with_opus_send_quality(&cleaned), "usedtx", "0")
+            } else if is_share_h264 {
+                with_share_send_quality(&cleaned)
             } else {
                 cleaned
             },
         ));
+    }
+    if role == LineRole::ScreenShare {
+        for payload in kept
+            .iter()
+            .filter(|payload| is_h264_payload(payload) && !fmtp_payloads.contains(*payload))
+        {
+            attributes.push(Attribute::new("fmtp", with_share_send_quality(payload)));
+        }
     }
     if let Some(opus) = codec_payload("opus").filter(|payload| !fmtp_payloads.contains(*payload)) {
         attributes.push(Attribute::new(
@@ -1384,6 +1412,11 @@ fn browser_rtp_from_teams(
             "ssrc-group" => {
                 if !folded {
                     ssrc_groups.push(attribute.clone());
+                }
+            }
+            "msid" => {
+                if !folded {
+                    attributes.push(attribute.clone());
                 }
             }
             "rtcp" => attributes.push(Attribute::new("rtcp", BROWSER_RTCP)),
@@ -1936,6 +1969,37 @@ mod tests {
                 assert_eq!(carrier.value("label"), Some(label));
             }
         }
+    }
+
+    #[test]
+    fn screen_share_answer_injects_h264_bitrate_hints_only_on_presentation_line() {
+        let mut numbers = || 42u32;
+        let teams = to_teams_offer(
+            ONE_TO_ONE_VIDEO_OFFER,
+            &OfferPlan {
+                screen_share_mids: vec!["2".into()],
+                ..Default::default()
+            },
+            &mut numbers,
+        )
+        .unwrap();
+        let answer = to_browser_answer(ONE_TO_ONE_VIDEO_OFFER, &teams, ONE_TO_ONE_VIDEO_OFFER).unwrap();
+        let parsed = parse(&answer).unwrap();
+        let camera = parsed.media.iter().find(|m| m.mid() == Some("1")).unwrap();
+        let share = parsed.media.iter().find(|m| m.mid() == Some("2")).unwrap();
+        assert!(
+            !camera.values("fmtp").any(|v| v.contains("x-google-start-bitrate")),
+            "camera line must not receive screen-share bitrate hints"
+        );
+        assert!(
+            share.values("fmtp").any(|v| {
+                v.contains("x-google-start-bitrate=1800")
+                    && v.contains("x-google-min-bitrate=800")
+                    && v.contains("x-google-max-bitrate=3000")
+            }),
+            "screen-share line missing H.264 bitrate hints: {:?}",
+            share.values("fmtp").collect::<Vec<_>>()
+        );
     }
 
     #[test]

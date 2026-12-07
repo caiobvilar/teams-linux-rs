@@ -372,6 +372,7 @@ mod tests {
         );
         assert!(result.is_err());
     }
+    #[test]
     fn frame_queue_replaces_old_frames_and_discards_truncated_tail() {
         let latest = Arc::new(Mutex::new(Latest::default()));
         let bytes = [vec![1; FRAME_BYTES], vec![2; FRAME_BYTES], vec![3; 10]].concat();

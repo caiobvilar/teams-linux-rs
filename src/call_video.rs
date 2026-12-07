@@ -9,7 +9,7 @@ use ost::calling::{
     ice, media_protection, rtp, sdp, sdp_compress, srtp, video,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, Weak,
@@ -45,6 +45,8 @@ struct State {
     frame: Mutex<Option<iced::widget::image::Handle>>,
     screen_frame: Mutex<Option<iced::widget::image::Handle>>,
     local_frame: Mutex<Option<iced::widget::image::Handle>>,
+    remote_frames: Mutex<HashMap<String, (iced::widget::image::Handle, Instant)>>,
+    remote_slots: Mutex<HashMap<String, String>>,
     #[cfg(feature = "libwebrtc-av")]
     network_frame: Mutex<Option<iced::widget::image::Handle>>,
     #[cfg(feature = "libwebrtc-av")]
@@ -191,10 +193,50 @@ impl Control {
     pub(crate) fn network_sending(&self, sending: bool) {
         self.0.sending.store(sending && self.enabled() && self.0.network_enabled.load(Ordering::Acquire), Ordering::Release);
     }
+    pub fn set_remote_slot(&self, mid: &str, participant_id: Option<String>) {
+        let mut slots = self.0.remote_slots.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = match &participant_id {
+            Some(pid) => slots.get(mid).is_none_or(|current| current != pid),
+            None => slots.contains_key(mid),
+        };
+        if changed {
+            self.0.remote_frames.lock().unwrap_or_else(|e| e.into_inner()).remove(mid);
+        }
+        match participant_id {
+            Some(pid) => { slots.insert(mid.to_owned(), pid); }
+            None => { slots.remove(mid); }
+        }
+    }
+    pub fn snapshot_remote_frames(&self) -> HashMap<String, iced::widget::image::Handle> {
+        let slots = self.0.remote_slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if slots.is_empty() {
+            return HashMap::new();
+        }
+        let mut frames = self.0.remote_frames.lock().unwrap_or_else(|e| e.into_inner());
+        frames.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(4));
+        let mut out = HashMap::new();
+        for (mid, participant_id) in slots {
+            if let Some((handle, _)) = frames.get(&mid) {
+                out.insert(participant_id, handle.clone());
+            }
+        }
+        out
+    }
     #[cfg(feature = "libwebrtc-av")]
-    pub(crate) fn publish_received_frame(&self, frame: iced::widget::image::Handle) {
-        *self.0.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
-        *self.0.received_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    pub(crate) fn publish_remote_frame(&self, mid: Option<&str>, frame: iced::widget::image::Handle) {
+        let now = Instant::now();
+        let has_slots = !self.0.remote_slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if let Some(mid) = mid {
+            self.0
+                .remote_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(mid.to_owned(), (frame.clone(), now));
+        }
+        if mid.is_none() || !has_slots {
+            *self.0.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+            *self.0.received_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        }
     }
     #[cfg(feature = "libwebrtc-av")]
     pub(crate) fn publish_screen_frame(&self, frame: iced::widget::image::Handle) {
@@ -202,11 +244,20 @@ impl Control {
         *self.0.screen_received_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
     pub fn receiving(&self) -> bool {
-        self.0
+        let legacy = self.0
             .received_at
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
+        if legacy {
+            return true;
+        }
+        self.0
+            .remote_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|(_, at)| at.elapsed() < Duration::from_secs(4))
     }
     pub fn screen_receiving(&self) -> bool {
         self.0
@@ -218,6 +269,8 @@ impl Control {
     fn clear_received(&self) {
         *self.0.received_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.0.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.0.remote_frames.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.0.remote_slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 /// A bounded queue starts at an IDR and discards a broken prediction chain.

@@ -510,7 +510,6 @@ pub(crate) fn camera_offer_reply(body: &Value) -> CameraOfferReply {
 #[cfg(test)]
 struct MeetingMedia {
     content_type: &'static str,
-    blob: String,
     video_sections: usize,
 }
 
@@ -649,14 +648,11 @@ fn insert_bundle(audio: &str) -> String {
 fn meeting_media(audio: &str) -> Option<MeetingMedia> {
     let offer = meeting_placeholder_sections(audio)?;
     let video_sections = offer.lines().filter(|line| line.starts_with("m=video ")).count();
-    let (content_type, blob) = match ost::calling::sdp_compress::compress_sdp(&offer) {
-        Ok(Some(blob)) => ("application/sdp-ngc-1.0", blob),
-        Ok(None) => ("application/sdp-ngc-1.0", offer),
-        Err(_) => return None,
-    };
+    if ost::calling::sdp_compress::compress_sdp(&offer).is_err() {
+        return None;
+    }
     Some(MeetingMedia {
-        content_type,
-        blob,
+        content_type: "application/sdp-ngc-1.0",
         video_sections,
     })
 }
@@ -1473,6 +1469,560 @@ impl WaitingMeeting {
                 .map_err(|_| JoinError::InvalidState)
         }
     }
+}
+
+/// Signaling coordinates preserved from a Trouter `CallInvitation` / `callNotification`
+/// push so the user can answer or decline the incoming call natively.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IncomingCallSignal {
+    pub call_id: Option<String>,
+    pub is_multiparty: bool,
+    pub subject: Option<String>,
+    pub attach_url: Option<String>,
+    pub conversation_controller: Option<String>,
+    pub acceptance_url: Option<String>,
+    pub call_leg_url: Option<String>,
+    pub end_url: Option<String>,
+    pub media_content_type: Option<String>,
+    pub media_blob: Option<String>,
+    pub thread_id: Option<String>,
+    pub meeting_url: Option<String>,
+}
+
+impl IncomingCallSignal {
+    /// True when this push carries enough signaling metadata to answer or join.
+    pub fn can_answer(&self) -> bool {
+        self.attach_url.is_some()
+            || (self.acceptance_url.is_some() && self.media_blob.is_some())
+            || self.meeting_url.is_some()
+            || self
+                .thread_id
+                .as_deref()
+                .is_some_and(|t| t.starts_with("19:") && t.ends_with("@thread.v2"))
+    }
+
+    pub fn has_direct_signaling(&self) -> bool {
+        self.attach_url.is_some() || (self.acceptance_url.is_some() && self.media_blob.is_some())
+    }
+}
+
+fn bounded_str(value: Option<&Value>, max_len: usize) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty() || text.len() > max_len || text.chars().any(char::is_control) {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn bounded_sdp(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?;
+    if text.is_empty() || text.len() > crate::call_media::MAX_SDP_BYTES {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn parse_nested_object(value: &Value) -> Option<Value> {
+    if value.is_object() {
+        Some(value.clone())
+    } else if let Some(text) = value.as_str() {
+        serde_json::from_str::<Value>(text)
+            .ok()
+            .filter(Value::is_object)
+    } else {
+        None
+    }
+}
+
+fn collect_incoming_signal(value: &Value, depth: usize, out: &mut IncomingCallSignal) {
+    if depth > 6 {
+        return;
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(nested) = serde_json::from_str::<Value>(text) {
+            collect_incoming_signal(&nested, depth + 1, out);
+        }
+        return;
+    }
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    let get = |name: &str| {
+        object
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    };
+    if let Some(body) = get("body") {
+        collect_incoming_signal(body, depth + 1, out);
+    }
+    if out.call_id.is_none() {
+        if let Some(debug) = get("debugContent").and_then(parse_nested_object) {
+            out.call_id = bounded_str(debug.get("callId"), 256);
+        }
+    }
+    if let Some(conv) = get("conversationInvitation").and_then(parse_nested_object) {
+        if out.conversation_controller.is_none() {
+            out.conversation_controller = bounded_str(conv.get("conversationController"), 16 * 1024);
+        }
+        if conv.get("isMultiParty").and_then(Value::as_bool) == Some(true) {
+            out.is_multiparty = true;
+        }
+        if out.subject.is_none() {
+            out.subject = bounded_str(conv.get("subject"), 256);
+        }
+    }
+    if out.conversation_controller.is_none() {
+        out.conversation_controller = bounded_str(get("conversationController"), 16 * 1024);
+    }
+    if let Some(chat) = get("groupChat").and_then(parse_nested_object) {
+        if out.thread_id.is_none() {
+            out.thread_id = bounded_str(chat.get("threadId"), 2048);
+        }
+    }
+    if let Some(meeting_data) = get("meetingData").and_then(parse_nested_object) {
+        if out.meeting_url.is_none() {
+            out.meeting_url = bounded_str(meeting_data.get("meetingUrl"), 16 * 1024);
+        }
+    }
+    if let Some(note) = get("callNotification").and_then(parse_nested_object) {
+        if let Some(links) = note.get("links").and_then(parse_nested_object) {
+            if out.attach_url.is_none() {
+                out.attach_url = bounded_str(links.get("attach"), 16 * 1024);
+            }
+            if out.acceptance_url.is_none() {
+                out.acceptance_url = bounded_str(links.get("acceptance"), 16 * 1024);
+            }
+            if out.call_leg_url.is_none() {
+                out.call_leg_url = bounded_str(links.get("callLeg"), 16 * 1024)
+                    .or_else(|| bounded_str(links.get("rejection"), 16 * 1024));
+            }
+            if out.end_url.is_none() {
+                out.end_url = bounded_str(links.get("end"), 16 * 1024);
+            }
+        }
+        if out.media_blob.is_none() {
+            if let Some(mc) = note.get("mediaContent").and_then(parse_nested_object) {
+                out.media_content_type = bounded_str(mc.get("contentType"), 128);
+                out.media_blob = bounded_sdp(mc.get("blob"));
+            }
+        }
+        if out.call_id.is_none() {
+            if let Some(debug) = note.get("debugContent").and_then(parse_nested_object) {
+                out.call_id = bounded_str(debug.get("callId"), 256);
+            }
+        }
+        collect_incoming_signal(&note, depth + 1, out);
+    }
+    if let Some(inv) = get("callInvitation").and_then(parse_nested_object) {
+        if let Some(links) = inv.get("links").and_then(parse_nested_object) {
+            if out.acceptance_url.is_none() {
+                out.acceptance_url = bounded_str(links.get("acceptance"), 16 * 1024);
+            }
+            if out.call_leg_url.is_none() {
+                out.call_leg_url = bounded_str(links.get("callLeg"), 16 * 1024)
+                    .or_else(|| bounded_str(links.get("rejection"), 16 * 1024));
+            }
+            if out.end_url.is_none() {
+                out.end_url = bounded_str(links.get("end"), 16 * 1024);
+            }
+        }
+        if out.media_blob.is_none() {
+            if let Some(mc) = inv.get("mediaContent").and_then(parse_nested_object) {
+                out.media_content_type = bounded_str(mc.get("contentType"), 128);
+                out.media_blob = bounded_sdp(mc.get("blob"));
+            }
+        }
+    }
+}
+
+/// Extract all incoming-call signaling coordinates from a raw Trouter payload.
+pub fn parse_incoming_call_signal(payload_json: &str) -> IncomingCallSignal {
+    let mut out = IncomingCallSignal::default();
+    if let Ok(value) = serde_json::from_str::<Value>(payload_json) {
+        collect_incoming_signal(&value, 0, &mut out);
+    }
+    out
+}
+
+/// Extract the `callId` from a remote `callEnd` or `conversationEnd` Trouter
+/// signal so a ringing notification can be dismissed if the caller hangs up.
+pub fn extract_remote_call_end_id(payload_json: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(payload_json).ok()?;
+    let body = value.get("body").unwrap_or(&value);
+    let obj = body.as_object()?;
+    let is_end = obj.keys().any(|key| {
+        key.eq_ignore_ascii_case("callEnd")
+            || key.eq_ignore_ascii_case("conversationEnd")
+            || key.eq_ignore_ascii_case("callCancel")
+    });
+    if !is_end {
+        return None;
+    }
+    bounded_str(body.pointer("/debugContent/callId"), 256)
+        .or_else(|| bounded_str(body.pointer("/callEnd/callId"), 256))
+        .or_else(|| bounded_str(body.pointer("/conversationEnd/callId"), 256))
+}
+
+pub struct AttachedIncoming {
+    pub waiting: WaitingMeeting,
+    pub acceptance_url: String,
+    pub offer_sdp: String,
+    pub call_leg_url: Option<String>,
+    pub call_transport: CallTransport,
+}
+
+/// Attach to an incoming Teams call (`POST callNotification.links.attach` with
+/// `additionalActions: [{ name: "join", url: conversationController }]`, matching
+/// `calling-pluginless` `pV`), or prepare a direct `callInvitation` that already
+/// carries `links.acceptance` and an SDP offer.
+pub async fn attach_incoming_call(
+    transport: CallTransport,
+    key: CallKey,
+    identity: LocalParticipant,
+    callbacks: CallCallbacks,
+    context: CallContext,
+    signal: &IncomingCallSignal,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<AttachedIncoming, JoinError> {
+    if !callbacks.is_current(&key, &context) {
+        return Err(JoinError::StaleTransport);
+    }
+    identity.validate().map_err(|_| JoinError::InvalidRequest)?;
+    if *cancel.borrow() || cancel.has_changed().is_err() {
+        return Err(JoinError::Cancelled);
+    }
+    let cb = |kind| callbacks.link(kind);
+    let mut initial_roster = crate::call_roster::Roster::new(identity.id.clone());
+
+    if let Some(attach_url) = signal.attach_url.as_deref() {
+        let call_transport = transport
+            .for_calling_url(attach_url)
+            .map_err(JoinError::Control)?;
+        let mut attach_payload = json!({
+            "attach": {
+                "requireMediaContent": signal.media_blob.is_none(),
+                "links": { "end": cb(CallbackKind::CallEnd) }
+            },
+            "capabilities": null,
+            "endpointCapabilities": 73_463
+        });
+        if let Some(controller_url) = signal
+            .conversation_controller
+            .as_deref()
+            .filter(|url| ServiceOrigin::from_calling_url(url).is_ok())
+        {
+            attach_payload["additionalActions"] = json!([{
+                "input": {
+                    "capabilities": null,
+                    "endpointCapabilities": 73_463,
+                    "conversationRequest": {
+                        "roster": {
+                            "type": "Delta",
+                            "rosterUpdate": cb(CallbackKind::RosterUpdate)
+                        },
+                        "links": {
+                            "conversationEnd": cb(CallbackKind::ConversationEnd),
+                            "conversationUpdate": cb(CallbackKind::ConversationUpdate),
+                            "localParticipantUpdate": cb(CallbackKind::LocalParticipantUpdate),
+                            "addParticipantSuccess": cb(CallbackKind::AddParticipantSuccess),
+                            "addParticipantFailure": cb(CallbackKind::AddParticipantFailure),
+                            "receiveMessage": cb(CallbackKind::ReceiveMessage)
+                        }
+                    },
+                    "endpointMetadata": { "holographicCapabilities": 3 },
+                    "participants": { "from": identity }
+                },
+                "name": "join",
+                "url": controller_url,
+                "waitForResponse": true
+            }]);
+        }
+        crate::live_trace::record("call_incoming_attach_start", 0, 0, 0);
+        let response = {
+            let pending = call_transport.post_json(attach_url, &attach_payload);
+            tokio::pin!(pending);
+            tokio::select! { biased;
+                _ = stop_requested(&mut cancel) => return Err(JoinError::Cancelled),
+                result = &mut pending => result.map_err(JoinError::Control)?,
+            }
+        };
+        crate::live_trace::record("call_incoming_attach_ok", 0, 0, 0);
+
+        let acceptance_url = response
+            .pointer("/callInvitation/links/acceptance")
+            .and_then(Value::as_str)
+            .filter(|url| ServiceOrigin::from_calling_url(url).is_ok())
+            .map(str::to_owned)
+            .ok_or(JoinError::InvalidAcceptance)?;
+        let call_leg_url = response
+            .pointer("/callInvitation/links/callLeg")
+            .and_then(Value::as_str)
+            .filter(|url| ServiceOrigin::from_calling_url(url).is_ok())
+            .map(str::to_owned);
+        let raw_blob = signal
+            .media_blob
+            .as_deref()
+            .or_else(|| {
+                response
+                    .pointer("/callInvitation/mediaContent/blob")
+                    .and_then(Value::as_str)
+            })
+            .filter(|blob| !blob.is_empty() && blob.len() <= crate::call_media::MAX_SDP_BYTES)
+            .ok_or(JoinError::InvalidAcceptance)?;
+        let offer_sdp = ost::calling::sdp_compress::decompress_sdp_with_limit(
+            raw_blob,
+            crate::call_media::MAX_SDP_BYTES,
+        )
+        .map_err(|_| JoinError::Media(MediaError::InvalidDescription))?;
+
+        let mut session = CallSession::new(
+            key.clone(),
+            identity,
+            call_transport.clone(),
+            CallResources::default(),
+        )
+        .map_err(|_| JoinError::InvalidRequest)?;
+
+        if let Some(conv_output) = response
+            .pointer("/additionalActionResponses/0/output")
+            .and_then(parse_nested_object)
+        {
+            initial_roster.apply(&conv_output);
+            let mut control = json!({
+                "conversationController": conv_output.get("conversationController"),
+                "links": {
+                    "leave": conv_output.pointer("/links/leave"),
+                    "updateEndpointState": conv_output.pointer("/links/updateEndpointState"),
+                    "unmute": conv_output.pointer("/links/unmute")
+                }
+            });
+            if let Some(sequence) = conv_output.get("sequenceNumber") {
+                control["sequenceNumber"] = sequence.clone();
+            }
+            if let Ok(bytes) = serde_json::to_vec(&control) {
+                let _ = session.apply_conversation_update_detailed(&key, &bytes);
+            }
+        }
+        if let Some(ref leg) = call_leg_url {
+            session.note_call_leg(leg.clone());
+        }
+        let waiting = WaitingMeeting {
+            session,
+            initial_roster: Some(initial_roster),
+            key,
+            callbacks,
+            audio: None,
+            muted: false,
+            video_control: None,
+            video_session: None,
+            direct_call: None,
+            local_description: String::new(),
+            active_agreement: None,
+            media_renegotiation: None,
+            update_media_descriptions: None,
+            call_leg: call_leg_url.clone(),
+            #[cfg(feature = "libwebrtc-av")]
+            apply_channel_parameters: None,
+        };
+        return Ok(AttachedIncoming {
+            waiting,
+            acceptance_url,
+            offer_sdp,
+            call_leg_url,
+            call_transport,
+        });
+    }
+
+    let acceptance_url = signal
+        .acceptance_url
+        .as_deref()
+        .filter(|url| ServiceOrigin::from_calling_url(url).is_ok())
+        .map(str::to_owned)
+        .ok_or(JoinError::InvalidRequest)?;
+    let raw_blob = signal
+        .media_blob
+        .as_deref()
+        .filter(|blob| !blob.is_empty() && blob.len() <= crate::call_media::MAX_SDP_BYTES)
+        .ok_or(JoinError::InvalidRequest)?;
+    let offer_sdp = ost::calling::sdp_compress::decompress_sdp_with_limit(
+        raw_blob,
+        crate::call_media::MAX_SDP_BYTES,
+    )
+    .map_err(|_| JoinError::Media(MediaError::InvalidDescription))?;
+    let call_transport = transport
+        .for_calling_url(&acceptance_url)
+        .map_err(JoinError::Control)?;
+    let call_leg_url = signal
+        .call_leg_url
+        .as_deref()
+        .filter(|url| ServiceOrigin::from_calling_url(url).is_ok())
+        .map(str::to_owned);
+    let mut session = CallSession::new(
+        key.clone(),
+        identity,
+        call_transport.clone(),
+        CallResources::default(),
+    )
+    .map_err(|_| JoinError::InvalidRequest)?;
+    if let Some(ref leg) = call_leg_url {
+        session.note_call_leg(leg.clone());
+    }
+    let waiting = WaitingMeeting {
+        session,
+        initial_roster: Some(initial_roster),
+        key,
+        callbacks,
+        audio: None,
+        muted: false,
+        video_control: None,
+        video_session: None,
+        direct_call: None,
+        local_description: String::new(),
+        active_agreement: None,
+        media_renegotiation: None,
+        update_media_descriptions: None,
+        call_leg: call_leg_url.clone(),
+        #[cfg(feature = "libwebrtc-av")]
+        apply_channel_parameters: None,
+    };
+    Ok(AttachedIncoming {
+        waiting,
+        acceptance_url,
+        offer_sdp,
+        call_leg_url,
+        call_transport,
+    })
+}
+
+/// POST our SDP answer to `callInvitation.links.acceptance` (official `mV`
+/// payload) and harvest any inlined `callAcceptanceAcknowledgement` links and
+/// keepalive schedule.
+pub async fn send_incoming_acceptance(
+    attached: &mut AttachedIncoming,
+    teams_answer_sdp: &str,
+    accept_video: bool,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Option<KeepAlive>, JoinError> {
+    if *cancel.borrow() || cancel.has_changed().is_err() {
+        return Err(JoinError::Cancelled);
+    }
+    let cb = |kind| attached.waiting.callbacks.link(kind);
+    let modalities = if accept_video {
+        json!(["Audio", "Video"])
+    } else {
+        json!(["Audio"])
+    };
+    let payload = json!({
+        "callAcceptance": {
+            "acceptedBy": attached.waiting.session.participant(),
+            "acceptedCallModalities": modalities,
+            "capabilities": null,
+            "endpointCapabilities": 73_463,
+            "clientEndpointCapabilities": 47_150_826,
+            "links": {
+                "mediaRenegotiation": cb(CallbackKind::MediaRenegotiation),
+                "transfer": cb(CallbackKind::Transfer),
+                "replacement": cb(CallbackKind::Replacement),
+                "balanceUpdate": cb(CallbackKind::BalanceUpdate),
+                "retargetCompletion": cb(CallbackKind::RetargetCompletion),
+                "controlVideoStreaming": cb(CallbackKind::ControlVideoStreaming),
+                "updateMediaDescriptions": cb(CallbackKind::UpdateMediaDescriptions)
+            },
+            "clientContentForMediaController": {
+                "controlVideoStreaming": cb(CallbackKind::ControlVideoStreaming)
+            },
+            "mediaContent": {
+                "contentType": "application/sdp-ngc-1.0",
+                "blob": teams_answer_sdp,
+                "mediaLegId": crate::call_context::native_id()
+            },
+            "callKeepAliveInterval": null
+        }
+    });
+    let accept_transport = attached
+        .call_transport
+        .for_calling_url(&attached.acceptance_url)
+        .map_err(JoinError::Control)?;
+    crate::live_trace::record("call_incoming_accept_post", 0, usize::from(accept_video), 0);
+    let response = {
+        let pending = accept_transport.post_json(&attached.acceptance_url, &payload);
+        tokio::pin!(pending);
+        tokio::select! { biased;
+            _ = stop_requested(cancel) => return Err(JoinError::Cancelled),
+            result = &mut pending => result.map_err(JoinError::Control)?,
+        }
+    };
+    crate::live_trace::record("call_incoming_accept_ok", 0, 0, 0);
+
+    let links = mixer_leg_links(&response);
+    let retained = attached
+        .waiting
+        .retain_mixer_leg(&links, |url| ServiceOrigin::from_calling_url(url).is_ok());
+    if let Some(ref leg) = retained.call_leg {
+        attached.waiting.call_leg = Some(leg.clone());
+        attached.waiting.session.note_call_leg(leg.clone());
+    }
+    let keepalive_url = retained
+        .call_leg
+        .or_else(|| attached.call_leg_url.clone());
+    let interval_secs = response
+        .pointer("/callAcceptanceAcknowledgement/callKeepAliveInterval")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 1.0 && *v <= 3600.0)
+        .map(|s| s * 0.9)
+        .unwrap_or(30.0);
+    Ok(keepalive_url.map(|url| KeepAlive {
+        url,
+        interval: std::time::Duration::from_secs_f64(interval_secs),
+    }))
+}
+
+/// Reject an incoming call so the caller stops ringing (`DELETE links.callLeg`
+/// with official `603 / CallEndReasonLocalUserInitiated` payload, attaching first
+/// if the push only carried `callNotification.links.attach`).
+pub async fn decline_incoming_call(
+    transport: CallTransport,
+    signal: IncomingCallSignal,
+) -> Result<(), ControlError> {
+    let reject_payload = json!({
+        "callEnd": {
+            "code": 603,
+            "subCode": 0,
+            "phrase": "CallEndReasonLocalUserInitiated",
+            "resultCategories": ["Success"]
+        }
+    });
+    if let Some(call_leg) = signal.call_leg_url.as_deref() {
+        let target_transport = transport.for_calling_url(call_leg)?;
+        target_transport.delete_json(call_leg, &reject_payload).await?;
+        return Ok(());
+    }
+    if let Some(attach_url) = signal.attach_url.as_deref() {
+        let attach_transport = transport.for_calling_url(attach_url)?;
+        let attach_payload = json!({
+            "attach": { "requireMediaContent": false },
+            "capabilities": null,
+            "endpointCapabilities": 73_463
+        });
+        let response = attach_transport.post_json(attach_url, &attach_payload).await?;
+        if let Some(call_leg) = response
+            .pointer("/callInvitation/links/callLeg")
+            .and_then(Value::as_str)
+            .filter(|url| ServiceOrigin::from_calling_url(url).is_ok())
+        {
+            let leg_transport = attach_transport.for_calling_url(call_leg)?;
+            leg_transport.delete_json(call_leg, &reject_payload).await?;
+        }
+        return Ok(());
+    }
+    if let Some(end_url) = signal.end_url.as_deref() {
+        let end_transport = transport.for_calling_url(end_url)?;
+        end_transport.post_json(end_url, &reject_payload).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2392,6 +2942,242 @@ mod tests {
             assert!(!blob.contains("m=application 9"));
             assert!(!blob.contains("m=video 9"));
             waiting.cancel().await.unwrap();
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn incoming_call_signal_extracts_ngc_attach_controller_and_remote_end() {
+        let payload = json!({
+            "url": "https://trouter.teams.microsoft.com/v4/f/NGCallManagerWin",
+            "body": {
+                "callNotification": {
+                    "from": {"id": "8:orgid:caller-1", "displayName": "Ana"},
+                    "to": {"id": "8:orgid:callee-1"},
+                    "links": {
+                        "attach": "https://amer-03.ngc.msg.skype.com/cc/v1/calls/call-42/attach"
+                    }
+                },
+                "conversationInvitation": {
+                    "conversationController": "https://amer-03.ngc.msg.skype.com/conv/v1/conv-42",
+                    "isMultiParty": true,
+                    "subject": "Daily Standup"
+                },
+                "groupChat": {
+                    "threadId": "19:meeting_abc@thread.v2"
+                },
+                "debugContent": {
+                    "callId": "call-42"
+                }
+            }
+        });
+        let signal = parse_incoming_call_signal(&payload.to_string());
+        assert_eq!(signal.call_id.as_deref(), Some("call-42"));
+        assert!(signal.is_multiparty);
+        assert_eq!(signal.subject.as_deref(), Some("Daily Standup"));
+        assert_eq!(
+            signal.attach_url.as_deref(),
+            Some("https://amer-03.ngc.msg.skype.com/cc/v1/calls/call-42/attach")
+        );
+        assert_eq!(
+            signal.conversation_controller.as_deref(),
+            Some("https://amer-03.ngc.msg.skype.com/conv/v1/conv-42")
+        );
+        assert_eq!(signal.thread_id.as_deref(), Some("19:meeting_abc@thread.v2"));
+        assert!(signal.can_answer());
+        assert!(signal.has_direct_signaling());
+
+        let remote_end = json!({
+            "url": "https://trouter.teams.microsoft.com/v4/f/callAgent/abc/call/end/",
+            "body": {
+                "callEnd": {"code": 487, "subCode": 0},
+                "debugContent": {"callId": "call-42"}
+            }
+        });
+        assert_eq!(
+            extract_remote_call_end_id(&remote_end.to_string()).as_deref(),
+            Some("call-42")
+        );
+        assert!(extract_remote_call_end_id(&payload.to_string()).is_none());
+
+        // Host allowlist rejects non-Microsoft origins, plaintext HTTP (outside loopback), and root paths.
+        assert!(ServiceOrigin::from_calling_url("https://amer-03.ngc.msg.skype.com/cc/v1/attach").is_ok());
+        assert!(ServiceOrigin::from_calling_url("https://api.flightproxy.teams.microsoft.com/api/v2/ep/conv").is_ok());
+        assert!(ServiceOrigin::from_calling_url("https://evil.example/cc/v1/attach").is_err());
+        assert!(ServiceOrigin::from_calling_url("http://amer-03.ngc.msg.skype.com/cc/v1/attach").is_err());
+        assert!(ServiceOrigin::from_calling_url("https://amer-03.ngc.msg.skype.com/").is_err());
+    }
+
+    #[test]
+    fn incoming_call_attach_accept_and_decline_follow_official_ngc_wire_contract() {
+        crate::graph::runtime().unwrap().block_on(async {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.server_addr());
+            let base_worker = base.clone();
+            let worker = std::thread::spawn(move || {
+                // 1. Attach POST (with additionalActions join)
+                let mut req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(req.method().as_str(), "POST");
+                assert_eq!(req.url(), "/cc/call-1/attach");
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(parsed.pointer("/attach/requireMediaContent"), Some(&json!(true)));
+                assert_eq!(parsed.pointer("/additionalActions/0/name"), Some(&json!("join")));
+                assert_eq!(
+                    parsed.pointer("/additionalActions/0/url"),
+                    Some(&json!(format!("{base_worker}/conv/1")))
+                );
+                let attach_resp = json!({
+                    "callInvitation": {
+                        "callModalities": ["Audio"],
+                        "links": {
+                            "acceptance": format!("{base_worker}/cc/call-1/accept"),
+                            "callLeg": format!("{base_worker}/cc/call-1/leg")
+                        },
+                        "mediaContent": {
+                            "contentType": "application/sdp",
+                            "blob": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 1234 RTP/SAVP 111\r\n"
+                        }
+                    },
+                    "additionalActionResponses": [{
+                        "output": {
+                            "sequenceNumber": 1,
+                            "conversationController": format!("{base_worker}/conv/1"),
+                            "links": {
+                                "leave": format!("{base_worker}/conv/1/leave"),
+                                "updateEndpointState": format!("{base_worker}/conv/1/state")
+                            }
+                        }
+                    }]
+                });
+                req.respond(
+                    Response::from_string(attach_resp.to_string())
+                        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+                )
+                .unwrap();
+
+                // 2. Acceptance POST (mV payload)
+                let mut req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(req.method().as_str(), "POST");
+                assert_eq!(req.url(), "/cc/call-1/accept");
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    parsed.pointer("/callAcceptance/acceptedCallModalities"),
+                    Some(&json!(["Audio"]))
+                );
+                assert_eq!(
+                    parsed.pointer("/callAcceptance/mediaContent/blob"),
+                    Some(&json!("v=0\r\nanswer\r\n"))
+                );
+                let ack_resp = json!({
+                    "callAcceptanceAcknowledgement": {
+                        "callKeepAliveInterval": 60,
+                        "links": {
+                            "callLeg": format!("{base_worker}/cc/call-1/leg-ack"),
+                            "updateMediaDescriptions": format!("{base_worker}/cc/call-1/update-media")
+                        }
+                    }
+                });
+                req.respond(
+                    Response::from_string(ack_resp.to_string())
+                        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+                )
+                .unwrap();
+
+                // 3. Decline: attach (requireMediaContent=false) -> DELETE callLeg (code 603)
+                let mut req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(req.method().as_str(), "POST");
+                assert_eq!(req.url(), "/cc/call-2/attach");
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(parsed.pointer("/attach/requireMediaContent"), Some(&json!(false)));
+                req.respond(
+                    Response::from_string(
+                        json!({"callInvitation":{"links":{"callLeg": format!("{base_worker}/cc/call-2/leg")}}})
+                            .to_string(),
+                    )
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+                )
+                .unwrap();
+
+                let mut req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(req.method().as_str(), "DELETE");
+                assert_eq!(req.url(), "/cc/call-2/leg");
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(parsed.pointer("/callEnd/code"), Some(&json!(603)));
+                req.respond(Response::empty(200)).unwrap();
+            });
+
+            let context = CallContext::from_connected_event(
+                &json!({
+                    "messagingRoot": "https://trouter.teams.microsoft.com/v4/f/opaque/",
+                    "transportEndpointId": "ep-1",
+                    "ttlSeconds": 600
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let key = CallKey { generation: 1, id: "incoming-1".into() };
+            let callbacks = context.prepare_callbacks(key.clone()).unwrap();
+            let identity = LocalParticipant {
+                id: "8:orgid:aaaaaaaa-1111-2222-3333-444444444444".into(),
+                display_name: "Callee".into(),
+                endpoint_id: "ep-1".into(),
+                participant_id: "part-1".into(),
+                language_id: "pt-BR".into(),
+            };
+            let transport = CallTransport::fixture(&base);
+            let signal = IncomingCallSignal {
+                call_id: Some("call-1".into()),
+                attach_url: Some(format!("{base}/cc/call-1/attach")),
+                conversation_controller: Some(format!("{base}/conv/1")),
+                ..Default::default()
+            };
+            let (_tx, mut cancel) = watch::channel(false);
+            let mut attached = attach_incoming_call(
+                transport.clone(),
+                key,
+                identity,
+                callbacks,
+                context,
+                &signal,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(attached.offer_sdp.contains("m=audio 1234"));
+            assert!(attached.waiting.session.mute_supported());
+
+            let keepalive = send_incoming_acceptance(
+                &mut attached,
+                "v=0\r\nanswer\r\n",
+                false,
+                &mut cancel,
+            )
+            .await
+            .unwrap()
+            .expect("keepalive from inlined ack");
+            assert_eq!(keepalive.url, format!("{base}/cc/call-1/leg-ack"));
+            assert_eq!(
+                attached.waiting.update_media_descriptions.as_deref(),
+                Some(format!("{base}/cc/call-1/update-media").as_str())
+            );
+
+            let decline_signal = IncomingCallSignal {
+                call_id: Some("call-2".into()),
+                attach_url: Some(format!("{base}/cc/call-2/attach")),
+                ..Default::default()
+            };
+            decline_incoming_call(transport, decline_signal)
+                .await
+                .unwrap();
+
             worker.join().unwrap();
         });
     }

@@ -172,7 +172,7 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
         .into()
 }
 
-fn emoji_grid(state: &TeamsApp, entries: &[&emoji::Entry]) -> Element<'static, AppMessage> {
+fn emoji_grid(state: &TeamsApp, entries: &[&'static emoji::Entry]) -> Element<'static, AppMessage> {
     let mut grid = column![].spacing(4);
     for entries in entries.chunks(6) {
         let mut line = row![].spacing(8);

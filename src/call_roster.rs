@@ -107,6 +107,14 @@ impl Roster {
             .find_map(|person| person.video_msi)
     }
     #[cfg(feature = "libwebrtc-av")]
+    pub(crate) fn remote_video_sources(&self) -> Vec<(String, u32)> {
+        self.people
+            .iter()
+            .filter(|person| !person.is_self && person.is_waiting != Some(true) && person.video_on)
+            .filter_map(|person| person.video_msi.map(|msi| (person.id.clone(), msi)))
+            .collect()
+    }
+    #[cfg(feature = "libwebrtc-av")]
     pub(crate) fn first_remote_screen_source(&self) -> Option<u32> {
         self.people.iter().filter(|person| !person.is_self && person.screen_on)
             .find_map(|person| person.screen_msi)
@@ -633,4 +641,53 @@ mod tests {
         assert!(roster.own_audio("desktop","pc").is_none());
     }
 
+    #[cfg(feature = "libwebrtc-av")]
+    #[test]
+    fn remote_video_sources_lists_all_active_in_call_cameras_excluding_self_and_lobby() {
+        let mut roster = Roster::new("8:orgid:self".into());
+        roster.apply(&serde_json::json!({
+            "type": "Full",
+            "participants": {
+                "8:orgid:self": {
+                    "details": {"displayName": "Self"},
+                    "endpoints": {"e0": {"call": {"mediaStreams": [
+                        {"type": "video", "sourceId": 100, "direction": "sendrecv"}
+                    ]}}}
+                },
+                "8:orgid:andre": {
+                    "details": {"displayName": "Andre Henrique"},
+                    "endpoints": {"e1": {"call": {"mediaStreams": [
+                        {"type": "video", "sourceId": 201, "direction": "sendonly"}
+                    ]}}}
+                },
+                "8:orgid:glenda": {
+                    "details": {"displayName": "Glenda Elache"},
+                    "endpoints": {"e2": {"call": {"mediaStreams": [
+                        {"type": "video", "sourceId": 302, "direction": "sendrecv"}
+                    ]}}}
+                },
+                "8:orgid:tiago": {
+                    "details": {"displayName": "Tiago"},
+                    "endpoints": {"e3": {"call": {"mediaStreams": [
+                        {"type": "video", "sourceId": 403, "direction": "recvonly"}
+                    ]}}}
+                },
+                "8:orgid:lobby": {
+                    "details": {"displayName": "Waiting"},
+                    "endpoints": {"e4": {"lobby": {"mediaStreams": [
+                        {"type": "video", "sourceId": 504, "direction": "sendonly"}
+                    ]}}}
+                }
+            }
+        }));
+        let mut sources = roster.remote_video_sources();
+        sources.sort();
+        assert_eq!(
+            sources,
+            vec![
+                ("8:orgid:andre".to_owned(), 201),
+                ("8:orgid:glenda".to_owned(), 302),
+            ]
+        );
+    }
 }

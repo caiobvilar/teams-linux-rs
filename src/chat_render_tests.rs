@@ -394,6 +394,7 @@ fn incoming_call_toast_stays_compact_in_bottom_right() {
         caller_name: "Andre Henrique Dos Santos Moura".into(),
         is_video: false,
         alert_visible: true,
+        signal: call_join::IncomingCallSignal::default(),
     });
     let theme = teams_theme(state.preferences.appearance);
     let size = Size::new(900, 600);

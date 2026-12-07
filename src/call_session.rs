@@ -122,6 +122,33 @@ impl ServiceOrigin {
         service.set_query(None);
         Self::from_discovery(service.as_str()).map_err(|_| SessionError::InvalidUpdate)
     }
+
+    /// Validate an incoming call signaling URL (e.g. `attach`, `acceptance`,
+    /// `callLeg`, `conversationController`) against the strict Microsoft
+    /// calling host allowlist. Never weakens `from_discovery` or `controller`.
+    pub(crate) fn from_calling_url(value: &str) -> Result<Self, SessionError> {
+        if value.len() > MAX_LINK_BYTES || value.chars().any(char::is_control) {
+            return Err(SessionError::InvalidUpdate);
+        }
+        let url = Url::parse(value).map_err(|_| SessionError::InvalidUpdate)?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.path().is_empty()
+            || url.path() == "/"
+        {
+            return Err(SessionError::InvalidUpdate);
+        }
+        #[cfg(test)]
+        if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost")) {
+            let mut service = url;
+            service.set_query(None);
+            return Ok(Self(service));
+        }
+        let mut service = url;
+        service.set_query(None);
+        Self::from_discovery(service.as_str()).map_err(|_| SessionError::InvalidUpdate)
+    }
 }
 
 #[cfg(test)]
@@ -1093,6 +1120,23 @@ impl CallTransport {
             .map_err(|_| ControlError::InvalidOrigin)
     }
 
+    /// Derive a transport pinned to a validated Microsoft calling URL (such as
+    /// an incoming `attach`, `acceptance`, or `callLeg` endpoint) while reusing
+    /// this session's authenticated headers and correlation ID.
+    pub(crate) fn for_calling_url(&self, target: &str) -> Result<Self, ControlError> {
+        let origin = if self.origin.link(target).is_ok() {
+            self.origin.clone()
+        } else {
+            ServiceOrigin::from_calling_url(target).map_err(|_| ControlError::InvalidOrigin)?
+        };
+        Ok(Self {
+            client: self.client.clone(),
+            headers: self.headers.clone(),
+            origin,
+            correlation_id: self.correlation_id.clone(),
+        })
+    }
+
     async fn leave(
         &self,
         link: Url,
@@ -1536,7 +1580,9 @@ impl CallSession {
                 "descriptions":[{"mid": mid, "direction": "recvonly"}],
                 "requestId": 1u32
             }}});
-            let _ = tokio::time::timeout(LEAVE_TIMEOUT, self.transport.post_json(&url, &body)).await;
+            if let Ok(transport) = self.transport.for_calling_url(&url) {
+                let _ = tokio::time::timeout(LEAVE_TIMEOUT, transport.post_json(&url, &body)).await;
+            }
             crate::live_trace::record("call_hangup_media_v1", 0, 1, 0);
         }
     }
@@ -1545,7 +1591,9 @@ impl CallSession {
     async fn retire_call_leg(&mut self) {
         let Some(url) = self.call_leg_url.take() else { return };
         let body = json!({"callEnd":{"code":0,"subCode":0,"phrase":"CallEndReasonLocalUserInitiated","resultCategories":["Success"]}});
-        let _ = tokio::time::timeout(LEAVE_TIMEOUT, self.transport.delete_json(&url, &body)).await;
+        if let Ok(transport) = self.transport.for_calling_url(&url) {
+            let _ = tokio::time::timeout(LEAVE_TIMEOUT, transport.delete_json(&url, &body)).await;
+        }
         crate::live_trace::record("call_hangup_leg_v1", 0, 1, 0);
     }
 

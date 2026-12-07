@@ -221,6 +221,7 @@ pub struct Prejoin {
     pub preview: Option<video::Preview>,
     pub camera_cancel: Option<video::Cancellation>,
     pub frame: Option<image::Handle>,
+    pub remote_frames: std::collections::HashMap<String, image::Handle>,
     pub screen_frame: Option<image::Handle>,
     pub local_frame: Option<image::Handle>,
     pub call_panel: Option<CallPanel>,
@@ -293,6 +294,7 @@ impl Prejoin {
             preview: None,
             camera_cancel: None,
             frame: None,
+            remote_frames: std::collections::HashMap::new(),
             screen_frame: None,
             local_frame: None,
             call_panel: None,
@@ -660,11 +662,7 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
     let mut body = column![
         row![space::horizontal(), account].width(Fill).align_y(Alignment::Center),
         column![
-            iced::widget::svg(iced::widget::svg::Handle::from_memory(
-                include_bytes!("../assets/teams-linux-rs.svg").to_vec()
-            ))
-            .width(40)
-            .height(40),
+            crate::brand_logo(40.0),
             text(&join.subject)
                 .size(if narrow { 20 } else { 24 })
                 .font(semibold())
@@ -968,8 +966,68 @@ fn gallery_columns(count: usize) -> usize {
     match count {
         0 | 1 => 1,
         2..=4 => 2,
-        _ => 3,
+        5..=9 => 3,
+        _ => 4,
     }
+}
+
+fn gallery_grid(count: usize, width: f32, height: f32) -> (usize, usize) {
+    match count {
+        0 | 1 => (1, 1),
+        2 => {
+            if width < height * 0.85 {
+                (1, 2)
+            } else {
+                (2, 1)
+            }
+        }
+        3..=4 => (2, 2),
+        5..=6 => (3, 2),
+        7..=9 => (3, 3),
+        _ => (4, 3),
+    }
+}
+
+fn participant_stream_id(call_id: u64, participant_id: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ call_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for byte in participant_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash & !(1u64 << 63)
+}
+
+fn participant_camera(
+    join: &Prejoin,
+    snapshot: &crate::native_call::Snapshot,
+    person: &crate::call_roster::RosterFace,
+    index: usize,
+) -> Option<(u64, image::Handle, bool)> {
+    if person.is_self && snapshot.camera_enabled {
+        return join
+            .local_frame
+            .clone()
+            .map(|frame| (join.id.wrapping_add(1 << 63), frame, true));
+    }
+    if !person.is_self && person.video_on {
+        if let Some(frame) = join.remote_frames.get(&person.participant_id) {
+            return Some((
+                participant_stream_id(join.id, &person.participant_id),
+                frame.clone(),
+                false,
+            ));
+        }
+        if join.remote_frames.is_empty() && remote_camera_index(&snapshot.roster) == Some(index) {
+            return join.frame.clone().map(|frame| {
+                (
+                    participant_stream_id(join.id, &person.participant_id),
+                    frame,
+                    false,
+                )
+            });
+        }
+    }
+    None
 }
 
 fn tile_avatar_size(count: usize) -> f32 {
@@ -997,13 +1055,32 @@ fn face_avatar<'a>(
     person: &'a crate::call_roster::RosterFace,
     size: f32,
 ) -> Element<'a, AppMessage> {
-    let name = stage_label(person, &state.user_name);
+    let name = tile_name(person, &state.user_name);
     if person.is_self {
-        state.person_avatar(&state.user_name, Some(&state.user_id), size)
+        state.photo_avatar(&name, Some(&state.user_id), size)
     } else if person.participant_id.starts_with("8:") {
-        state.person_avatar(&name, Some(person.participant_id.as_str()), size)
+        state.photo_avatar(&name, Some(person.participant_id.as_str()), size)
     } else {
         crate::avatar(&name, size)
+    }
+}
+
+fn tile_pill_style(has_video: bool) -> impl Fn(&iced::Theme) -> container::Style {
+    move |theme: &iced::Theme| {
+        let bg = theme.palette().background;
+        let dark = bg.r + bg.g + bg.b < 1.5;
+        let color = if has_video {
+            iced::Color::from_rgba(0.06, 0.06, 0.06, 0.72)
+        } else if dark {
+            iced::Color::from_rgba(0.08, 0.08, 0.08, 0.62)
+        } else {
+            iced::Color::from_rgba(0.95, 0.95, 0.96, 0.88)
+        };
+        container::Style {
+            background: Some(color.into()),
+            border: iced::Border::default().rounded(4.0),
+            ..Default::default()
+        }
     }
 }
 
@@ -1017,21 +1094,33 @@ fn person_card<'a>(
     camera: Option<(u64, image::Handle, bool)>,
 ) -> Element<'a, AppMessage> {
     let name = tile_name(person, &state.user_name);
+    let has_video = camera.is_some();
+    let max_chars = ((width - 42.0) / 7.2).clamp(10.0, 38.0) as usize;
     let mut title = row![
-        text(crate::preview_line(&name, 28))
+        text(crate::preview_line(&name, max_chars))
             .size(12)
-            .style(ui_text(Tone::Text)),
+            .style(move |theme: &iced::Theme| text::Style {
+                color: Some(if has_video {
+                    iced::Color::WHITE
+                } else {
+                    crate::appearance::tone(theme, Tone::Text)
+                }),
+            }),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
     if stage_muted(person, snapshot.muted) {
-        title = title.push(crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Secondary, 13.0));
+        title = title.push(crate::icon_tone(
+            crate::Icon::MicrophoneOff,
+            if has_video { Tone::OnPrimary } else { Tone::Secondary },
+            13.0,
+        ));
     }
     let title_pill = container(title)
         .padding([3, 8])
-        .style(ui_surface(Tone::TopBar, false, 4.0));
+        .style(tile_pill_style(has_video));
     let picture: Element<'a, AppMessage> = if let Some((stream, frame, mirror)) = camera {
-        container(crate::video_surface::view(stream, frame, mirror))
+        container(crate::video_surface::view_cover(stream, frame, mirror))
             .width(Fill)
             .height(Fill)
             .into()
@@ -1063,11 +1152,17 @@ fn person_card<'a>(
         .height(Fill)
         .align_left(Fill)
         .align_bottom(Fill)
-        .padding(iced::Padding { left: 10.0, bottom: 10.0, right: 10.0, ..Default::default() });
+        .padding(iced::Padding { left: 8.0, bottom: 8.0, right: 8.0, ..Default::default() });
     let speaking = person.is_self && !snapshot.muted && snapshot.microphone_level >= 22;
-    container(stack![face, label])
+    let inner = container(stack![face, label])
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .style(ui_surface(Tone::Surface, false, if speaking { 6.0 } else { 8.0 }));
+    container(inner)
         .width(width)
         .height(height)
+        .padding(if speaking { 2 } else { 0 })
         .clip(true)
         .style(move |theme: &iced::Theme| {
             let mut style = ui_surface(Tone::Surface, false, 8.0)(theme);
@@ -1169,24 +1264,8 @@ fn gallery_pager<'a>(page: usize, pages: usize) -> Element<'a, AppMessage> {
     .into()
 }
 
-fn rail_camera(
-    join: &Prejoin,
-    snapshot: &crate::native_call::Snapshot,
-    person: &crate::call_roster::RosterFace,
-    index: usize,
-) -> Option<(u64, image::Handle, bool)> {
-    let camera_owner = remote_camera_index(&snapshot.roster);
-    if camera_owner == Some(index) {
-        join.frame.clone().map(|frame| (join.id, frame, false))
-    } else if person.is_self && snapshot.camera_enabled {
-        join.local_frame.clone().map(|frame| (join.id.wrapping_add(1 << 63), frame, true))
-    } else {
-        None
-    }
-}
-
 fn rail_tile<'a>(
-    own_name: &'a str,
+    state: &'a TeamsApp,
     snapshot: &'a crate::native_call::Snapshot,
     join: &'a Prejoin,
     index: usize,
@@ -1194,15 +1273,17 @@ fn rail_tile<'a>(
     height: f32,
 ) -> Element<'a, AppMessage> {
     let person = &snapshot.roster[index];
-    let avatar = (height * 0.52).clamp(36.0, 84.0);
-    let name = tile_name(person, own_name);
-    let picture: Element<'a, AppMessage> = if let Some((stream, frame, mirror)) = rail_camera(join, snapshot, person, index) {
-        container(crate::video_surface::view(stream, frame, mirror))
+    let avatar = (height.min(width) * 0.50).clamp(36.0, 84.0);
+    let name = tile_name(person, &state.user_name);
+    let camera = participant_camera(join, snapshot, person, index);
+    let has_video = camera.is_some();
+    let picture: Element<'a, AppMessage> = if let Some((stream, frame, mirror)) = camera {
+        container(crate::video_surface::view_cover(stream, frame, mirror))
             .width(Fill)
             .height(Fill)
             .into()
     } else {
-        container(crate::avatar(&name, avatar))
+        container(face_avatar(state, person, avatar))
             .width(Fill)
             .height(Fill)
             .center_x(Fill)
@@ -1213,27 +1294,42 @@ fn rail_tile<'a>(
     let mut pill = row![
         text(crate::preview_line(&name, max_chars))
             .size(11)
-            .style(ui_text(Tone::Text)),
+            .style(move |theme: &iced::Theme| text::Style {
+                color: Some(if has_video {
+                    iced::Color::WHITE
+                } else {
+                    crate::appearance::tone(theme, Tone::Text)
+                }),
+            }),
     ]
     .spacing(5)
     .align_y(Alignment::Center);
     if stage_muted(person, snapshot.muted) {
-        pill = pill.push(crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Secondary, 11.0));
+        pill = pill.push(crate::icon_tone(
+            crate::Icon::MicrophoneOff,
+            if has_video { Tone::OnPrimary } else { Tone::Secondary },
+            11.0,
+        ));
     }
     let badge = container(pill)
         .padding([2, 6])
-        .style(ui_surface(Tone::TopBar, false, 4.0));
+        .style(tile_pill_style(has_video));
     let overlay = container(badge)
         .width(Fill)
         .height(Fill)
         .align_left(Fill)
         .align_bottom(Fill)
         .padding(6);
-    let body: Element<'a, AppMessage> = stack![picture, overlay].into();
     let speaking = person.is_self && !snapshot.muted && snapshot.microphone_level >= 22;
-    container(body)
+    let inner = container(stack![picture, overlay])
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .style(ui_surface(Tone::Surface, false, if speaking { 6.0 } else { 8.0 }));
+    container(inner)
         .width(width)
         .height(height)
+        .padding(if speaking { 2 } else { 0 })
         .clip(true)
         .style(move |theme: &iced::Theme| {
             let mut style = ui_surface(Tone::Surface, false, 8.0)(theme);
@@ -1315,7 +1411,7 @@ fn shared_stage<'a>(
     for chunk in rail.visible.chunks(RAIL_COLUMNS) {
         let mut line = row![].spacing(gap);
         for index in chunk {
-            line = line.push(rail_tile(&state.user_name, snapshot, join, *index, tile_w, tile_h));
+            line = line.push(rail_tile(state, snapshot, join, *index, tile_w, tile_h));
         }
         grid = grid.push(line);
     }
@@ -1325,7 +1421,7 @@ fn shared_stage<'a>(
         side = side.push(gallery_pager(rail.page, rail.pages));
     }
     if let Some(index) = rail.self_index {
-        side = side.push(rail_tile(&state.user_name, snapshot, join, index, rail_width - 16.0, self_h));
+        side = side.push(rail_tile(state, snapshot, join, index, rail_width - 16.0, self_h));
     }
     let side = container(side).width(rail_width).height(Fill).padding([4, 8]);
     row![
@@ -1348,30 +1444,32 @@ fn crowded_gallery<'a>(
     let (cols, rows, page, pages) = crowded_gallery_plan(present.len(), join.gallery_page, stage_h);
     let start = page * cols * rows;
     let shown: Vec<usize> = present.into_iter().skip(start).take(cols * rows).collect();
-    let gap = 8.0;
-    let tile_w = ((usable_width - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(140.0);
-    let tile_h = ((stage_h - 48.0 - gap * rows.saturating_sub(1) as f32) / rows as f32).clamp(120.0, tile_w * 0.72);
-    let avatar = tile_avatar_size(shown.len());
-    let camera_owner = remote_camera_index(&snapshot.roster);
-    let mut grid = column![].spacing(gap);
+    let gap = 6.0;
+    let pad = 6.0;
+    let pager_h = if pages > 1 { 34.0 } else { 0.0 };
+    let tile_w = ((usable_width - pad * 2.0 - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+        .floor()
+        .max(140.0);
+    let tile_h = ((stage_h - pad * 2.0 - pager_h - gap * rows.saturating_sub(1) as f32) / rows as f32)
+        .floor()
+        .max(120.0);
+    let avatar = (tile_h.min(tile_w) * 0.42).clamp(56.0, 128.0);
+    let mut grid = column![].spacing(gap).align_x(Alignment::Center);
     for chunk in shown.chunks(cols) {
         let mut line = row![].spacing(gap).align_y(Alignment::Center);
         for index in chunk {
             let person = &snapshot.roster[*index];
-            let camera = if camera_owner == Some(*index) {
-                join.frame.clone().map(|frame| (join.id, frame, false))
-            } else if person.is_self && snapshot.camera_enabled {
-                join.local_frame.clone().map(|frame| (join.id.wrapping_add(1 << 63), frame, true))
-            } else {
-                None
-            };
+            let camera = participant_camera(join, snapshot, person, *index);
             line = line.push(person_card(state, snapshot, person, avatar, tile_w, tile_h, camera));
         }
         grid = grid.push(line);
     }
-    container(column![grid, gallery_pager(page, pages)].spacing(8).align_x(Alignment::Center))
-        .padding([8, 12])
+    container(column![grid, gallery_pager(page, pages)].spacing(6).align_x(Alignment::Center))
+        .padding(pad)
         .width(Fill)
+        .height(Fill)
+        .center_x(Fill)
+        .center_y(Fill)
         .into()
 }
 
@@ -1384,29 +1482,22 @@ fn people_gallery<'a>(
 ) -> Element<'a, AppMessage> {
     let order = stage_order(&snapshot.roster);
     let shown: Vec<usize> = order.into_iter().take(12).collect();
-    let cols = gallery_columns(shown.len()).max(1);
-    let gap = 8.0;
-    let tile_w = ((usable_width - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
-    let rows = shown.len().div_ceil(cols).max(1);
-    let tile_h = if rows <= 2 {
-        ((usable_height - gap * rows.saturating_sub(1) as f32) / rows as f32).clamp(150.0, tile_w * 0.72)
-    } else {
-        ((usable_height - gap) / 2.15).clamp(150.0, tile_w * 0.72)
-    };
-    let avatar = tile_avatar_size(shown.len());
-    let camera_owner = remote_camera_index(&snapshot.roster);
-    let mut grid = column![].spacing(gap);
+    let (cols, rows) = gallery_grid(shown.len(), usable_width, usable_height);
+    let gap = 6.0;
+    let pad = 6.0;
+    let tile_w = ((usable_width - pad * 2.0 - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+        .floor()
+        .max(120.0);
+    let tile_h = ((usable_height - pad * 2.0 - gap * (rows.saturating_sub(1) as f32)) / rows as f32)
+        .floor()
+        .max(110.0);
+    let avatar = (tile_h.min(tile_w) * 0.42).clamp(64.0, 152.0);
+    let mut grid = column![].spacing(gap).align_x(Alignment::Center);
     for chunk in shown.chunks(cols) {
         let mut line = row![].spacing(gap).align_y(Alignment::Center);
         for index in chunk {
             let person = &snapshot.roster[*index];
-            let camera = if camera_owner == Some(*index) {
-                join.frame.clone().map(|frame| (join.id, frame, false))
-            } else if person.is_self && snapshot.camera_enabled {
-                join.local_frame.clone().map(|frame| (join.id.wrapping_add(1 << 63), frame, true))
-            } else {
-                None
-            };
+            let camera = participant_camera(join, snapshot, person, *index);
             line = line.push(person_card(
                 state,
                 snapshot,
@@ -1419,52 +1510,18 @@ fn people_gallery<'a>(
         }
         grid = grid.push(line);
     }
-    container(grid).padding([8, 12]).width(Fill).into()
-}
-
-fn people_strip<'a>(
-    state: &'a TeamsApp,
-    snapshot: &'a crate::native_call::Snapshot,
-) -> Element<'a, AppMessage> {
-    let order = stage_order(&snapshot.roster);
-    let extra = order.len().saturating_sub(8);
-    let mut line = row![].spacing(8).align_y(Alignment::Center);
-    for index in order.into_iter().take(8) {
-        let person = &snapshot.roster[index];
-        let name = stage_label(person, &state.user_name);
-        let mut card = row![
-            face_avatar(state, person, 36.0),
-            text(crate::preview_line(&name, 16)).size(13).style(ui_text(Tone::Text)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        if stage_muted(person, snapshot.muted) {
-            card = card.push(crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Secondary, 14.0));
-        }
-        line = line.push(
-            container(card)
-                .padding([8, 10])
-                .style(ui_surface(Tone::Surface, false, 8.0)),
-        );
-    }
-    if extra > 0 {
-        line = line.push(
-            text(format!("+{extra}"))
-                .size(13)
-                .style(ui_text(Tone::Secondary)),
-        );
-    }
-    iced::widget::scrollable(container(line).padding([8, 16]))
-        .direction(iced::widget::scrollable::Direction::Horizontal(
-            iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(3),
-        ))
+    container(grid)
+        .padding(pad)
         .width(Fill)
+        .height(Fill)
+        .center_x(Fill)
+        .center_y(Fill)
         .into()
 }
 
 fn microphone_icon(level: u8, muted: bool) -> Element<'static, AppMessage> {
     if muted {
-        return crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Secondary, 24.0);
+        return crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Secondary, 22.0);
     }
     use iced::widget::svg;
     static LEVELS: std::sync::OnceLock<[svg::Handle; 11]> = std::sync::OnceLock::new();
@@ -1475,7 +1532,7 @@ fn microphone_icon(level: u8, muted: bool) -> Element<'static, AppMessage> {
         svg::Handle::from_memory(base.replace("</svg>", &format!("{fill}</svg>")).into_bytes())
     }));
     let index = usize::from((level.min(100) + 5) / 10);
-    svg(handles[index].clone()).width(24).height(24)
+    svg(handles[index].clone()).width(22).height(22)
         .style(|theme, _| svg::Style { color: Some(crate::appearance::tone(theme, Tone::Accent)) })
         .into()
 }
@@ -1511,9 +1568,9 @@ fn screen_control<'a>(
         crate::icon_tone(
             crate::Icon::External,
             if snapshot.screen_sharing { Tone::Accent } else { Tone::Secondary },
-            24.0,
+            22.0,
         ),
-        tr("Screen"),
+        tr("Share"),
         if snapshot.screen_sharing { tr("Stop sharing") } else { tr("Share screen") },
         connected.then_some(AppMessage::ToggleScreenShare),
         compact,
@@ -1522,8 +1579,8 @@ fn screen_control<'a>(
 
 fn control_glyph<'a>(icon: Element<'a, AppMessage>) -> Element<'a, AppMessage> {
     container(icon)
-        .width(32)
-        .height(32)
+        .width(28)
+        .height(28)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .into()
@@ -1540,7 +1597,7 @@ fn call_control<'a>(
     let body: Element<'a, AppMessage> = if compact {
         glyph
     } else {
-        column![glyph, text(label).size(12).style(ui_text(Tone::Text))]
+        column![glyph, text(label).size(11).style(ui_text(Tone::Text))]
             .spacing(2)
             .align_x(Alignment::Center)
             .into()
@@ -1549,7 +1606,7 @@ fn call_control<'a>(
         .padding(if compact {
             iced::Padding::from(6)
         } else {
-            iced::Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 10.0 }
+            iced::Padding { top: 2.0, right: 10.0, bottom: 2.0, left: 10.0 }
         })
         .on_press_maybe(action)
         .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 5.0));
@@ -1560,31 +1617,35 @@ fn people_control<'a>(open: bool, count: usize, compact: bool) -> Element<'a, Ap
     let icon = crate::icon_tone(
         crate::Icon::GroupMembers,
         if open { Tone::Accent } else { Tone::Secondary },
-        24.0,
+        22.0,
     );
-    let glyph = if count == 0 {
+    let glyph: Element<'a, AppMessage> = if count == 0 {
         control_glyph(icon)
     } else {
         let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
-        let badge = container(text(label).size(10).style(ui_text(Tone::OnPrimary)))
-            .padding([0.0, 4.0])
-            .style(ui_surface(Tone::Danger, false, 8.0));
-        stack![
-            control_glyph(icon),
-            container(badge).width(Fill).height(Fill).align_right(Fill).align_top(Fill),
-        ]
+        container(
+            row![
+                icon,
+                text(label).size(11).style(ui_text(if open { Tone::Accent } else { Tone::Secondary })),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+        )
+        .height(28)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
         .into()
     };
     let body: Element<'a, AppMessage> = if compact {
         glyph
     } else {
-        column![glyph, text(tr("People")).size(12).style(ui_text(Tone::Text))]
+        column![glyph, text(tr("People")).size(11).style(ui_text(Tone::Text))]
             .spacing(2)
             .align_x(Alignment::Center)
             .into()
     };
     let control = button(body)
-        .padding(if compact { iced::Padding::from(6) } else { iced::Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 10.0 } })
+        .padding(if compact { iced::Padding::from(6) } else { iced::Padding { top: 2.0, right: 10.0, bottom: 2.0, left: 10.0 } })
         .on_press(AppMessage::ToggleCallPanel(CallPanel::Participants))
         .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 5.0));
     crate::hint(control, tr("Show participants"))
@@ -1601,8 +1662,8 @@ fn media_control<'a>(
 ) -> Element<'a, AppMessage> {
     let toggle = crate::hint(
         button(control_glyph(icon))
-            .width(32)
-            .height(32)
+            .width(28)
+            .height(28)
             .padding(0)
             .on_press_maybe(action.clone())
             .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 5.0)),
@@ -1612,10 +1673,10 @@ fn media_control<'a>(
         button(crate::icon_tone(
             crate::Icon::ChevronDown,
             if open { Tone::Accent } else { Tone::Secondary },
-            12.0,
+            11.0,
         ))
         .width(16)
-        .height(32)
+        .height(28)
         .padding(0)
         .on_press(AppMessage::ToggleCallPanel(panel))
         .style(ui_button(
@@ -1630,7 +1691,7 @@ fn media_control<'a>(
     if compact {
         return icons.into();
     }
-    let caption = button(text(label).size(12).style(ui_text(Tone::Text)))
+    let caption = button(text(label).size(11).style(ui_text(Tone::Text)))
         .padding(0)
         .on_press_maybe(action)
         .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0));
@@ -1893,7 +1954,7 @@ fn native_view_at<'a>(
     let camera = media_control(
         crate::icon_tone(
             if snapshot.camera_enabled { crate::Icon::Camera } else { crate::Icon::CameraOff },
-            if snapshot.camera_enabled { Tone::Accent } else { Tone::Secondary }, 24.0,
+            if snapshot.camera_enabled { Tone::Accent } else { Tone::Secondary }, 22.0,
         ),
         tr("Camera"),
         if !connected && direct { tr("The camera turns on when the other person answers") }
@@ -1910,7 +1971,7 @@ fn native_view_at<'a>(
         compact,
     );
     let chat = call_control(crate::icon_tone(crate::Icon::Chat,
-            if join.call_panel == Some(CallPanel::Chat) { Tone::Accent } else { Tone::Secondary }, 24.0),
+            if join.call_panel == Some(CallPanel::Chat) { Tone::Accent } else { Tone::Secondary }, 22.0),
         "Chat", if snapshot.chat_target.is_none() { tr("Chat unavailable for this invitation") } else if direct { tr("Open call chat") } else { tr("Open meeting chat") },
         (connected && snapshot.chat_target.is_some()).then_some(AppMessage::ToggleCallPanel(CallPanel::Chat)),
         compact);
@@ -1995,19 +2056,19 @@ fn native_view_at<'a>(
     let toolbar = container(row![
         container(heading).width(Fill),
         row![
-            chat,
-            people,
-            toolbar_divider,
             mic,
             camera,
             screen_control(snapshot, connected, compact),
+            toolbar_divider,
+            chat,
+            people,
         ]
         .spacing(6)
         .align_y(Alignment::Center),
         container(row![dock_toggle, leave].spacing(8).align_y(Alignment::Center))
             .width(Fill)
             .align_x(iced::alignment::Horizontal::Right),
-    ].align_y(Alignment::Center).padding([8, 16]))
+    ].align_y(Alignment::Center).padding([6, 16]))
         .width(Fill).style(ui_surface(Tone::TopBar, true, 0.0));
 
     let mut notices = column![].spacing(4).align_x(Alignment::Center);
@@ -2037,43 +2098,19 @@ fn native_view_at<'a>(
         Some(CallPanel::Chat) => chat_width,
         _ => 0.0,
     };
-    let usable = (size.width - docked - 32.0).max(220.0);
-    let stage_h = (size.height - 78.0).max(220.0);
-    let camera_on_card = has_remote && remote_camera_index(&snapshot.roster).is_some() && join.frame.is_some();
+    let toolbar_h = if compact { 46.0 } else { 58.0 };
+    let usable = (size.width - docked).max(220.0);
+    let stage_h = (size.height - toolbar_h).max(220.0);
     let stage: Element<'a, AppMessage> = if sharing {
         shared_stage(state, join, snapshot, usable, stage_h)
     } else if crowded {
-        iced::widget::scrollable(
-            container(crowded_gallery(state, join, snapshot, usable, stage_h)).width(Fill),
-        )
-        .width(Fill)
-        .height(Fill)
-        .into()
-    } else if camera_on_card {
-        iced::widget::scrollable(
-            container(people_gallery(state, join, snapshot, usable, stage_h))
-                .width(Fill),
-        )
-        .width(Fill)
-        .height(Fill)
-        .into()
+        crowded_gallery(state, join, snapshot, usable, stage_h)
+    } else if has_remote {
+        people_gallery(state, join, snapshot, usable, stage_h)
     } else if let Some((frame, local)) = join.frame.as_ref().map(|frame| (frame, false))
         .or_else(|| join.local_frame.as_ref().filter(|_| snapshot.camera_enabled).map(|frame| (frame, true))) {
-        let video = container(crate::video_surface::view(join.id, frame.clone(), local))
-            .width(Fill).height(Fill).padding(8);
-        if has_remote {
-            column![video, people_strip(state, snapshot)].height(Fill).into()
-        } else {
-            video.into()
-        }
-    } else if has_remote {
-        iced::widget::scrollable(
-            container(people_gallery(state, join, snapshot, usable, stage_h))
-                .width(Fill),
-        )
-        .width(Fill)
-        .height(Fill)
-        .into()
+        container(crate::video_surface::view_cover(join.id, frame.clone(), local))
+            .width(Fill).height(Fill).padding(6).into()
     } else {
         let status = if connected && !direct && !snapshot.roster.is_empty() {
             tr("Waiting for other participants to join…")
@@ -2082,7 +2119,7 @@ fn native_view_at<'a>(
         };
         let avatar = (size.height * 0.22).clamp(72.0, 148.0);
         let center = column![
-            state.person_avatar(&state.user_name, Some(&state.user_id), avatar),
+            state.photo_avatar(&state.user_name, Some(&state.user_id), avatar),
             text(status).size(if size.width < 720.0 { 18 } else { 22 }).font(semibold()).style(ui_text(Tone::Text)),
         ].spacing(28).align_x(Alignment::Center);
         container(center).center_x(Fill).center_y(Fill).padding(24).into()
@@ -2094,7 +2131,7 @@ fn native_view_at<'a>(
         stage_row = stage_row.push(meeting_chat_panel(state, join, snapshot, chat_width));
     }
     let base: Element<'a, AppMessage> = container(column![toolbar, container(notices).width(Fill).center_x(Fill), stage_row])
-        .width(Fill).height(Fill).style(ui_surface(Tone::Canvas, false, 0.0)).into();
+        .width(Fill).height(Fill).style(ui_surface(Tone::Sidebar, false, 0.0)).into();
     let Some(panel @ (CallPanel::Audio | CallPanel::Camera)) = join.call_panel else { return base; };
     let desired_height = if panel == CallPanel::Audio {
         285.0 + 25.0 * (state.audio_devices.inputs.len() + state.audio_devices.outputs.len() + 2) as f32
@@ -2258,5 +2295,51 @@ mod signaling_feedback_tests {
             let snapshot = state.native_call_snapshot.as_ref().unwrap();
             drop(native_view_at(&state, join, snapshot, iced::Size::new(1040.0, 680.0)));
         }
+    }
+
+    #[test]
+    fn six_person_gallery_renders_three_by_two_with_multiple_simultaneous_remote_cameras() {
+        assert_eq!(gallery_grid(1, 1280.0, 720.0), (1, 1));
+        assert_eq!(gallery_grid(2, 1280.0, 720.0), (2, 1));
+        assert_eq!(gallery_grid(4, 1280.0, 720.0), (2, 2));
+        assert_eq!(gallery_grid(6, 1280.0, 720.0), (3, 2));
+        assert_eq!(gallery_grid(9, 1280.0, 720.0), (3, 3));
+
+        let mut andre = face("Andre Henrique", false, false, Some(false));
+        andre.video_on = true;
+        let mut glenda = face("Glenda Elache", false, false, Some(false));
+        glenda.video_on = true;
+        let roster = vec![
+            face("Luis Augusto Pardini", true, false, Some(true)),
+            face("Wisandro Reimar", false, false, Some(false)),
+            andre.clone(),
+            glenda.clone(),
+            face("Tiago De Carvalho", false, false, Some(true)),
+            face("André Victor", false, false, Some(true)),
+        ];
+
+        let mut join = Prejoin::new(9, "Daily".into(), String::new());
+        let frame_a = iced::widget::image::Handle::from_rgba(2, 2, vec![1; 16]);
+        let frame_g = iced::widget::image::Handle::from_rgba(2, 2, vec![2; 16]);
+        join.remote_frames.insert(andre.participant_id.clone(), frame_a.clone());
+        join.remote_frames.insert(glenda.participant_id.clone(), frame_g.clone());
+
+        let snapshot = crate::native_call::Snapshot {
+            phase: crate::native_call::Phase::Connected,
+            muted: true,
+            roster,
+            ..Default::default()
+        };
+
+        let cam_a = participant_camera(&join, &snapshot, &snapshot.roster[2], 2).expect("Andre camera");
+        let cam_g = participant_camera(&join, &snapshot, &snapshot.roster[3], 3).expect("Glenda camera");
+        assert_ne!(cam_a.0, cam_g.0, "each remote camera must own a distinct GPU stream id");
+        assert_eq!(cam_a.1.id(), frame_a.id());
+        assert_eq!(cam_g.1.id(), frame_g.id());
+        assert!(participant_camera(&join, &snapshot, &snapshot.roster[1], 1).is_none());
+
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.user_name = "Luis Augusto Pardini".into();
+        drop(native_view_at(&state, &join, &snapshot, iced::Size::new(1440.0, 860.0)));
     }
 }

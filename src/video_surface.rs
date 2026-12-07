@@ -10,6 +10,18 @@ pub fn view(stream: u64, frame: image::Handle, mirror: bool) -> Element<'static,
         stream,
         frame,
         mirror,
+        cover: false,
+    })
+    .width(iced::Fill)
+    .height(iced::Fill)
+    .into()
+}
+pub fn view_cover(stream: u64, frame: image::Handle, mirror: bool) -> Element<'static, AppMessage> {
+    shader::Shader::new(Surface {
+        stream,
+        frame,
+        mirror,
+        cover: true,
     })
     .width(iced::Fill)
     .height(iced::Fill)
@@ -19,6 +31,7 @@ struct Surface {
     stream: u64,
     frame: image::Handle,
     mirror: bool,
+    cover: bool,
 }
 impl shader::Program<AppMessage> for Surface {
     type State = ();
@@ -28,6 +41,7 @@ impl shader::Program<AppMessage> for Surface {
             stream: self.stream,
             frame: self.frame.clone(),
             mirror: self.mirror,
+            cover: self.cover,
         }
     }
 }
@@ -35,6 +49,7 @@ pub struct VideoPrimitive {
     stream: u64,
     frame: image::Handle,
     mirror: bool,
+    cover: bool,
 }
 impl std::fmt::Debug for VideoPrimitive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -191,9 +206,9 @@ impl shader::Primitive for VideoPrimitive {
             pipeline.frames.remove(&self.stream);
         }
         if !pipeline.frames.contains_key(&self.stream) {
-            // Four visible surfaces bound GPU allocation. Multi-party subscription
-            // selection is a separate feature; never grow a texture map forever.
-            if pipeline.frames.len() >= 4 {
+            // Up to 9 remote cameras + local camera + shared screen + headroom.
+            // Never grow a texture map without bound.
+            if pipeline.frames.len() >= 16 {
                 if let Some(id) = pipeline
                     .frames
                     .iter()
@@ -294,8 +309,17 @@ impl shader::Primitive for VideoPrimitive {
                 0,
             );
         }
-        let (x, y) = fit_scale(*width, *height, bounds.width, bounds.height);
-        let parameters = [x, y, if self.mirror { 1.0 } else { 0.0 }, 0.0];
+        let (x, y) = if self.cover {
+            cover_uv_scale(*width, *height, bounds.width, bounds.height)
+        } else {
+            fit_scale(*width, *height, bounds.width, bounds.height)
+        };
+        let parameters = [
+            x,
+            y,
+            if self.mirror { 1.0 } else { 0.0 },
+            if self.cover { 1.0 } else { 0.0 },
+        ];
         if frame.parameters != parameters {
             let bytes: Vec<_> = parameters
                 .iter()
@@ -331,6 +355,18 @@ fn fit_scale(width: u32, height: u32, target_width: f32, target_height: f32) -> 
         (1.0, target / source)
     } else {
         (source / target, 1.0)
+    }
+}
+fn cover_uv_scale(width: u32, height: u32, target_width: f32, target_height: f32) -> (f32, f32) {
+    if width == 0 || height == 0 || target_width <= 0.0 || target_height <= 0.0 {
+        return (1.0, 1.0);
+    }
+    let source = width as f32 / height as f32;
+    let target = target_width / target_height;
+    if source > target {
+        (target / source, 1.0)
+    } else {
+        (1.0, source / target)
     }
 }
 #[cfg(test)]
@@ -447,6 +483,7 @@ mod tests {
         let first = VideoPrimitive {
             stream: 1,
             mirror: true,
+            cover: false,
             frame: image::Handle::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]),
         };
         let pixels = render(&first, &mut pipeline);
@@ -458,6 +495,7 @@ mod tests {
         let second = VideoPrimitive {
             stream: 1,
             mirror: true,
+            cover: false,
             frame: image::Handle::from_rgba(2, 1, vec![0, 255, 0, 255, 0, 255, 0, 255]),
         };
         let pixels = render(&second, &mut pipeline);
@@ -475,6 +513,9 @@ mod tests {
         assert_eq!(fit_scale(640, 480, 400.0, 600.0), (1.0, 0.5));
         assert_eq!(fit_scale(640, 480, 640.0, 480.0), (1.0, 1.0));
         assert_eq!(fit_scale(0, 480, 640.0, 480.0), (0.0, 0.0));
+        assert_eq!(cover_uv_scale(640, 480, 800.0, 300.0), (1.0, 0.5));
+        assert_eq!(cover_uv_scale(640, 480, 400.0, 600.0), (0.5, 1.0));
+        assert_eq!(cover_uv_scale(640, 480, 640.0, 480.0), (1.0, 1.0));
     }
     #[test]
     fn frame_limits_reject_truncated_and_oversized_allocations() {

@@ -83,6 +83,18 @@ mod quoted_reply;
 mod message_edit;
 mod settings;
 mod typography;
+mod icons;
+mod message_search;
+pub(crate) use icons::{
+    brand_logo, hint, icon_tint, icon_tone, message_action_icon, message_menu_action,
+    message_popup_style, presence_icon, reaction_chip_style, reaction_glyph, spinner, toolbar_icon,
+    Icon,
+};
+pub(crate) use message_search::{
+    global_people_result_is_current, global_search_query_ready, highlighted_line,
+    merge_global_message_results, message_search_match_indices, message_search_selected_index,
+    newest_unloaded_search_match, search_highlight_spans, search_result_date,
+};
 
 use appearance::{
     Tone, quiet_frame, quote_mark, rgb, shade, teams_theme, text_style, tone, ui_button, ui_input,
@@ -119,30 +131,31 @@ const REACTION_CHIP_HEIGHT: f32 = 26.0;
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024 * 1024;
 
 fn reading_preferences(demo_mode: bool) -> Preferences {
+    let args: Vec<String> = std::env::args().collect();
     let mut preferences = if demo_mode {
         Preferences::default()
     } else {
         Preferences::load()
     };
-    if let Some(language) = std::env::args().find_map(|arg| {
+    if let Some(language) = args.iter().find_map(|arg| {
         i18n::Language::from_tag(arg.strip_prefix("--language=")?)
     }) {
         preferences.language = language;
     }
-    if std::env::args().any(|a| a == "--light") {
+    if args.iter().any(|arg| arg == "--light") {
         preferences.appearance = Appearance::Light;
-    } else if std::env::args().any(|a| a == "--dark") {
+    } else if args.iter().any(|arg| arg == "--dark") {
         preferences.appearance = Appearance::Dark;
     }
     if demo_mode {
-        if std::env::args().any(|arg| arg == "--inter-demo") {
+        if args.iter().any(|arg| arg == "--inter-demo") {
             preferences.font_family = preferences::FontFamily::Inter;
         }
-        if std::env::args().any(|arg| arg == "--reference-demo") {
+        if args.iter().any(|arg| arg == "--reference-demo") {
             preferences.apply_teams_reference();
             preferences.interface_zoom = 125;
         }
-        for arg in std::env::args() {
+        for arg in &args {
             if let Some(value) = arg
                 .strip_prefix("--font-demo=")
                 .and_then(|value| value.parse().ok())
@@ -278,7 +291,10 @@ fn call_window_settings() -> iced::window::Settings {
 fn call_window_wants_video_frames(state: &TeamsApp) -> bool {
     state.prejoin.as_ref().is_some_and(|join| join.preview.is_some())
         || state.native_call_snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.camera_enabled || snapshot.camera_sending || snapshot.camera_receiving
+            snapshot.camera_enabled
+                || snapshot.camera_sending
+                || snapshot.camera_receiving
+                || snapshot.roster.iter().any(|person| !person.is_self && (person.video_on || person.screen_on))
         })
 }
 
@@ -362,6 +378,7 @@ struct IncomingCallNotice {
     caller_name: String,
     is_video: bool,
     alert_visible: bool,
+    signal: call_join::IncomingCallSignal,
 }
 
 #[derive(Clone)]
@@ -870,6 +887,9 @@ enum AppMessage {
     InlineImageLoaded(u64, String, Result<images::LoadedImage, String>),
     GifAnimationTick,
     DismissIncomingCall(String),
+    AnswerIncomingCall { id: String, with_video: bool },
+    DeclineIncomingCall(String),
+    IncomingCallDeclined(Result<(), String>),
     OpenInlineImage(String),
     CloseImageViewer,
     NavigateImage(i8),
@@ -1236,12 +1256,6 @@ fn typing_indicator_due(last_sent: Option<Instant>, now: Instant) -> bool {
     })
 }
 
-fn global_search_query_ready(query: &str, demo_mode: bool) -> bool {
-    !demo_mode
-        && query.trim().chars().count() >= 2
-        && query.trim().chars().take(257).count() <= 256
-}
-
 fn advance_global_message_jump(state: &mut TeamsApp) -> GlobalMessageJumpProgress {
     let Some(jump) = state.pending_global_message_jump.clone() else {
         return GlobalMessageJumpProgress::NotPending;
@@ -1536,41 +1550,18 @@ fn loaded_reaction_person(
     })
 }
 
-fn global_people_result_is_current(
-    result_epoch: u64,
-    result_sequence: u64,
-    result_query: &str,
-    session_epoch: u64,
-    current_sequence: u64,
-    current_query: &str,
-) -> bool {
-    result_epoch == session_epoch
-        && result_sequence == current_sequence
-        && result_query == current_query.trim()
-}
-
-fn merge_global_message_results(
-    current: &mut Vec<graph::MessageSearchResult>,
-    incoming: Vec<graph::MessageSearchResult>,
-) {
-    let mut seen = current
-        .iter()
-        .map(|hit| (hit.chat_id.clone(), hit.message_id.clone()))
-        .collect::<HashSet<_>>();
-    for hit in incoming {
-        if seen.insert((hit.chat_id.clone(), hit.message_id.clone())) {
-            current.push(hit);
-        }
-    }
-}
-
 fn local_search_people(state: &TeamsApp, query: &str) -> Vec<PersonSearchResult> {
     let query = query.to_lowercase();
     let owner = avatars::person_id(&state.user_id);
     let mut seen = HashSet::new();
-    state.chats.iter()
-        .filter(|chat| !chat.is_group && chat.hidden != Some(true)
-            && chat_sidebar_ui::title_matches_query(&chat.title, &query))
+    state
+        .chats
+        .iter()
+        .filter(|chat| {
+            !chat.is_group
+                && chat.hidden != Some(true)
+                && chat_sidebar_ui::title_matches_query(&chat.title, &query)
+        })
         .filter_map(|chat| {
             let id = state.chat_person_id(chat)?;
             (Some(&id) != owner.as_ref() && seen.insert(id.clone())).then(|| PersonSearchResult {
@@ -1582,132 +1573,6 @@ fn local_search_people(state: &TeamsApp, query: &str) -> Vec<PersonSearchResult>
         })
         .take(20)
         .collect()
-}
-
-fn message_search_match_indices(messages: &[GraphMessage], query: &str) -> Vec<usize> {
-    let terms = message_body::search_terms(query);
-    if terms.is_empty() {
-        return Vec::new();
-    }
-    messages
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| message_matches_search(message, &terms).then_some(index))
-        .collect()
-}
-
-fn message_matches_search(message: &GraphMessage, terms: &[String]) -> bool {
-    if terms.is_empty() {
-        return false;
-    }
-
-    let optional_field_len = |value: Option<&str>| value.map_or(0, str::len);
-    let forwarded_capacity = message.forwarded.as_ref().map_or(0, |forwarded| {
-        optional_field_len(forwarded.author.as_deref())
-            .saturating_add(optional_field_len(forwarded.subject.as_deref()))
-            .saturating_add(forwarded.content.len())
-    });
-    let quoted_capacity = optional_field_len(message.quoted_author.as_deref())
-        .saturating_add(optional_field_len(message.quoted_body.as_deref()));
-    let mut normalized = String::with_capacity(
-        message
-            .body
-            .len()
-            .saturating_add(message.author.len())
-            .saturating_add(
-                message
-                    .files
-                    .iter()
-                    .map(|file| file.name.len())
-                    .fold(0usize, usize::saturating_add),
-            )
-            .saturating_add(forwarded_capacity)
-            .saturating_add(quoted_capacity),
-    );
-    let mut fields = Vec::with_capacity(5 + message.files.len());
-    append_normalized_search_field(&mut normalized, &mut fields, &message.body);
-    append_normalized_search_field(&mut normalized, &mut fields, &message.author);
-    for file in &message.files {
-        append_normalized_search_field(&mut normalized, &mut fields, &file.name);
-    }
-    if let Some(forwarded) = &message.forwarded {
-        if let Some(author) = &forwarded.author {
-            append_normalized_search_field(&mut normalized, &mut fields, author);
-        }
-        if let Some(subject) = &forwarded.subject {
-            append_normalized_search_field(&mut normalized, &mut fields, subject);
-        }
-        append_normalized_search_field(&mut normalized, &mut fields, &forwarded.content);
-    }
-    if let Some(quoted_author) = &message.quoted_author {
-        append_normalized_search_field(&mut normalized, &mut fields, quoted_author);
-    }
-    if let Some(quoted_body) = &message.quoted_body {
-        append_normalized_search_field(&mut normalized, &mut fields, quoted_body);
-    }
-    terms.iter().all(|term| {
-        fields
-            .iter()
-            .any(|field| normalized[field.clone()].contains(term.as_str()))
-    })
-}
-
-fn append_normalized_search_field(
-    normalized: &mut String,
-    fields: &mut Vec<Range<usize>>,
-    value: &str,
-) {
-    let start = normalized.len();
-    for character in value.chars() {
-        normalized.extend(character.to_lowercase());
-    }
-    if normalized.len() > start {
-        fields.push(start..normalized.len());
-    }
-}
-
-fn newest_unloaded_search_match(
-    messages: &[GraphMessage],
-    loaded_ids: &HashSet<String>,
-    query: &str,
-) -> Option<String> {
-    let terms = message_body::search_terms(query);
-    if terms.is_empty() {
-        return None;
-    }
-    messages
-        .iter()
-        .filter(|message| {
-            !message.id.is_empty()
-                && !loaded_ids.contains(&message.id)
-                && message_matches_search(message, &terms)
-        })
-        .max_by(|left, right| {
-            left.timestamp
-                .cmp(&right.timestamp)
-                .then_with(|| left.id.cmp(&right.id))
-        })
-        .map(|message| message.id.clone())
-}
-
-fn message_search_selected_index(
-    messages: &[GraphMessage],
-    matches: &[usize],
-    selected_message_id: Option<&str>,
-    fallback: usize,
-) -> Option<usize> {
-    if matches.is_empty() {
-        return None;
-    }
-    selected_message_id
-        .and_then(|selected_id| {
-            matches.iter().position(|message_index| {
-                messages
-                    .get(*message_index)
-                    .is_some_and(|message| message.id == selected_id)
-            })
-        })
-        .or(Some(fallback.min(matches.len() - 1)))
 }
 
 fn reveal_history_message(state: &TeamsApp, index: usize) -> Task<AppMessage> {
@@ -2035,7 +1900,9 @@ struct DocumentUploadProgress {
 }
 struct PendingImageSend {
     key: String,
-    revision: u64,
+    client_id: String,
+    caption: String,
+    cleared_revision: u64,
     image_keys: Vec<String>,
 }
 
@@ -2478,393 +2345,6 @@ fn button_style(
             ..button::Style::default()
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum Icon {
-    Camera,
-    CameraOff,
-    Microphone,
-    MicrophoneOff,
-    Speaker,
-    AudioSelected,
-    Muted,
-    Refresh,
-    Theme,
-    Activity,
-    Chat,
-    Teams,
-    Calendar,
-    Calls,
-    Files,
-    More,
-    Apps,
-    Search,
-    NewChat,
-    GroupMembers,
-    Send,
-    Attachment,
-    Format,
-    Settings,
-    Back,
-    ChevronRight,
-    ChevronLeft,
-    External,
-    StatusNote,
-    WorkLocation,
-    Check,
-    Eye,
-    Reaction,
-    Reply,
-    Copy,
-    Edit,
-    Delete,
-    Mention,
-    MentionEveryone,
-    Drafts,
-    ChevronDown,
-    QuoteReply,
-    Premium,
-    Help,
-    Feedback,
-    Keyboard,
-    Phone,
-    Dismiss,
-    TextBold,
-    TextItalic,
-    TextUnderline,
-    TextStrike,
-    TextBullets,
-    TextNumbered,
-    TextColor,
-    TextHighlight,
-    Table,
-    TextSize,
-    CodeBlock,
-    Link,
-    Preview,
-    Clock,
-    Location,
-    Description,
-    Notebook,
-    CalendarAdd,
-    EmojiClock,
-    EmojiEdit,
-    EmojiFace,
-    EmojiHands,
-    EmojiPeople,
-    EmojiAnimals,
-    EmojiFood,
-    EmojiPlaces,
-    EmojiObjects,
-    EmojiSports,
-    EmojiSymbols,
-}
-
-fn icon_tone(icon_type: Icon, role: Tone, size: f32) -> Element<'static, AppMessage> {
-    // Reuse the same vector assets; semantic colors are resolved for each theme.
-    let source: &'static [u8] = match icon_type {
-        Icon::Camera => include_bytes!("../assets/icons/camera.svg"),
-        Icon::CameraOff => include_bytes!("../assets/icons/camera-off.svg"),
-        Icon::Microphone => include_bytes!("../assets/icons/microphone.svg"),
-        Icon::MicrophoneOff => include_bytes!("../assets/icons/microphone-off.svg"),
-        Icon::Speaker => include_bytes!("../assets/icons/speaker.svg"),
-        Icon::AudioSelected => include_bytes!("../assets/icons/audio-selected.svg"),
-        Icon::Refresh => include_bytes!("../assets/icons/refresh.svg"),
-        Icon::Muted => include_bytes!("../assets/icons/muted.svg"),
-        Icon::Theme => include_bytes!("../assets/icons/theme.svg"),
-        Icon::Activity => include_bytes!("../assets/icons/activity.svg"),
-        Icon::Chat => include_bytes!("../assets/icons/chat.svg"),
-        Icon::Teams => include_bytes!("../assets/icons/teams.svg"),
-        Icon::Calendar => include_bytes!("../assets/icons/calendar.svg"),
-        Icon::Clock => include_bytes!("../assets/icons/clock.svg"),
-        Icon::Location => include_bytes!("../assets/icons/location.svg"),
-        Icon::Description => include_bytes!("../assets/icons/description.svg"),
-        Icon::Notebook => include_bytes!("../assets/icons/notebook.svg"),
-        Icon::CalendarAdd => include_bytes!("../assets/icons/calendar-add.svg"),
-        Icon::Calls => include_bytes!("../assets/icons/calls.svg"),
-        Icon::Files => include_bytes!("../assets/icons/files.svg"),
-        Icon::More => include_bytes!("../assets/icons/more.svg"),
-        Icon::Apps => include_bytes!("../assets/icons/apps.svg"),
-        Icon::Search => include_bytes!("../assets/icons/search.svg"),
-        Icon::NewChat => include_bytes!("../assets/icons/new-chat.svg"),
-        Icon::GroupMembers => include_bytes!("../assets/icons/group-members.svg"),
-        Icon::Send => include_bytes!("../assets/icons/send.svg"),
-        Icon::Attachment => include_bytes!("../assets/icons/attach.svg"),
-        Icon::Format => include_bytes!("../assets/icons/format.svg"),
-        Icon::Settings => include_bytes!("../assets/icons/settings.svg"),
-        Icon::Back => include_bytes!("../assets/icons/back.svg"),
-        Icon::ChevronRight => include_bytes!("../assets/icons/chevron-right.svg"),
-        Icon::ChevronLeft => include_bytes!("../assets/icons/chevron-left.svg"),
-        Icon::External => include_bytes!("../assets/icons/external.svg"),
-        Icon::StatusNote => include_bytes!("../assets/icons/status-note.svg"),
-        Icon::WorkLocation => include_bytes!("../assets/icons/work-location.svg"),
-        Icon::Check => include_bytes!("../assets/icons/check.svg"),
-        Icon::Eye => include_bytes!("../assets/icons/eye.svg"),
-        Icon::Reaction => include_bytes!("../assets/icons/reaction.svg"),
-        Icon::Reply => include_bytes!("../assets/icons/reply.svg"),
-        Icon::Copy => include_bytes!("../assets/icons/copy.svg"),
-        Icon::Edit => include_bytes!("../assets/icons/edit.svg"),
-        Icon::Delete => include_bytes!("../assets/icons/delete.svg"),
-        Icon::MentionEveryone => include_bytes!("../assets/icons/mention-everyone.svg"),
-        Icon::Mention => include_bytes!("../assets/icons/mention.svg"),
-        Icon::Drafts => include_bytes!("../assets/icons/drafts.svg"),
-        Icon::ChevronDown => include_bytes!("../assets/icons/chevron-down.svg"),
-        Icon::Premium => include_bytes!("../assets/icons/premium.svg"),
-        Icon::Help => include_bytes!("../assets/icons/help.svg"),
-        Icon::Feedback => include_bytes!("../assets/icons/feedback.svg"),
-        Icon::Keyboard => include_bytes!("../assets/icons/keyboard.svg"),
-        Icon::Phone => include_bytes!("../assets/icons/phone.svg"),
-        Icon::Dismiss => include_bytes!("../assets/icons/dismiss.svg"),
-        Icon::QuoteReply => include_bytes!("../assets/icons/quote-reply.svg"),
-        Icon::TextBold => include_bytes!("../assets/icons/text-bold.svg"),
-        Icon::TextItalic => include_bytes!("../assets/icons/text-italic.svg"),
-        Icon::TextUnderline => include_bytes!("../assets/icons/text-underline.svg"),
-        Icon::TextStrike => include_bytes!("../assets/icons/text-strike.svg"),
-        Icon::TextBullets => include_bytes!("../assets/icons/text-bullets.svg"),
-        Icon::TextNumbered => include_bytes!("../assets/icons/text-numbered.svg"),
-        Icon::TextColor => include_bytes!("../assets/icons/text-color.svg"),
-        Icon::TextHighlight => include_bytes!("../assets/icons/text-highlight.svg"),
-        Icon::Table => include_bytes!("../assets/icons/table.svg"),
-        Icon::TextSize => include_bytes!("../assets/icons/text-size.svg"),
-        Icon::CodeBlock => include_bytes!("../assets/icons/code-block.svg"),
-        Icon::Link => include_bytes!("../assets/icons/link.svg"),
-        Icon::Preview => include_bytes!("../assets/icons/preview.svg"),
-        Icon::EmojiEdit => include_bytes!("../assets/icons/emoji-edit.svg"),
-        Icon::EmojiClock => include_bytes!("../assets/icons/emoji-clock.svg"),
-        Icon::EmojiFace => include_bytes!("../assets/icons/emoji-face.svg"),
-        Icon::EmojiHands => include_bytes!("../assets/icons/emoji-hands.svg"),
-        Icon::EmojiPeople => include_bytes!("../assets/icons/emoji-people.svg"),
-        Icon::EmojiAnimals => include_bytes!("../assets/icons/emoji-animals.svg"),
-        Icon::EmojiFood => include_bytes!("../assets/icons/emoji-food.svg"),
-        Icon::EmojiPlaces => include_bytes!("../assets/icons/emoji-places.svg"),
-        Icon::EmojiObjects => include_bytes!("../assets/icons/emoji-objects.svg"),
-        Icon::EmojiSports => include_bytes!("../assets/icons/emoji-sports.svg"),
-        Icon::EmojiSymbols => include_bytes!("../assets/icons/emoji-symbols.svg"),
-
-
-    };
-    svg(svg::Handle::from_memory(source.to_vec()))
-        .width(size)
-        .height(size)
-        .style(move |theme, _| svg::Style {
-            color: Some(tone(theme, role)),
-        })
-        .into()
-}
-
-fn hint<'a>(
-    content: impl Into<Element<'a, AppMessage>>,
-    label: impl Into<String>,
-) -> Element<'a, AppMessage> {
-    tooltip(
-        content,
-        container(text(label.into()).size(12).style(ui_text(Tone::Text)))
-            .padding([7, 10])
-            .style(ui_surface(Tone::Surface, true, 6.0)),
-        tooltip::Position::Bottom,
-    )
-    .delay(std::time::Duration::from_millis(450))
-    .into()
-}
-
-fn presence_tone(availability: presence::Availability) -> Tone {
-    match availability {
-        presence::Availability::Available | presence::Availability::AvailableIdle => Tone::PresenceAvailable,
-        presence::Availability::Busy | presence::Availability::BusyIdle
-        | presence::Availability::DoNotDisturb => Tone::PresenceBusy,
-        presence::Availability::BeRightBack | presence::Availability::Away => Tone::PresenceAway,
-        presence::Availability::Offline => Tone::PresenceOffline,
-        presence::Availability::Unknown => Tone::Secondary,
-    }
-}
-
-// Keep the six supported reactions visible independently of system emoji fonts.
-fn reaction_glyph(emoji: &str, size: f32) -> Element<'static, AppMessage> {
-    if let Some(glyph) = reaction_catalog::glyph(emoji, size) { return glyph; }
-    static HANDLES: std::sync::OnceLock<[svg::Handle; 6]> = std::sync::OnceLock::new();
-    let index = match emoji {
-        "👍" => Some(0), "❤️" | "❤" => Some(1), "😂" => Some(2),
-        "😮" => Some(3), "😢" => Some(4), "😠" => Some(5), _ => None,
-    };
-    if let Some(index) = index {
-        let handles = HANDLES.get_or_init(|| [
-            svg::Handle::from_memory(include_bytes!("../assets/icons/reaction-like.svg").as_slice()),
-            svg::Handle::from_memory(include_bytes!("../assets/icons/reaction-heart.svg").as_slice()),
-            svg::Handle::from_memory(include_bytes!("../assets/icons/reaction-laugh.svg").as_slice()),
-            svg::Handle::from_memory(include_bytes!("../assets/icons/reaction-surprised.svg").as_slice()),
-            svg::Handle::from_memory(include_bytes!("../assets/icons/reaction-sad.svg").as_slice()),
-            svg::Handle::from_memory(include_bytes!("../assets/icons/reaction-angry.svg").as_slice()),
-        ]);
-        svg(handles[index].clone()).width(size).height(size).into()
-    } else {
-        text(emoji.to_owned()).size(size)
-            .shaping(iced::widget::text::Shaping::Advanced).into()
-    }
-}
-
-fn reaction_chip_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        let mut style = ui_button(
-            if selected { Tone::Selected } else { Tone::Surface },
-            Tone::Hover,
-            Tone::Text,
-            13.0,
-        )(theme, status);
-        style.border = Border::default().rounded(13)
-            .width(if selected { 1.5 } else { 1.0 })
-            .color(tone(theme, if selected { Tone::Accent } else { Tone::MenuBorder }));
-        style
-    }
-}
-
-fn message_action_icon(icon: Icon, label: impl Into<String>, action: Option<AppMessage>) -> Element<'static, AppMessage> {
-    let quote = matches!(&icon, Icon::QuoteReply);
-    hint(
-        button(
-            container(icon_tone(icon, Tone::Secondary, if quote { 20.0 } else { 18.0 }))
-                .width(Fill)
-                .height(Fill)
-                .center_x(Fill)
-                .center_y(Fill),
-        )
-            .width(30)
-            .height(30)
-            .padding(0)
-            .on_press_maybe(action)
-            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
-        label,
-    )
-}
-
-fn message_menu_action(icon: Icon, label: &str, action: Option<AppMessage>, role: Tone) -> Element<'static, AppMessage> {
-    button(
-        row![icon_tone(icon, role, 18.0), text(label.to_owned()).size(13).width(Fill)]
-            .spacing(10)
-            .align_y(Alignment::Center),
-    )
-    .width(Fill)
-    .padding([8, 10])
-    .on_press_maybe(action)
-    .style(ui_button(Tone::Transparent, Tone::Hover, role, 4.0))
-    .into()
-}
-
-fn message_popup_style(theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(tone(theme, Tone::Surface))),
-        border: Border::default()
-            .rounded(8.0)
-            .color(tone(theme, Tone::MenuBorder))
-            .width(1.0),
-        shadow: iced::Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.36),
-            offset: iced::Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-        },
-        ..Default::default()
-    }
-}
-
-fn presence_icon(
-    availability: presence::Availability,
-    activity: presence::Activity,
-    size: f32,
-    appearance: Appearance,
-) -> Element<'static, AppMessage> {
-    if activity == presence::Activity::Presenting {
-        return presenting_icon(size, appearance);
-    }
-    static HANDLES: std::sync::OnceLock<[[svg::Handle; 6]; 2]> = std::sync::OnceLock::new();
-    let handles = HANDLES.get_or_init(|| {
-        let sources: [&[u8]; 6] = [
-            include_bytes!("../assets/icons/presence-available.svg"),
-            include_bytes!("../assets/icons/presence-busy.svg"),
-            include_bytes!("../assets/icons/presence-away.svg"),
-            include_bytes!("../assets/icons/presence-dnd.svg"),
-            include_bytes!("../assets/icons/presence-offline.svg"),
-            include_bytes!("../assets/icons/presence-unknown.svg"),
-        ];
-        let states = [
-            presence::Availability::Available,
-            presence::Availability::Busy,
-            presence::Availability::Away,
-            presence::Availability::DoNotDisturb,
-            presence::Availability::Offline,
-            presence::Availability::Unknown,
-        ];
-        [Appearance::Light, Appearance::Dark].map(|appearance| {
-            let theme = teams_theme(appearance);
-            std::array::from_fn(|index| {
-                let color = tone(&theme, presence_tone(states[index]));
-                let css = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    (color.r * 255.0).round() as u8,
-                    (color.g * 255.0).round() as u8,
-                    (color.b * 255.0).round() as u8,
-                );
-                // SVG tint recolors every pixel, including white check/minus
-                // strokes. Bake the theme color into the shared handle instead.
-                let source = String::from_utf8_lossy(sources[index]).replace("currentColor", &css);
-                svg::Handle::from_memory(source.into_bytes())
-            })
-        })
-    });
-    let index = match availability {
-        presence::Availability::Available | presence::Availability::AvailableIdle => 0,
-        presence::Availability::Busy | presence::Availability::BusyIdle => 1,
-        presence::Availability::BeRightBack | presence::Availability::Away => 2,
-        presence::Availability::DoNotDisturb => 3,
-        presence::Availability::Offline => 4,
-        presence::Availability::Unknown => 5,
-    };
-    let theme_index = usize::from(appearance == Appearance::Dark);
-    svg(handles[theme_index][index].clone())
-        .width(size)
-        .height(size)
-        .into()
-}
-
-/// Presenting keeps a black dash on the red ball. The shared tint would paint
-/// that dash the same red as the circle.
-fn presenting_icon(size: f32, appearance: Appearance) -> Element<'static, AppMessage> {
-    static HANDLES: std::sync::OnceLock<[svg::Handle; 2]> = std::sync::OnceLock::new();
-    let handles = HANDLES.get_or_init(|| {
-        [Appearance::Light, Appearance::Dark].map(|appearance| {
-            let color = tone(&teams_theme(appearance), Tone::PresenceBusy);
-            let css = format!(
-                "#{:02x}{:02x}{:02x}",
-                (color.r * 255.0).round() as u8,
-                (color.g * 255.0).round() as u8,
-                (color.b * 255.0).round() as u8,
-            );
-            let source = String::from_utf8_lossy(include_bytes!("../assets/icons/presence-presenting.svg"))
-                .replace("currentColor", &css);
-            svg::Handle::from_memory(source.into_bytes())
-        })
-    });
-    svg(handles[usize::from(appearance == Appearance::Dark)].clone())
-        .width(size)
-        .height(size)
-        .into()
-}
-
-fn toolbar_icon(icon_type: Icon) -> Element<'static, AppMessage> {
-    let label = match icon_type {
-        Icon::Calls => tr("Calls are in development"),
-        Icon::NewChat => tr("New chat"),
-        Icon::Search => tr("Search in this conversation is in development"),
-        _ => tr("More options are in development"),
-    };
-    hint(
-        button(icon_tone(icon_type, Tone::Muted, 19.0))
-            .padding(9)
-            .on_press_maybe(
-                matches!(icon_type, Icon::NewChat).then_some(AppMessage::OpenNewConversation),
-            )
-            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Muted, 6.0)),
-        label,
-    )
 }
 
 fn semibold() -> Font {
@@ -4121,20 +3601,30 @@ impl TeamsApp {
         names: &HashMap<String, String>,
     ) -> Element<'static, AppMessage> {
         let mut content = column![text(reaction_label(&reaction.emoji).to_owned())
-            .size(14).style(ui_text(Tone::Muted))].spacing(12);
+            .size(13).style(ui_text(Tone::Muted))].spacing(10);
         let participants = resolved_reaction_participants(reaction, &self.user_id, names);
         for participant in participants.iter().take(8) {
+            let label = header_title::fit_with_font(
+                &participant.name,
+                312.0,
+                14.0,
+                typography::regular(),
+            );
             content = content.push(row![
                 self.photo_avatar(&participant.name, participant.person_id.as_deref(), 24.0),
-                text(preview_line(&participant.name, 25)).size(16)
-                    .wrapping(iced::widget::text::Wrapping::None).style(ui_text(Tone::Secondary)),
-            ].spacing(8).align_y(Alignment::Center).height(28));
+                text(label)
+                    .size(14)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .style(ui_text(Tone::Secondary)),
+            ].spacing(8).align_y(Alignment::Center).height(26));
         }
         if participants.len() > 8 {
             content = content.push(text(format!("{} more · see Who reacted", participants.len() - 8))
                 .size(12).style(ui_text(Tone::Muted)));
         }
-        container(content).padding(20).width(248)
+        container(content)
+            .padding([14, 18])
+            .max_width(380)
             .style(|theme| iced::widget::container::Style {
                 shadow: iced::Shadow { color: iced::Color::BLACK.scale_alpha(0.25),
                     offset: iced::Vector::new(0.0, 4.0), blur_radius: 12.0 },
@@ -4280,6 +3770,16 @@ impl TeamsApp {
                     .map(AvatarTarget::Person),
             );
         }
+        if let Some(snapshot) = &self.native_call_snapshot {
+            wanted.extend(
+                snapshot
+                    .roster
+                    .iter()
+                    .take(32)
+                    .filter_map(|person| avatars::person_id(&person.participant_id))
+                    .map(AvatarTarget::Person),
+            );
+        }
         let messages: &[GraphMessage] = match self.section {
             Section::Chats => &self.messages,
             Section::Teams => &self.channel_messages,
@@ -4398,9 +3898,37 @@ impl TeamsApp {
                 fingerprint,
                 publication_started: false,
             });
+        let raw_draft = self.draft.clone();
+        self.release_sent_composer(&key, &raw_draft);
+        let cleared_revision = self.draft_versions.get(&key).copied().unwrap_or(0);
+        let optimistic_images: Vec<images::InlineImage> = pictures
+            .iter()
+            .map(|picture| {
+                let local_url = format!("local://draft-image/{}", picture.key);
+                self.media.complete(
+                    local_url.clone(),
+                    Some(images::LoadedImage {
+                        handle: picture.preview.clone(),
+                        width: picture.width,
+                        height: picture.height,
+                        estimated_bytes: picture.preview_bytes,
+                        animation: None,
+                    }),
+                );
+                images::InlineImage {
+                    id: picture.key.clone(),
+                    url: local_url,
+                    width: picture.width,
+                    height: picture.height,
+                }
+            })
+            .collect();
+        self.show_outgoing_images_now(&attempt.client_id, &caption, optimistic_images);
         self.pending_image_send = Some(PendingImageSend {
             key: key.clone(),
-            revision: self.draft_versions.get(&key).copied().unwrap_or(0),
+            client_id: attempt.client_id.clone(),
+            caption: raw_draft,
+            cleared_revision,
             image_keys: pictures.iter().map(|p| p.key.clone()).collect(),
         });
         self.image_attempts.insert(key.clone(), attempt.clone());
@@ -4408,7 +3936,7 @@ impl TeamsApp {
         self.status.clear();
         let epoch = self.session_epoch;
         let session = self.session.clone();
-        Task::perform(
+        let upload_task = Task::perform(
             background::run_interactive_value(move || {
                 if let Some(session) = session {
                     images::send(
@@ -4460,7 +3988,12 @@ impl TeamsApp {
                     }),
                 )
             },
-        )
+        );
+        Task::batch([
+            upload_task,
+            scroll_to_latest(),
+            Task::done(AppMessage::ComposerSettled),
+        ])
     }
 
     fn clipboard_target_is_current(&self, target: &ClipboardPasteTarget) -> bool {
@@ -4484,6 +4017,10 @@ impl TeamsApp {
             self.status = tr("The draft changed during paste. Copy again in the current chat.").into();
             return Task::none();
         }
+        let pasted = message_body::ComposerPaste {
+            text: pasted.text.replace("\r\n", "\n").replace('\r', ""),
+            formatting: pasted.formatting,
+        };
         if pasted.text.is_empty() {
             self.status = tr("The copied format contains no text the editor can insert.").into();
             return Task::none();
@@ -5349,11 +4886,7 @@ impl TeamsApp {
                 && conversation_still_active;
             if clear_active {
                 self.draft.clear();
-                self.draft_formatting.remove(&attempt.conversation);
-                self.draft_active_marks.remove(&attempt.conversation);
-                self.draft_active_sizes.remove(&attempt.conversation);
-                self.draft_active_colors.remove(&attempt.conversation);
-                self.draft_active_highlights.remove(&attempt.conversation);
+                self.forget_draft_formatting(&attempt.conversation);
                 self.draft_selection = None;
             }
             if unchanged
@@ -5363,11 +4896,7 @@ impl TeamsApp {
                     .is_some_and(|value| value == &attempt.content)
             {
                 self.drafts.remove(&attempt.conversation);
-                self.draft_formatting.remove(&attempt.conversation);
-                self.draft_active_marks.remove(&attempt.conversation);
-                self.draft_active_sizes.remove(&attempt.conversation);
-                self.draft_active_colors.remove(&attempt.conversation);
-                self.draft_active_highlights.remove(&attempt.conversation);
+                self.forget_draft_formatting(&attempt.conversation);
             }
         }
     }
@@ -5449,6 +4978,47 @@ impl TeamsApp {
         self.follow_tail = true;
     }
 
+    fn show_outgoing_images_now(
+        &mut self,
+        client_id: &str,
+        caption: &str,
+        images: Vec<images::InlineImage>,
+    ) {
+        let now = chrono::Local::now();
+        let message = GraphMessage {
+            id: format!("local:{client_id}"),
+            client_message_id: Some(client_id.to_owned()),
+            timestamp: now.with_timezone(&chrono::Utc).to_rfc3339(),
+            date: now.format("%d/%m/%Y").to_string(),
+            author: tr("You").into(),
+            time: now.format("%H:%M").to_string(),
+            body: caption.to_owned(),
+            is_mine: true,
+            images,
+            ..Default::default()
+        };
+        if self.section == Section::Teams {
+            self.channel_messages.push(message);
+        } else {
+            self.messages.push(message);
+            if let Some(chat_id) = self.selected_chat.as_deref() {
+                if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == chat_id) {
+                    chat.preview = if caption.is_empty() {
+                        tr("You: [Image]").into()
+                    } else {
+                        graph::conversation_preview(
+                            chat.is_group,
+                            Some(&self.user_name),
+                            caption,
+                            &self.user_name,
+                        )
+                    };
+                }
+            }
+        }
+        self.follow_tail = true;
+    }
+
     fn discard_unconfirmed_outgoing(&mut self, client_id: &str) {
         let matches = |message: &GraphMessage| {
             message.id.starts_with("local:")
@@ -5460,6 +5030,18 @@ impl TeamsApp {
         self.shown_channel_history = self.shown_channel_history.min(self.channel_messages.len());
     }
 
+    fn forget_draft_marks(&mut self, key: &str) {
+        self.draft_active_marks.remove(key);
+        self.draft_active_sizes.remove(key);
+        self.draft_active_colors.remove(key);
+        self.draft_active_highlights.remove(key);
+    }
+
+    fn forget_draft_formatting(&mut self, key: &str) {
+        self.draft_formatting.remove(key);
+        self.forget_draft_marks(key);
+    }
+
     fn release_sent_composer(&mut self, key: &str, sent: &str) {
         if sent.is_empty() || self.draft_key().as_deref() != Some(key) || self.draft != sent {
             return;
@@ -5469,11 +5051,7 @@ impl TeamsApp {
         self.composer_superseded = Some(sent.to_owned());
         self.draft.clear();
         self.composer_content = crate::composer_decorations::Content::with_text("");
-        self.draft_formatting.remove(key);
-        self.draft_active_marks.remove(key);
-        self.draft_active_sizes.remove(key);
-        self.draft_active_colors.remove(key);
-        self.draft_active_highlights.remove(key);
+        self.forget_draft_formatting(key);
         self.draft_selection = None;
         self.drafts.remove(key);
         self.link_editor_open = false;
@@ -6560,11 +6138,7 @@ impl TeamsApp {
     fn top_bar(&self, width: f32) -> Element<'_, AppMessage> {
         use window_chrome::{ARROW_WIDTH, BarLayout, MENU_WIDTH, PROFILE_TRAILING, PROFILE_WIDTH};
         let layout = BarLayout::new(width);
-        let brand = svg(svg::Handle::from_memory(
-            include_bytes!("../assets/teams-linux-rs.svg").to_vec(),
-        ))
-        .width(26)
-        .height(26);
+        let brand = brand_logo(26.0);
         let mut items = row![
             container(brand).center_x(layout.brand_width),
             space::horizontal().width(layout.before_navigation),
@@ -6756,8 +6330,7 @@ impl TeamsApp {
     }
 
     fn startup_view(&self) -> Element<'_, AppMessage> {
-        let spinner = svg(svg::Handle::from_memory(include_bytes!("../assets/icons/startup-spinner.svg").as_slice()))
-            .width(32).height(32)
+        let spinner = spinner(32.0)
             .rotation(iced::Radians(f32::from(self.startup_phase) * std::f32::consts::TAU / 40.0));
         container(column![spinner, text(tr("Loading…")).size(14).style(ui_text(Tone::Secondary))]
             .spacing(16).align_x(Alignment::Center))
@@ -6765,11 +6338,7 @@ impl TeamsApp {
     }
 
     fn connect_view(&self) -> Element<'_, AppMessage> {
-        let brand_mark = svg(svg::Handle::from_memory(
-            include_bytes!("../assets/teams-linux-rs.svg").to_vec(),
-        ))
-        .width(64)
-        .height(64);
+        let brand_mark = brand_logo(64.0);
 
         let mut content = column![
             row![brand_mark, space::horizontal(), hint(button(icon_tone(Icon::Settings, Tone::Secondary, 20.0)).padding(9)
@@ -8287,7 +7856,7 @@ impl TeamsApp {
             )
             .into()
         });
-        let title_box = container(hint(title_label, title.to_owned()))
+        let title_box = container(hint(title_label, title))
             .width(iced::Length::Shrink)
             .max_width(320)
             .height(title_size * 1.4)
@@ -8453,7 +8022,7 @@ impl TeamsApp {
         let group_chat = self.section == Section::Chats && selected_chat.is_some_and(|chat| chat.is_group);
         let split_tabs = self.section == Section::Chats && width < 1200.0;
         let title_size = if compact || split_tabs { 19.0 } else { 24.0 };
-        let title_label = hint(header_title::wrapped(title, title_size), title.to_owned());
+        let title_label = hint(header_title::wrapped(title, title_size), title);
         let title_label: Element<'_, AppMessage> = if group_chat {
             stack![
                 container(title_label).padding(iced::Padding::ZERO.right(28.0)),
@@ -8709,10 +8278,25 @@ impl TeamsApp {
         .height(Fill);
 
         let current_draft_key = self.draft_key();
-        let pictures = current_draft_key
+        let sending_images_here = self.pending_image_send.as_ref().is_some_and(|pending| {
+            current_draft_key.as_deref() == Some(pending.key.as_str())
+        });
+        let visible_pictures: Vec<&images::StagedImage> = current_draft_key
             .as_ref()
-            .and_then(|key| self.image_drafts.get(key));
-        let has_pictures = pictures.is_some_and(|pictures| !pictures.is_empty());
+            .and_then(|key| self.image_drafts.get(key))
+            .map(|pictures| {
+                pictures
+                    .iter()
+                    .filter(|picture| {
+                        !self.pending_image_send.as_ref().is_some_and(|pending| {
+                            current_draft_key.as_deref() == Some(pending.key.as_str())
+                                && pending.image_keys.contains(&picture.key)
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_pictures = !visible_pictures.is_empty();
         let has_document = current_draft_key
             .as_ref()
             .is_some_and(|key| self.document_drafts.contains_key(key));
@@ -9107,9 +8691,23 @@ impl TeamsApp {
                 .style(ui_surface(Tone::Canvas, true, 6.0)),
             );
         }
-        if let Some(pictures) = pictures.filter(|pictures| !pictures.is_empty()) {
+        if sending_images_here {
+            compose = compose.push(
+                container(
+                    row![
+                        permission_spinner(),
+                        text(tr("Sending image…")).size(12).style(ui_text(Tone::Secondary)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .style(ui_surface(Tone::Canvas, true, 6.0)),
+            );
+        }
+        if !visible_pictures.is_empty() {
             let mut previews = row![].spacing(12);
-            for picture in pictures {
+            for picture in visible_pictures {
                 let (preview_width, preview_height) = images::fit_size(
                     picture.width as f32, picture.height as f32, 240.0, 160.0, false,
                 );
@@ -9978,27 +9576,113 @@ impl TeamsApp {
         } else {
             for notice in self.incoming_call_notices.iter().rev() {
                 let caller = preview_line(&notice.caller_name, 64);
+                let subtitle = notice
+                    .signal
+                    .subject
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| preview_line(s, 64))
+                    .unwrap_or_else(|| {
+                        if notice.is_video {
+                            tr("Incoming video call").into()
+                        } else {
+                            tr("Incoming audio call").into()
+                        }
+                    });
+                let decline_btn = button(
+                    row![
+                        text("×").size(15).font(semibold()),
+                        text(tr("Decline")).size(12).font(semibold()),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 12])
+                .on_press(AppMessage::DeclineIncomingCall(notice.id.clone()))
+                .style(|_, status| button::Style {
+                    background: Some(Background::Color(match status {
+                        button::Status::Hovered | button::Status::Pressed => appearance::rgb(0xa8283e),
+                        _ => appearance::rgb(0xc4314b),
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                });
+                let accept_audio_btn = button(
+                    row![
+                        icon_tint(Icon::Calls, 14.0, Color::WHITE),
+                        text(tr("Accept")).size(12).font(semibold()),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 12])
+                .on_press(AppMessage::AnswerIncomingCall {
+                    id: notice.id.clone(),
+                    with_video: false,
+                })
+                .style(|_, status| button::Style {
+                    background: Some(Background::Color(match status {
+                        button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x0b6a0b),
+                        _ => appearance::rgb(0x107c10),
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                });
+                let mut actions = row![decline_btn].spacing(8).align_y(Alignment::Center);
+                if notice.is_video {
+                    let accept_video_btn = hint(
+                        button(
+                            row![
+                                icon_tint(Icon::Camera, 14.0, Color::WHITE),
+                                text(tr("Video")).size(12).font(semibold()),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([7, 12])
+                        .on_press(AppMessage::AnswerIncomingCall {
+                            id: notice.id.clone(),
+                            with_video: true,
+                        })
+                        .style(|_, status| button::Style {
+                            background: Some(Background::Color(match status {
+                                button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x4f52b2),
+                                _ => appearance::rgb(0x5b5fc7),
+                            })),
+                            text_color: Color::WHITE,
+                            border: Border {
+                                radius: 6.0.into(),
+                                ..Border::default()
+                            },
+                            ..button::Style::default()
+                        }),
+                        tr("Accept with video"),
+                    );
+                    actions = actions.push(accept_video_btn);
+                }
+                actions = actions.push(accept_audio_btn);
                 let item = row![
+                    self.person_avatar(&notice.caller_name, notice.caller_id.as_deref(), 40.0),
                     column![
-                        text(format!("Call from {caller}"))
+                        text(caller)
                             .size(15)
                             .font(semibold())
                             .style(ui_text(Tone::Text)),
-                        text("Convite recebido")
+                        text(subtitle)
                             .size(12)
                             .style(ui_text(Tone::Secondary)),
                     ]
-                    .spacing(4)
+                    .spacing(3)
                     .width(Fill),
-                    button(text(tr("Dismiss notification")).size(12))
-                        .padding([8, 11])
-                        .on_press(AppMessage::DismissIncomingCall(notice.id.clone()))
-                        .style(ui_button(
-                            Tone::Transparent,
-                            Tone::Hover,
-                            Tone::Secondary,
-                            6.0,
-                        )),
+                    actions,
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center);
@@ -10027,7 +9711,6 @@ impl TeamsApp {
             let title = if notice.is_video { tr("Incoming video call") } else { tr("Incoming audio call") };
             let icon = if notice.is_video { Icon::Camera } else { Icon::Calls };
             let caller = preview_line(&notice.caller_name, 64);
-            let action = AppMessage::DesktopIncomingCallAction(self.session_epoch, notice.id.clone());
             let decline_btn = hint(
                 button(
                     container(text("×").size(18).font(semibold()))
@@ -10037,7 +9720,7 @@ impl TeamsApp {
                         .align_y(Alignment::Center),
                 )
                 .padding(0)
-                .on_press(AppMessage::DismissIncomingCall(notice.id.clone()))
+                .on_press(AppMessage::DeclineIncomingCall(notice.id.clone()))
                 .style(|_, status| button::Style {
                     background: Some(Background::Color(match status {
                         button::Status::Hovered | button::Status::Pressed => appearance::rgb(0xa8283e),
@@ -10050,37 +9733,96 @@ impl TeamsApp {
                     },
                     ..button::Style::default()
                 }),
-                tr("Dismiss notification"),
+                tr("Decline"),
             );
-            let view_btn = button(
-                row![
-                    svg(svg::Handle::from_memory(if notice.is_video {
-                        include_bytes!("../assets/icons/camera.svg").as_slice()
-                    } else {
-                        include_bytes!("../assets/icons/calls.svg").as_slice()
-                    }))
-                        .width(15.0)
-                        .height(15.0)
-                        .style(|_, _| svg::Style { color: Some(Color::WHITE) }),
-                    text(tr("View call")).size(13).font(semibold()),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 14])
-            .on_press(action)
-            .style(|_, status| button::Style {
-                background: Some(Background::Color(match status {
-                    button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x4f52b2),
-                    _ => appearance::rgb(0x5b5fc7),
-                })),
-                text_color: Color::WHITE,
-                border: Border {
-                    radius: 17.0.into(),
-                    ..Border::default()
-                },
-                ..button::Style::default()
-            });
+            let accept_audio_btn = hint(
+                button(
+                    row![
+                        icon_tint(Icon::Calls, 15.0, Color::WHITE),
+                        text(tr("Accept")).size(13).font(semibold()),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 14])
+                .on_press(AppMessage::AnswerIncomingCall {
+                    id: notice.id.clone(),
+                    with_video: false,
+                })
+                .style(|_, status| button::Style {
+                    background: Some(Background::Color(match status {
+                        button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x0b6a0b),
+                        _ => appearance::rgb(0x107c10),
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 17.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }),
+                tr("Accept with audio"),
+            );
+            let mut action_row = row![space::horizontal(), decline_btn]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            if notice.is_video {
+                let accept_video_btn = hint(
+                    button(
+                        container(
+                            icon_tint(Icon::Camera, 15.0, Color::WHITE),
+                        )
+                        .width(34)
+                        .height(34)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(0)
+                    .on_press(AppMessage::AnswerIncomingCall {
+                        id: notice.id.clone(),
+                        with_video: true,
+                    })
+                    .style(|_, status| button::Style {
+                        background: Some(Background::Color(match status {
+                            button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x4f52b2),
+                            _ => appearance::rgb(0x5b5fc7),
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 17.0.into(),
+                            ..Border::default()
+                        },
+                        ..button::Style::default()
+                    }),
+                    tr("Accept with video"),
+                );
+                action_row = action_row.push(accept_video_btn);
+            }
+            action_row = action_row.push(accept_audio_btn);
+            let mut caller_col = column![
+                text(caller)
+                    .size(15)
+                    .font(semibold())
+                    .style(ui_text(Tone::Text))
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Fill),
+            ]
+            .spacing(2)
+            .width(Fill);
+            if let Some(subject) = notice
+                .signal
+                .subject
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                caller_col = caller_col.push(
+                    text(preview_line(subject, 52))
+                        .size(12)
+                        .style(ui_text(Tone::Secondary))
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .width(Fill),
+                );
+            }
             let card = container(
                 column![
                     row![
@@ -10091,22 +9833,11 @@ impl TeamsApp {
                     .align_y(Alignment::Center),
                     row![
                         self.person_avatar(&notice.caller_name, notice.caller_id.as_deref(), 44.0),
-                        text(caller)
-                            .size(15)
-                            .font(semibold())
-                            .style(ui_text(Tone::Text))
-                            .wrapping(text::Wrapping::WordOrGlyph)
-                            .width(Fill),
+                        caller_col,
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
-                    row![
-                        space::horizontal(),
-                        decline_btn,
-                        view_btn,
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    action_row,
                 ]
                 .spacing(10),
             )
@@ -10943,6 +10674,7 @@ fn subscription(state: &TeamsApp) -> iced::Subscription<AppMessage> {
         subscriptions.push(iced::Subscription::run(gif_animation_ticks));
     }
     if state.call_window.is_some()
+        || (state.prejoin.is_some() && state.call_stage_visible)
         || (state.section == Section::Chats
             && state.selected_chat.as_deref().is_some_and(|chat_id| {
                 state.active_chat_meetings.contains_key(chat_id)
@@ -11167,6 +10899,12 @@ fn apply_trouter_event(state: &mut TeamsApp, event: ost::event_hub::TrouterEvent
         ost::event_hub::TrouterEventKind::CallSignal => {
             if state.native_call.is_none() {
                 live_trace::record("incoming_call_route", 0, call_route_class(&event.payload_json), 0);
+                if let Some(ended_id) = call_join::extract_remote_call_end_id(&event.payload_json) {
+                    if state.incoming_call_notices.iter().any(|n| n.id == ended_id) {
+                        state.desktop_call_notices.close_chat(&ended_id);
+                        state.incoming_call_notices.retain(|n| n.id != ended_id);
+                    }
+                }
             }
             state.call_hub.handle_event(event);
         }
@@ -11206,6 +10944,51 @@ fn clear_selected_realtime_history_targets(state: &mut TeamsApp) {
         }
         _ => {}
     }
+}
+
+fn chat_history_behind_summary(state: &TeamsApp, chat_id: &str) -> bool {
+    let Some(summary_time) = state
+        .chats
+        .iter()
+        .find(|chat| chat.id == chat_id)
+        .and_then(|chat| chat.last_message_time.as_deref())
+        .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+    else {
+        return false;
+    };
+    let latest_loaded = state
+        .messages
+        .iter()
+        .filter(|message| !message.id.starts_with("local:"))
+        .filter_map(|message| chrono::DateTime::parse_from_rfc3339(&message.timestamp).ok())
+        .max();
+    match latest_loaded {
+        Some(loaded) => summary_time > loaded,
+        None => true,
+    }
+}
+
+fn trigger_selected_chat_refresh(
+    state: &mut TeamsApp,
+    session: TeamsSession,
+    chat_id: String,
+) -> Task<AppMessage> {
+    state.syncing_messages = true;
+    state.realtime_history_targets.remove(&chat_id);
+    let epoch = state.session_epoch;
+    let request_id = chat_id.clone();
+    let user = state.user_id.clone();
+    let message_updates: Vec<_> = state
+        .realtime_message_updates
+        .drain(..)
+        .filter_map(|(chat, id)| (chat == chat_id).then_some(id))
+        .collect();
+    Task::perform(
+        background::run_interactive(move || {
+            graph::refresh_chat_page(session, &request_id, &user, &message_updates)
+        }),
+        move |result| AppMessage::RefreshedMessages(epoch, chat_id, result),
+    )
 }
 
 fn mark_chat_for_realtime_reconciliation(state: &mut TeamsApp, chat_id: &str) {
@@ -11265,14 +11048,15 @@ fn same_person(own_id: &str, other_id: &str) -> bool {
 }
 
 fn incoming_call_notice(payload_json: &str, own_id: &str) -> Option<IncomingCallNotice> {
+    let signal = call_join::parse_incoming_call_signal(payload_json);
     let Some(notification) = ost::calling::parse_call_notification(payload_json) else {
-        return generic_incoming_call_notice(payload_json);
+        return generic_incoming_call_notice(payload_json, signal);
     };
     if notification.participants.as_ref().and_then(|people| people.from.as_ref()).and_then(|person| person.id.as_deref()).is_some_and(|id| same_person(own_id, id)) {
         return None;
     }
     let Some(invitation) = notification.call_invitation.as_ref() else {
-        return generic_incoming_call_notice(payload_json);
+        return generic_incoming_call_notice(payload_json, signal);
     };
     let is_video = invitation.call_modalities.as_ref().is_some_and(|modalities| {
         modalities.iter().any(|modality| modality.eq_ignore_ascii_case("video"))
@@ -11299,7 +11083,8 @@ fn incoming_call_notice(payload_json: &str, own_id: &str) -> Option<IncomingCall
             !id.trim().is_empty()
                 && id.len() <= 256
                 && !id.chars().any(char::is_control)
-        });
+        })
+        .or_else(|| signal.call_id.clone());
     let id = call_id.unwrap_or_else(|| {
         let digest = sha2::Sha256::digest(payload_json.as_bytes());
         format!(
@@ -11311,21 +11096,27 @@ fn incoming_call_notice(payload_json: &str, own_id: &str) -> Option<IncomingCall
                 .collect::<String>()
         )
     });
-    Some(IncomingCallNotice { id, caller_id, caller_name, is_video, alert_visible: true })
+    Some(IncomingCallNotice { id, caller_id, caller_name, is_video, alert_visible: true, signal })
 }
 
-fn generic_incoming_call_notice(payload_json: &str) -> Option<IncomingCallNotice> {
-    let digest = sha2::Sha256::digest(payload_json.as_bytes());
-    let id = format!(
-        "notice-{}",
-        digest.iter().take(12).map(|byte| format!("{byte:02x}")).collect::<String>()
-    );
+fn generic_incoming_call_notice(
+    payload_json: &str,
+    signal: call_join::IncomingCallSignal,
+) -> Option<IncomingCallNotice> {
+    let id = signal.call_id.clone().unwrap_or_else(|| {
+        let digest = sha2::Sha256::digest(payload_json.as_bytes());
+        format!(
+            "notice-{}",
+            digest.iter().take(12).map(|byte| format!("{byte:02x}")).collect::<String>()
+        )
+    });
     Some(IncomingCallNotice {
         id,
         caller_id: None,
         caller_name: tr("Unknown contact").into(),
         is_video: false,
         alert_visible: true,
+        signal,
     })
 }
 
@@ -13569,6 +13360,176 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.incoming_call_notices.retain(|notice| notice.id != id);
             Task::none()
         }
+        AppMessage::DeclineIncomingCall(id) => {
+            state.desktop_call_notices.close_chat(&id);
+            let removed = state
+                .incoming_call_notices
+                .iter()
+                .position(|notice| notice.id == id)
+                .and_then(|index| state.incoming_call_notices.remove(index));
+            let Some(notice) = removed else {
+                return Task::none();
+            };
+            if state.demo_mode {
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                return Task::none();
+            };
+            let signal = notice.signal;
+            if signal.call_leg_url.is_none()
+                && signal.attach_url.is_none()
+                && signal.end_url.is_none()
+            {
+                return Task::none();
+            }
+            live_trace::record("call_incoming_decline_click", 0, 1, 0);
+            Task::perform(
+                background::run(move || {
+                    let (_, transport) = session
+                        .native_meeting_transport()
+                        .map_err(|_| "session".to_owned())?;
+                    graph::runtime()
+                        .map_err(|_| "runtime".to_owned())?
+                        .block_on(call_join::decline_incoming_call(transport, signal))
+                        .map_err(|_| "decline".to_owned())
+                }),
+                AppMessage::IncomingCallDeclined,
+            )
+        }
+        AppMessage::IncomingCallDeclined(result) => {
+            live_trace::record("call_incoming_decline_result", 0, usize::from(result.is_ok()), 0);
+            Task::none()
+        }
+        AppMessage::AnswerIncomingCall { id, with_video } => {
+            live_trace::record("call_incoming_answer_click", 0, usize::from(with_video), 0);
+            if state.native_call.is_some() {
+                state.status = tr("End your current call before answering another.").into();
+                return Task::none();
+            }
+            let Some(index) = state
+                .incoming_call_notices
+                .iter()
+                .position(|notice| notice.id == id)
+            else {
+                return Task::none();
+            };
+            let notice = state.incoming_call_notices.remove(index).unwrap();
+            state.desktop_call_notices.close_chat(&id);
+            if state.demo_mode {
+                state.status = tr("The preview uses simulated calls and audio.").into();
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                state.status = native_call::Fault::Session.message().into();
+                return Task::none();
+            };
+            let subject = notice
+                .signal
+                .subject
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| notice.caller_name.clone());
+
+            if notice.signal.has_direct_signaling() {
+                let open_task = open_meeting_entry(state, String::new(), subject);
+                let Some(join) = state.prejoin.as_mut() else {
+                    return open_task;
+                };
+                join.editing_link = false;
+                join.microphone_muted = false;
+                join.chat.end_session();
+                join.call_panel = None;
+                join.connected_at = None;
+                join.stop_camera();
+                join.frame = None;
+                join.error = None;
+                let camera = join.selected_camera.clone();
+                let key = call_lifecycle::CallKey {
+                    generation: join.id,
+                    id: format!("incoming-call:{}", call_context::native_id()),
+                };
+                match native_call::Client::answer_incoming(
+                    session,
+                    state.call_hub.clone(),
+                    key,
+                    notice.signal,
+                    with_video,
+                    camera,
+                    &state.user_id,
+                    &state.user_name,
+                    state.preferences.audio_input.clone(),
+                    state.preferences.audio_output.clone(),
+                ) {
+                    Ok(mut client) => {
+                        client.set_muted(false);
+                        state.native_call_snapshot = Some(client.snapshot());
+                        state.native_call = Some(client);
+                        Task::batch([open_task, native_call_watch(state), focus_call_window(state)])
+                    }
+                    Err(fault) => {
+                        call_diagnostics::fault(fault);
+                        join.error = Some(fault.message().into());
+                        open_task
+                    }
+                }
+            } else if let Some(link) = notice
+                .signal
+                .meeting_url
+                .as_deref()
+                .and_then(|url| meeting::JoinLink::parse(url).ok())
+                .or_else(|| {
+                    notice
+                        .signal
+                        .thread_id
+                        .as_deref()
+                        .and_then(|thread| meeting::JoinLink::group_meetup(thread).ok())
+                })
+            {
+                let open_task = open_meeting_entry(state, link.browser_url().to_owned(), subject);
+                let Some(join) = state.prejoin.as_mut() else {
+                    return open_task;
+                };
+                join.chat_target = Some(link.clone());
+                join.editing_link = false;
+                join.microphone_muted = false;
+                join.chat.end_session();
+                join.call_panel = None;
+                join.connected_at = None;
+                join.stop_camera();
+                join.frame = None;
+                join.error = None;
+                let key = call_lifecycle::CallKey {
+                    generation: join.id,
+                    id: format!("incoming-meeting:{}", call_context::native_id()),
+                };
+                match native_call::Client::start(
+                    session,
+                    state.call_hub.clone(),
+                    key,
+                    link,
+                    &state.user_id,
+                    &state.user_name,
+                    state.preferences.audio_input.clone(),
+                    state.preferences.audio_output.clone(),
+                ) {
+                    Ok(mut client) => {
+                        client.set_muted(false);
+                        state.native_call_snapshot = Some(client.snapshot());
+                        state.native_call = Some(client);
+                        Task::batch([open_task, native_call_watch(state), focus_call_window(state)])
+                    }
+                    Err(fault) => {
+                        call_diagnostics::fault(fault);
+                        join.error = Some(fault.message().into());
+                        open_task
+                    }
+                }
+            } else {
+                state.status = tr("This call invitation could not be answered directly.").into();
+                Task::none()
+            }
+        }
         AppMessage::OpenInlineImage(url) => state.open_image_viewer(url),
         AppMessage::CloseImageViewer => {
             state.image_viewer = None;
@@ -13700,6 +13661,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             );
                         }
                     }
+                    state.discard_unconfirmed_outgoing(&pending.client_id);
                     if let Some(pictures) = state.image_drafts.get_mut(&key) {
                         pictures.retain(|picture| !pending.image_keys.contains(&picture.key));
                     }
@@ -13717,7 +13679,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             format!("You: {}", sent.message.body)
                         };
                     }
-                    if state.draft_versions.get(&key).copied().unwrap_or(0) == pending.revision {
+                    if state.draft_versions.get(&key).copied().unwrap_or(0) == pending.cleared_revision {
                         state.drafts.remove(&key);
                         if state.draft_key().as_deref() == Some(key.as_str()) {
                             state.draft.clear();
@@ -13743,6 +13705,22 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     }
                 }
                 Err(error) => {
+                    state.discard_unconfirmed_outgoing(&pending.client_id);
+                    if !pending.caption.is_empty()
+                        && state.draft_versions.get(&key).copied().unwrap_or(0)
+                            == pending.cleared_revision
+                    {
+                        state.drafts.insert(key.clone(), pending.caption.clone());
+                        if state.draft_key().as_deref() == Some(key.as_str())
+                            && state.draft.is_empty()
+                        {
+                            state.draft = pending.caption;
+                            if state.composer_uses_editor() {
+                                state.composer_content =
+                                    crate::composer_decorations::Content::with_text(&state.draft);
+                            }
+                        }
+                    }
                     if let Some(pictures) = state.image_drafts.get_mut(&key) {
                         for updated in error.pictures {
                             if let Some(picture) = pictures
@@ -14322,9 +14300,6 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::DesktopIncomingCallAction(epoch,id)=>{
             if epoch==state.session_epoch && state.session.is_some() && state.incoming_call_notices.iter().any(|n|n.id==id) {
                 state.desktop_call_notices.close_chat(&id);
-                if let Some(notice) = state.incoming_call_notices.iter_mut().find(|notice| notice.id == id) {
-                    notice.alert_visible = false;
-                }
                 if state.native_call.is_none() && state.prejoin.is_none() {
                     state.settings_open=false;
                     state.app_menu.apply(app_menu::Action::Close);
@@ -14385,12 +14360,47 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     if !loaded.company_name.is_empty() {
                         state.company_name = loaded.company_name;
                     }
+                    let previous_selected_snapshot = state.selected_chat.as_deref().and_then(|id| {
+                        state
+                            .chats
+                            .iter()
+                            .find(|chat| chat.id == id)
+                            .map(|chat| (chat.last_message_time.clone(), chat.preview.clone()))
+                    });
                     state.chats = graph::reconcile_chat_directory(
                         &state.chats,
                         loaded.chats,
                         state.selected_chat.as_deref(),
                     );
                     state.sync_failures = 0;
+                    if state.section == Section::Chats
+                        && let Some(selected_id) = state.selected_chat.clone()
+                        && state.chat_messages_loaded_for.as_deref() == Some(selected_id.as_str())
+                    {
+                        let current_selected_snapshot = state
+                            .chats
+                            .iter()
+                            .find(|chat| chat.id == selected_id)
+                            .map(|chat| (chat.last_message_time.clone(), chat.preview.clone()));
+                        let summary_advanced = chat_history_behind_summary(state, &selected_id)
+                            || (current_selected_snapshot.is_some()
+                                && current_selected_snapshot != previous_selected_snapshot);
+                        if summary_advanced {
+                            if !state.loading_messages
+                                && !state.syncing_messages
+                                && !state.sending_message
+                                && let Some(session) = state.session.clone()
+                            {
+                                post_refresh_tasks.push(trigger_selected_chat_refresh(
+                                    state,
+                                    session,
+                                    selected_id,
+                                ));
+                            } else {
+                                state.realtime_history_targets.insert(selected_id);
+                            }
+                        }
+                    }
                     live_trace::record("desktop_notice_eligible",0,notices.len(),state.chats.len());
                     if !state.demo_mode && state.preferences.alerts.banners {
                         for mut notice in notices {
@@ -14441,6 +14451,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 }
                 Err(_) => {
                     state.sync_failures = state.sync_failures.saturating_add(1);
+                    if state.sync_failures <= 2 {
+                        state.realtime_history_targets.insert(chat_id);
+                    }
                 }
             }
             Task::none()
@@ -14469,6 +14482,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 }
                 Err(_) => {
                     state.sync_failures = state.sync_failures.saturating_add(1);
+                    if state.sync_failures <= 2 {
+                        state.realtime_history_targets.insert(channel_id);
+                    }
                 }
             }
             Task::none()
@@ -15998,7 +16014,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(session)=state.session.clone()else{join.error=Some(native_call::Fault::Session.message().into());return Task::none();};
             if let Some(device)=join.selected_camera.clone(){link.camera=Some((device,join.preview.is_some()));}
             join.chat.end_session(); join.call_panel=None; join.connected_at=None;
-            join.stop_camera();join.frame=None;join.error=None;
+            join.stop_camera();join.frame=None;join.remote_frames.clear();join.error=None;
             let key=call_lifecycle::CallKey{generation:join.id,id:format!("native-meeting:{}",call_context::native_id())};
             match native_call::Client::start(session,state.call_hub.clone(),key,link,&state.user_id,&state.user_name,
                 state.preferences.audio_input.clone(),state.preferences.audio_output.clone()) {
@@ -16029,20 +16045,21 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if terminal {
                 if let Some(join)=state.prejoin.as_mut().filter(|join|join.id==key.generation){
                     join.error=snapshot.fault.map(|fault|fault.user_message());
-                    join.frame=None; join.screen_frame=None; join.local_frame=None;
+                    join.frame=None; join.remote_frames.clear(); join.screen_frame=None; join.local_frame=None;
                     join.chat.end_session(); join.call_panel=None; join.connected_at=None;
                 }
                 state.native_call=None;
             }
             state.native_call_snapshot=Some(snapshot);
+            let avatar_task = state.avatar_tasks();
             if state.native_call_snapshot.as_ref().is_some_and(|s| s.phase == native_call::Phase::Ended) {
                 update_inner(state, AppMessage::CloseMeeting)
             } else if terminal {
                 Task::none()
             } else if phase_changed {
-                Task::batch([native_call_watch(state), focus_call_window(state)])
+                Task::batch([native_call_watch(state), focus_call_window(state), avatar_task])
             } else {
-                native_call_watch(state)
+                Task::batch([native_call_watch(state), avatar_task])
             }
         }
         AppMessage::ToggleScreenShare => {
@@ -16163,6 +16180,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     }
                     if let Some(frame)=client.video.take_frame(){join.frame=Some(frame);}
                     else if !client.video.receiving(){join.frame=None;}
+                    join.remote_frames = client.video.snapshot_remote_frames();
                     if let Some(frame)=client.video.take_screen_frame(){join.screen_frame=Some(frame);}
                     else if !client.video.screen_receiving(){join.screen_frame=None;}
                     if !client.video.enabled() { join.local_frame = None; }
@@ -16395,6 +16413,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.messages.clear();
                 state.chat_messages_loaded_for = None;
                 state.loading_messages = false;
+                state.syncing_messages = false;
                 state.read_receipts.clear();
                 state.read_receipts_syncing = false;
                 state.status.clear();
@@ -16406,7 +16425,24 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         GlobalMessageJumpProgress::Found(task)
                         | GlobalMessageJumpProgress::Loading(task) => task,
                         GlobalMessageJumpProgress::NotPending
-                        | GlobalMessageJumpProgress::Exhausted => { state.follow_tail=true;state.pending_history_anchor=None;scroll_to_latest() },
+                        | GlobalMessageJumpProgress::Exhausted => {
+                            state.follow_tail = true;
+                            state.pending_history_anchor = None;
+                            let scroll = scroll_to_latest();
+                            if !state.demo_mode
+                                && !state.loading_messages
+                                && !state.syncing_messages
+                                && !state.sending_message
+                                && (chat_history_behind_summary(state, &chat_id)
+                                    || state.sync_failures > 0
+                                    || state.realtime_history_targets.contains(&chat_id))
+                                && let Some(session) = state.session.clone()
+                            {
+                                let refresh = trigger_selected_chat_refresh(state, session, chat_id);
+                                return Task::batch([scroll, refresh]);
+                            }
+                            scroll
+                        }
                     };
                 }
                 if state.loading_messages {
@@ -18851,21 +18887,14 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.draft.is_empty() && shell_left {
                 state.record_draft_undo();
             }
-            state.draft_active_marks.remove(&key);
-            state.draft_active_sizes.remove(&key);
-            state.draft_active_colors.remove(&key);
-            state.draft_active_highlights.remove(&key);
+            state.forget_draft_marks(&key);
             state.composer_menu = None;
             state.link_editor_open = false;
             state.composer_emoji_open = false;
             state.composer_content = crate::composer_decorations::Content::new();
             let edit = update_inner(state, AppMessage::DraftChanged(String::new()));
             if let Some(key) = state.draft_key() {
-                state.draft_formatting.remove(&key);
-                state.draft_active_marks.remove(&key);
-                state.draft_active_sizes.remove(&key);
-                state.draft_active_colors.remove(&key);
-                state.draft_active_highlights.remove(&key);
+                state.forget_draft_formatting(&key);
             }
             state.formatting_open = false;
             state.draft_preview_open = false;
@@ -19792,75 +19821,6 @@ fn profile_menu_action(
     .on_press_maybe(action)
     .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Secondary, 4.0))
     .into()
-}
-
-fn search_highlight_spans(text: &str, query: &str) -> Vec<(String, bool)> {
-    let needle: Vec<char> = query.trim().chars().collect();
-    if needle.is_empty() {
-        return vec![(text.to_owned(), false)];
-    }
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut parts = Vec::new();
-    let mut index = 0;
-    let mut plain_start = 0;
-    while index < chars.len() {
-        let hit = index + needle.len() <= chars.len()
-            && chars[index..index + needle.len()]
-                .iter()
-                .zip(&needle)
-                .all(|((_, letter), expected)| letter.to_lowercase().eq(expected.to_lowercase()));
-        if hit {
-            if index > plain_start {
-                parts.push((text[chars[plain_start].0..chars[index].0].to_owned(), false));
-            }
-            let end = if index + needle.len() == chars.len() {
-                text.len()
-            } else {
-                chars[index + needle.len()].0
-            };
-            parts.push((text[chars[index].0..end].to_owned(), true));
-            index += needle.len();
-            plain_start = index;
-        } else {
-            index += 1;
-        }
-    }
-    if plain_start < chars.len() {
-        parts.push((text[chars[plain_start].0..].to_owned(), false));
-    }
-    if parts.is_empty() {
-        parts.push((String::new(), false));
-    }
-    parts
-}
-
-fn search_result_date(timestamp: &str) -> String {
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(timestamp) {
-        return parsed.format("%d/%m").to_string();
-    }
-    let date = timestamp.split('T').next().unwrap_or(timestamp);
-    let mut parts = date.split('-');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(_), Some(month), Some(day)) if month.len() == 2 && day.len() == 2 => {
-            format!("{day}/{month}")
-        }
-        _ => String::new(),
-    }
-}
-
-fn highlighted_line<'a>(value: &str, query: &str, size: f32) -> Element<'a, AppMessage> {
-    let mut line = row![].spacing(0);
-    for (piece, hit) in search_highlight_spans(value, query) {
-        if piece.is_empty() {
-            continue;
-        }
-        let mut label = text(piece).size(size).style(ui_text(Tone::Text));
-        if hit {
-            label = label.font(semibold());
-        }
-        line = line.push(label);
-    }
-    line.into()
 }
 
 fn global_search_visible(state: &TeamsApp) -> bool {
@@ -21306,12 +21266,7 @@ fn direct_chat_tabs() -> [&'static str; 5] {
 }
 
 fn permission_spinner() -> Element<'static, AppMessage> {
-    svg(svg::Handle::from_memory(
-        include_bytes!("../assets/icons/startup-spinner.svg").as_slice(),
-    ))
-    .width(16)
-    .height(16)
-    .into()
+    spinner(16.0).into()
 }
 
 fn composer_file_chip<'a>(
@@ -21394,11 +21349,7 @@ fn discard_draft_dialog() -> Element<'static, AppMessage> {
 }
 
 fn share_in_chat_overlay() -> Element<'static, AppMessage> {
-    let brand = svg(svg::Handle::from_memory(
-        include_bytes!("../assets/teams-linux-rs.svg").to_vec(),
-    ))
-    .width(64)
-    .height(64);
+    let brand = brand_logo(64.0);
     let card = column![
         brand,
         text(tr("Share in this chat"))
@@ -22463,7 +22414,7 @@ mod tests {
     fn desktop_call_click_opens_received_calls_only_for_current_session_and_preserves_chat() {
         let mut state=TeamsApp::from_client_id(String::new());state.load_demo_data();
         state.session=Some(TeamsSession::test_fixture());state.section=Section::Chats;
-        state.incoming_call_notices.push_back(IncomingCallNotice{id:"fixture".into(),caller_id:None,caller_name:"Ana".into(),is_video:false,alert_visible:true});
+        state.incoming_call_notices.push_back(IncomingCallNotice{id:"fixture".into(),caller_id:None,caller_name:"Ana".into(),is_video:false,alert_visible:true,signal:call_join::IncomingCallSignal::default()});
         let selected=state.selected_chat.clone();state.draft="Rascunho".into();state.settings_open=true;
         let stale_epoch=state.session_epoch+1;
         let _=update_inner(&mut state,AppMessage::DesktopIncomingCallAction(stale_epoch,"fixture".into()));
@@ -23761,6 +23712,80 @@ mod tests {
     }
 
     #[test]
+    fn incoming_call_preserves_attach_links_and_auto_dismisses_on_remote_end() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.user_id = "callee-oid".into();
+        let invite = serde_json::json!({
+            "url": "https://trouter.teams.microsoft.com/v4/f/NGCallManagerWin",
+            "body": {
+                "callNotification": {
+                    "from": {"id": "8:orgid:caller-oid", "displayName": "Carlos Lima"},
+                    "to": {"id": "8:orgid:callee-oid"},
+                    "links": {
+                        "attach": "https://amer-03.ngc.msg.skype.com/cc/v1/calls/call-99/attach"
+                    }
+                },
+                "conversationInvitation": {
+                    "conversationController": "https://amer-03.ngc.msg.skype.com/conv/v1/conv-99",
+                    "isMultiParty": false
+                },
+                "debugContent": {"callId": "call-99"}
+            }
+        })
+        .to_string();
+        apply_trouter_event(
+            &mut state,
+            ost::event_hub::TrouterEvent {
+                kind: ost::event_hub::TrouterEventKind::CallInvitation,
+                payload_json: invite,
+            },
+        );
+        assert_eq!(state.incoming_call_notices.len(), 1);
+        assert_eq!(state.incoming_call_notices[0].id, "call-99");
+        assert!(state.incoming_call_notices[0].signal.has_direct_signaling());
+        assert_eq!(
+            state.incoming_call_notices[0].signal.attach_url.as_deref(),
+            Some("https://amer-03.ngc.msg.skype.com/cc/v1/calls/call-99/attach")
+        );
+
+        let end_signal = serde_json::json!({
+            "url": "https://trouter.teams.microsoft.com/v4/f/callAgent/x/call/end/",
+            "body": {
+                "callEnd": {"code": 487, "subCode": 0},
+                "debugContent": {"callId": "call-99"}
+            }
+        })
+        .to_string();
+        apply_trouter_event(
+            &mut state,
+            ost::event_hub::TrouterEvent {
+                kind: ost::event_hub::TrouterEventKind::CallSignal,
+                payload_json: end_signal,
+            },
+        );
+        assert!(
+            state.incoming_call_notices.is_empty(),
+            "remote CallEnd for ringing callId must auto-dismiss the incoming alert"
+        );
+    }
+
+    #[test]
+    fn decline_incoming_call_clears_notice_immediately() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.incoming_call_notices.push_back(IncomingCallNotice {
+            id: "call-decline-1".into(),
+            caller_id: None,
+            caller_name: "Ana".into(),
+            is_video: true,
+            alert_visible: true,
+            signal: call_join::IncomingCallSignal::default(),
+        });
+        let _ = update_inner(&mut state, AppMessage::DeclineIncomingCall("call-decline-1".into()));
+        assert!(state.incoming_call_notices.is_empty());
+    }
+
+    #[test]
     fn incoming_call_notice_deduplication_is_bounded_and_session_scoped() {
         let mut state = TeamsApp::from_client_id(String::new());
         for index in 0..=MAX_RECENT_INCOMING_CALL_IDS {
@@ -23777,6 +23802,7 @@ mod tests {
             caller_name: "Ana Silva".into(),
             is_video: false,
             alert_visible: true,
+            signal: call_join::IncomingCallSignal::default(),
         });
         state.stop_trouter();
         assert!(state.incoming_call_notices.is_empty());
@@ -25516,6 +25542,86 @@ mod tests {
         let _ = state.send_images(String::new());
         assert_eq!(state.image_attempts[&key].client_id, id);
         assert!(state.image_attempts[&key].publication_started);
+    }
+
+    #[test]
+    fn image_send_shows_optimistic_message_immediately_and_rolls_back_on_error() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        let key = "chat:chat-ana".to_owned();
+        let picture = images::demo_image();
+        let initial_len = state.messages.len();
+        state
+            .image_drafts
+            .insert(key.clone(), vec![picture.clone()]);
+        let _ = update(&mut state, AppMessage::DraftChanged("com print".into()));
+        let _ = update(&mut state, AppMessage::SendMessage);
+
+        // Immediately shows optimistic local image message and clears composer text.
+        assert_eq!(state.messages.len(), initial_len + 1);
+        let optimistic = state.messages.last().unwrap();
+        assert!(optimistic.id.starts_with("local:"));
+        assert_eq!(optimistic.body, "com print");
+        assert_eq!(optimistic.images.len(), 1);
+        assert!(state.media.get(&optimistic.images[0].url).is_some());
+        assert!(state.draft.is_empty());
+        assert!(state.pending_image_send.is_some());
+
+        // On transport failure, removes optimistic bubble and restores caption + image draft.
+        let _ = update(
+            &mut state,
+            AppMessage::ImagesSent(
+                0,
+                key.clone(),
+                Err(images::SendError {
+                    message: "Não foi possível criar o anexo no serviço de mídia.".into(),
+                    pictures: vec![picture.clone()],
+                    publication_started: false,
+                }),
+            ),
+        );
+        assert_eq!(state.messages.len(), initial_len);
+        assert_eq!(state.draft, "com print");
+        assert_eq!(state.image_drafts[&key].len(), 1);
+        assert!(state.pending_image_send.is_none());
+
+        // Retrying and succeeding replaces the optimistic bubble with the confirmed message.
+        let _ = update(&mut state, AppMessage::SendMessage);
+        assert_eq!(state.messages.len(), initial_len + 1);
+        let mut confirmed_pic = picture;
+        confirmed_pic.remote = Some(images::InlineImage {
+            id: "0-ok".into(),
+            url: "https://api.asm.skype.com/v1/objects/0-ok/views/imgo".into(),
+            width: confirmed_pic.width,
+            height: confirmed_pic.height,
+        });
+        let _ = update(
+            &mut state,
+            AppMessage::ImagesSent(
+                0,
+                key.clone(),
+                Ok(images::SendResult {
+                    pictures: vec![confirmed_pic.clone()],
+                    message: GraphMessage {
+                        id: "confirmed-1".into(),
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        body: "com print".into(),
+                        is_mine: true,
+                        images: vec![confirmed_pic.remote.clone().unwrap()],
+                        ..Default::default()
+                    },
+                }),
+            ),
+        );
+        assert_eq!(state.messages.len(), initial_len + 1);
+        assert_eq!(state.messages.last().unwrap().id, "confirmed-1");
+        assert!(state.draft.is_empty());
+        assert!(state.image_drafts[&key].is_empty());
+        assert!(
+            state
+                .media
+                .get("https://api.asm.skype.com/v1/objects/0-ok/views/imgo")
+                .is_some()
+        );
     }
 
     #[test]
@@ -28722,6 +28828,78 @@ mod tests {
         assert!(state.pending_send.is_none());
         assert_eq!(state.draft, "Text beside the file");
         assert_eq!(state.status, "Wait for the attachment to finish preparing.");
+    }
+
+    #[test]
+    fn refreshed_chats_and_reselect_sync_open_chat_when_summary_is_newer_than_loaded_messages() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = false;
+        state.session = Some(TeamsSession::test_fixture());
+        state.selected_chat = Some("19:peer@unq.gbl.spaces".into());
+        state.chat_messages_loaded_for = Some("19:peer@unq.gbl.spaces".into());
+        state.chats = vec![ChatSummary {
+            id: "19:peer@unq.gbl.spaces".into(),
+            title: "André".into(),
+            preview: "Você: Bom dia".into(),
+            last_message_time: Some("2026-12-01T12:12:00Z".into()),
+            ..Default::default()
+        }];
+        state.messages = vec![GraphMessage {
+            id: "m1".into(),
+            timestamp: "2026-12-01T12:12:00Z".into(),
+            body: "Bom dia".into(),
+            is_mine: true,
+            ..Default::default()
+        }];
+
+        // 1) RefreshedChats receives a newer 12:26 message for the currently open chat:
+        //    it must immediately schedule a message refresh instead of leaving the chat at 12:12.
+        let loaded = LoadedChats {
+            session: TeamsSession::test_fixture(),
+            user_id: state.user_id.clone(),
+            user_name: state.user_name.clone(),
+            user_email: String::new(),
+            company_name: String::new(),
+            chats: vec![ChatSummary {
+                id: "19:peer@unq.gbl.spaces".into(),
+                title: "André".into(),
+                preview: "chegou a ir tratando os retroativos".into(),
+                last_message_time: Some("2026-12-01T12:26:00Z".into()),
+                last_message_is_mine: Some(false),
+                unread: Some(true),
+                ..Default::default()
+            }],
+        };
+        let epoch = state.session_epoch;
+        let unread_rev = state.unread_state_revision;
+        let task = update_inner(
+            &mut state,
+            AppMessage::RefreshedChats(epoch, unread_rev, Ok(loaded)),
+        );
+        assert!(state.syncing_messages);
+        assert!(task.units() > 0);
+        assert!(chat_history_behind_summary(&state, "19:peer@unq.gbl.spaces"));
+
+        // 2) A transient RefreshedMessages failure re-queues the chat for a fast retry (sync_failures <= 2).
+        let _ = update_inner(
+            &mut state,
+            AppMessage::RefreshedMessages(
+                epoch,
+                "19:peer@unq.gbl.spaces".into(),
+                Err("transient network drop".into()),
+            ),
+        );
+        assert!(!state.syncing_messages);
+        assert_eq!(state.sync_failures, 1);
+        assert!(state.realtime_history_targets.contains("19:peer@unq.gbl.spaces"));
+
+        // 3) Re-clicking the already-selected chat when behind the sidebar immediately triggers a refresh.
+        let reselect_task = update_inner(
+            &mut state,
+            AppMessage::SelectConversation("19:peer@unq.gbl.spaces".into()),
+        );
+        assert!(state.syncing_messages);
+        assert!(reselect_task.units() > 1);
     }
 
     #[test]

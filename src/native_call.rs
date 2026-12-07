@@ -355,6 +355,163 @@ impl Client {
         });
         Self::spawn(hub, key, link, prep, audio)
     }
+
+    /// Answer an incoming Teams call (attach -> WebRTC SDP answer -> accept ->
+    /// live audio/video in the exact same coordinator loop as outgoing calls).
+    pub fn answer_incoming(
+        session: TeamsSession,
+        hub: CallHub,
+        key: CallKey,
+        signal: call_join::IncomingCallSignal,
+        accept_video: bool,
+        camera: Option<crate::video::CameraDevice>,
+        user_id: &str,
+        name: &str,
+        input: String,
+        output: String,
+    ) -> Result<Self, Fault> {
+        let person = crate::avatars::person_id(user_id).ok_or(Fault::Identity)?;
+        let identity = LocalParticipant {
+            id: format!("8:orgid:{person}"),
+            display_name: name.into(),
+            endpoint_id: hub.agent_endpoint(),
+            participant_id: native_id(),
+            language_id: "pt-BR".into(),
+        };
+        identity.validate().map_err(|_| Fault::Identity)?;
+        let stun_service = session.native_stun_service();
+        let prep: Prep = Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let (route, transport) = session
+                    .native_meeting_transport()
+                    .map_err(|_| Fault::Session)?;
+                let relay_request = session.native_relay_request().ok();
+                let refresh_session = session.clone();
+                let relay_refresh: Option<
+                    std::sync::Arc<
+                        dyn Fn() -> Option<crate::call_relay::RelayRequest> + Send + Sync,
+                    >,
+                > = Some(std::sync::Arc::new(move || {
+                    refresh_session.native_relay_request_fresh().ok()
+                }));
+                Ok(PreparedCall {
+                    resolved_invitation: None,
+                    offer_profile: OfferProfile::MacSdes,
+                    route,
+                    transport,
+                    identity,
+                    addresses: host_addresses()?,
+                    stun_service,
+                    relay_request,
+                    relay_refresh,
+                })
+            })
+            .await
+            .map_err(|_| Fault::Worker)?
+        });
+        let audio: AudioFactory = Box::new(move || {
+            LiveAudio::start(
+                (!input.is_empty()).then_some(input.as_str()),
+                (!output.is_empty()).then_some(output.as_str()),
+                true,
+                true,
+                true,
+            )
+            .map_err(audio_fault)
+        });
+        Self::spawn_incoming(hub, key, signal, accept_video, camera, prep, audio)
+    }
+
+    fn spawn_incoming(
+        hub: CallHub,
+        key: CallKey,
+        signal: call_join::IncomingCallSignal,
+        accept_video: bool,
+        camera: Option<crate::video::CameraDevice>,
+        prep: Prep,
+        audio: AudioFactory,
+    ) -> Result<Self, Fault> {
+        let context = hub.context().ok_or(Fault::Transport)?;
+        let callbacks = context
+            .prepare_callbacks(key.clone())
+            .ok_or(Fault::Transport)?;
+        let subscription = hub
+            .subscribe(key.clone(), callbacks.clone())
+            .map_err(|e| match e {
+                crate::call_hub::SubscribeError::Busy => Fault::Busy,
+                _ => Fault::Transport,
+            })?;
+        let video = crate::call_video::Control::default();
+        if let Some(device) = camera {
+            video.configure(device, accept_video);
+        }
+        let worker_video = video.clone();
+        let stop = subscription.stop.clone();
+        let (updates, receiver) = watch::channel(Snapshot::default());
+        crate::call_diagnostics::phase(Phase::Preparing);
+        let (mute, commands) = watch::channel(true);
+        let (volume, volume_commands) = watch::channel(100);
+        let (admit_commands, admit_requests) = mpsc::channel(4);
+        let (camera_commands, camera_requests) = watch::channel(CameraCommand {
+            generation: u64::from(video.enabled()),
+            enabled: video.enabled(),
+        });
+        let (share_commands, share_requests) = watch::channel(false);
+        let microphone = crate::call_microphone::Microphone::default();
+        let worker_microphone = microphone.clone();
+        let call_key = key.clone();
+        std::thread::Builder::new()
+            .name("teams-incoming-call".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("teams-call-rt")
+                    .enable_all()
+                    .build()
+                else {
+                    publish(&updates, Phase::Failed, Some(Fault::Worker));
+                    return;
+                };
+                let result = runtime.block_on(drive_incoming(
+                    hub,
+                    subscription,
+                    call_key,
+                    context,
+                    callbacks,
+                    signal,
+                    accept_video,
+                    prep,
+                    audio,
+                    commands,
+                    volume_commands,
+                    admit_requests,
+                    camera_requests,
+                    share_requests,
+                    &updates,
+                    &worker_microphone,
+                    &worker_video,
+                ));
+                worker_video.set_enabled(false);
+                worker_microphone.close();
+                match result {
+                    Ok(()) => publish(&updates, Phase::Ended, None),
+                    Err(fault) => publish(&updates, Phase::Failed, Some(fault)),
+                }
+            })
+            .map_err(|_| Fault::Worker)?;
+        Ok(Self {
+            key,
+            video,
+            stop,
+            updates: receiver,
+            mute,
+            volume,
+            admit_commands,
+            camera_commands,
+            share_commands,
+            microphone,
+        })
+    }
     fn spawn(
         hub: CallHub,
         key: CallKey,
@@ -933,9 +1090,401 @@ async fn drive(
         if let Some(gate) = waiting.session.webrtc_gate(&key) { microphone.attach_webrtc(gate); }
         crate::call_diagnostics::phase(Phase::Connected);
         updates.send_modify(|state|{state.phase=Phase::Connected;state.can_mute=waiting.session.mute_supported();});
-        active(&hub,&mut subscription,&mut waiting,&key,live.as_ref().unwrap(),keepalive,&mut commands,&mut volume_commands,&mut admit_commands,&mut camera_commands,&mut share_commands,&addresses,&callbacks,updates,microphone,&mut roster,pending_negotiations,pending_negotiation_bytes).await
+        active(&hub,&mut subscription,&mut waiting,&key,live.as_ref().unwrap(),Some(keepalive),false,&mut commands,&mut volume_commands,&mut admit_commands,&mut camera_commands,&mut share_commands,&addresses,&callbacks,updates,microphone,&mut roster,pending_negotiations,pending_negotiation_bytes).await
     }.await;
     cleanup(&mut waiting, &key, &mut live, false, updates).await;
+    if subscription.stop.reason() != StopReason::Running {
+        stopped(&subscription)
+    } else {
+        result
+    }
+}
+
+#[cfg(feature = "libwebrtc-av")]
+async fn fetch_webrtc_ice(
+    relay_request: Option<crate::call_relay::RelayRequest>,
+    relay_refresh: Option<
+        std::sync::Arc<dyn Fn() -> Option<crate::call_relay::RelayRequest> + Send + Sync>,
+    >,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Option<teams_av::rtc::prelude::IceServer>, Fault> {
+    let relay_error_code = |err: crate::call_relay::RelayError| -> u64 {
+        use crate::call_relay::RelayError;
+        match err {
+            RelayError::UnsupportedCloud => 1,
+            RelayError::Credential => 2,
+            RelayError::Network => 3,
+            RelayError::TimedOut => 4,
+            RelayError::TooLarge => 5,
+            RelayError::InvalidResponse => 6,
+            RelayError::Expired => 7,
+            RelayError::Http(code) => 1000 + u64::from(code),
+        }
+    };
+    let Some(mut current_request) = relay_request else {
+        crate::live_trace::record("call_webrtc_prepare_fail_v1", 0, 1, 1);
+        return Err(Fault::Media);
+    };
+    let mut grant = None;
+    for attempt in 1usize..=2 {
+        let fetched = tokio::select! { biased;
+            _ = cancel.changed() => return Ok(None),
+            result = current_request.clone().fetch() => result,
+        };
+        match fetched {
+            Ok(ok) => {
+                grant = Some(ok);
+                break;
+            }
+            Err(err) => {
+                crate::live_trace::record(
+                    "call_webrtc_prepare_fail_v1",
+                    relay_error_code(err),
+                    2,
+                    attempt,
+                );
+                if attempt == 2 {
+                    return Err(Fault::Media);
+                }
+                if matches!(err, crate::call_relay::RelayError::Http(401)) {
+                    if let Some(refresh) = relay_refresh.as_ref().map(|f| f.clone()) {
+                        if let Ok(Some(fresh)) =
+                            tokio::task::spawn_blocking(move || refresh()).await
+                        {
+                            current_request = fresh;
+                        }
+                    }
+                }
+                tokio::select! { biased;
+                    _ = cancel.changed() => return Ok(None),
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
+            }
+        }
+    }
+    let grant = grant.ok_or(Fault::Media)?;
+    let ice = match grant.into_webrtc_server() {
+        Ok(ice) => ice,
+        Err(err) => {
+            crate::live_trace::record(
+                "call_webrtc_prepare_fail_v1",
+                relay_error_code(err),
+                3,
+                1,
+            );
+            return Err(Fault::Media);
+        }
+    };
+    Ok(Some(ice))
+}
+
+async fn drive_incoming(
+    hub: CallHub,
+    mut subscription: CallSubscription,
+    key: CallKey,
+    context: CallContext,
+    callbacks: CallCallbacks,
+    signal: call_join::IncomingCallSignal,
+    accept_video: bool,
+    prep: Prep,
+    audio: AudioFactory,
+    mut commands: watch::Receiver<bool>,
+    mut volume_commands: watch::Receiver<u8>,
+    mut admit_commands: mpsc::Receiver<String>,
+    mut camera_commands: watch::Receiver<CameraCommand>,
+    mut share_commands: watch::Receiver<bool>,
+    updates: &watch::Sender<Snapshot>,
+    microphone: &crate::call_microphone::Microphone,
+    video_control: &crate::call_video::Control,
+) -> Result<(), Fault> {
+    if subscription.stop.reason() != StopReason::Running {
+        return stopped(&subscription);
+    }
+    let mut preparation_cancel = subscription.cancellation();
+    let prepared = tokio::select! {
+        biased;
+        _ = preparation_cancel.changed() => return stopped(&subscription),
+        result = prep => result,
+    };
+    if subscription.stop.reason() != StopReason::Running {
+        return stopped(&subscription);
+    }
+    let PreparedCall {
+        transport,
+        identity,
+        addresses,
+        relay_request,
+        relay_refresh,
+        ..
+    } = prepared?;
+    if let Some(ref thread_id) = signal.thread_id {
+        if let Ok(link) = JoinLink::group_meetup(thread_id)
+            .or_else(|_| JoinLink::chat(thread_id, None))
+        {
+            updates.send_modify(|state| state.chat_target = link.chat_target());
+        }
+    }
+    let mut cancel = subscription.cancellation();
+    publish(updates, Phase::Joining, None);
+    let self_mri = identity.id.clone();
+    let mut attached = call_join::attach_incoming_call(
+        transport,
+        key.clone(),
+        identity,
+        callbacks.clone(),
+        context,
+        &signal,
+        cancel.clone(),
+    )
+    .await
+    .map_err(join_fault)?;
+    attached.waiting.video_control = Some(video_control.clone());
+    let mut live = None;
+
+    let result = async {
+        #[cfg(not(feature = "libwebrtc-av"))]
+        {
+            let _ = (relay_request, relay_refresh, accept_video, audio);
+            return Err(Fault::Unsupported);
+        }
+        #[cfg(feature = "libwebrtc-av")]
+        {
+            let Some(ice) = fetch_webrtc_ice(relay_request, relay_refresh, &mut cancel).await?
+            else {
+                return stopped(&subscription);
+            };
+            let (engine, teams_answer) = tokio::select! { biased;
+                _ = cancel.changed() => return stopped(&subscription),
+                result = teams_av::engine::Engine::prepare_answer(
+                    vec![ice],
+                    48_000,
+                    &attached.offer_sdp,
+                    accept_video,
+                ) => result.map_err(|_| Fault::Media)?,
+            };
+
+            let mut roster = attached
+                .waiting
+                .initial_roster
+                .take()
+                .unwrap_or_else(|| crate::call_roster::Roster::new(self_mri));
+            publish_roster(&roster, updates);
+            publish(updates, Phase::Connecting, None);
+
+            let capture_stop = subscription.stop.clone();
+            let audio_task = tokio::task::spawn_blocking(move || {
+                if capture_stop.reason() != StopReason::Running {
+                    return Ok(None);
+                }
+                audio().map(Some)
+            });
+            tokio::pin!(audio_task);
+            let mut deferred = Vec::new();
+            let mut deferred_bytes = 0usize;
+
+            let (accept_result, audio_result) = {
+                let accept = call_join::send_incoming_acceptance(
+                    &mut attached,
+                    &teams_answer,
+                    accept_video,
+                    &mut cancel,
+                );
+                tokio::pin!(accept);
+                let mut accept_result = None;
+                let mut audio_result = None;
+                loop {
+                    if accept_result.is_some() && audio_result.is_some() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        event = subscription.next() => {
+                            match event {
+                                Some(event) if matches!(event.kind, CallbackKind::CallEnd | CallbackKind::ConversationEnd) => {
+                                    crate::call_diagnostics::remote_end(&event.body, false);
+                                    crate::live_trace::record("call_remote_end_connecting", 0, event.kind as usize, 0);
+                                    subscription.stop.remote_ended();
+                                }
+                                Some(event) if deferred.len() < 32 && deferred_bytes.saturating_add(event.bytes()) <= 2 * 1024 * 1024 => {
+                                    deferred_bytes += event.bytes();
+                                    deferred.push(event);
+                                }
+                                Some(_) => subscription.stop.overflow(),
+                                None => {},
+                            }
+                        }
+                        result = &mut accept, if accept_result.is_none() => accept_result = Some(result),
+                        result = &mut audio_task, if audio_result.is_none() => audio_result = Some(result),
+                    }
+                    if subscription.stop.reason() != StopReason::Running {
+                        break;
+                    }
+                }
+                if accept_result.is_none() {
+                    accept_result = Some(accept.await);
+                }
+                if audio_result.is_none() {
+                    audio_result = Some(audio_task.await);
+                }
+                (accept_result, audio_result)
+            };
+
+            let opened = match audio_result.unwrap() {
+                Ok(Ok(device)) => device,
+                Ok(Err(fault)) => return Err(fault),
+                Err(_) => return Err(Fault::Worker),
+            };
+            if subscription.stop.reason() != StopReason::Running {
+                if let Some((device, _)) = opened {
+                    device.request_stop();
+                    let _ = tokio::task::spawn_blocking(move || device.stop()).await;
+                }
+                return stopped(&subscription);
+            }
+            let keepalive = match accept_result.unwrap() {
+                Ok(keepalive) => keepalive,
+                Err(error) => {
+                    if let Some((device, _)) = opened {
+                        device.request_stop();
+                        let _ = tokio::task::spawn_blocking(move || device.stop()).await;
+                    }
+                    return Err(join_fault(error));
+                }
+            };
+            let Some((device, mut io)) = opened else {
+                return stopped(&subscription);
+            };
+            live = Some(device);
+            let ready_until = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !live.as_ref().unwrap().is_ready() {
+                if live.as_ref().unwrap().is_finished() {
+                    return Err(live
+                        .as_ref()
+                        .unwrap()
+                        .failure()
+                        .map(audio_fault)
+                        .unwrap_or(Fault::Audio));
+                }
+                if tokio::time::Instant::now() >= ready_until {
+                    return Err(Fault::Audio);
+                }
+                tokio::select! { biased;
+                    _ = cancel.changed() => return stopped(&subscription),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+            io.initially_muted = *commands.borrow();
+            let rtc_session = {
+                let pending = crate::call_webrtc::Session::connect_answered(
+                    engine,
+                    io,
+                    video_control.clone(),
+                    &mut cancel,
+                );
+                tokio::pin!(pending);
+                loop {
+                    tokio::select! {
+                        biased;
+                        event = subscription.next() => {
+                            match event {
+                                Some(event) if matches!(event.kind, CallbackKind::CallEnd | CallbackKind::ConversationEnd) => {
+                                    crate::call_diagnostics::remote_end(&event.body, false);
+                                    crate::live_trace::record("call_remote_end_connecting", 0, event.kind as usize, 0);
+                                    subscription.stop.remote_ended();
+                                }
+                                Some(event) if deferred.len() < 32 && deferred_bytes.saturating_add(event.bytes()) <= 2 * 1024 * 1024 => {
+                                    deferred_bytes += event.bytes();
+                                    deferred.push(event);
+                                }
+                                Some(_) => subscription.stop.overflow(),
+                                None => {},
+                            }
+                            if subscription.stop.reason() != StopReason::Running {
+                                if let Ok(session) = pending.await {
+                                    session.stop().await;
+                                }
+                                return stopped(&subscription);
+                            }
+                        }
+                        result = &mut pending => break result,
+                    }
+                }
+            }
+            .map_err(|()| Fault::Media)?;
+            if subscription.stop.reason() != StopReason::Running {
+                rtc_session.stop().await;
+                return stopped(&subscription);
+            }
+            attached
+                .waiting
+                .session
+                .attach_webrtc(&key, rtc_session)
+                .await
+                .map_err(|_| Fault::Negotiation(ProtocolIssue::State))?;
+
+            let mut pending_negotiations = VecDeque::new();
+            let mut pending_negotiation_bytes = 0usize;
+            for event in deferred {
+                note_roster(&mut roster, updates, &event);
+                match event.kind {
+                    CallbackKind::ConversationUpdate => {
+                        apply_update(&mut attached.waiting, &key, &event.body)?;
+                    }
+                    CallbackKind::MediaRenegotiation => {
+                        pending_negotiation_bytes += event.bytes();
+                        pending_negotiations.push_back(event);
+                    }
+                    _ => {}
+                }
+            }
+            if subscription.stop.reason() != StopReason::Running {
+                return stopped(&subscription);
+            }
+            if let Some(gate) = attached.waiting.session.webrtc_gate(&key) {
+                microphone.attach_webrtc(gate);
+            }
+            // If we answered directly without a conversation endpointState link
+            // yet, allow local microphone unmute immediately so the callee can talk.
+            if !attached.waiting.session.mute_supported() && !microphone.latest().muted {
+                let desired = microphone.latest();
+                let muted = microphone.confirm(desired, true);
+                updates.send_modify(|s| s.muted = muted);
+            }
+            crate::call_diagnostics::phase(Phase::Connected);
+            updates.send_modify(|state| {
+                state.phase = Phase::Connected;
+                // Allow toggling the local WebRTC microphone gate even when
+                // an incoming 1:1 attach response did not supply an
+                // updateEndpointState URL (prevents getting stuck muted).
+                state.can_mute = true;
+            });
+            active(
+                &hub,
+                &mut subscription,
+                &mut attached.waiting,
+                &key,
+                live.as_ref().unwrap(),
+                keepalive,
+                true,
+                &mut commands,
+                &mut volume_commands,
+                &mut admit_commands,
+                &mut camera_commands,
+                &mut share_commands,
+                &addresses,
+                &callbacks,
+                updates,
+                microphone,
+                &mut roster,
+                pending_negotiations,
+                pending_negotiation_bytes,
+            )
+            .await
+        }
+    }
+    .await;
+
+    cleanup(&mut attached.waiting, &key, &mut live, false, updates).await;
     if subscription.stop.reason() != StopReason::Running {
         stopped(&subscription)
     } else {
@@ -1096,9 +1645,9 @@ fn renegotiation_request(waiting: &WaitingMeeting, key: &CallKey, callbacks: &Ca
         let negotiation = body.get("mediaNegotiation").unwrap_or(body);
         let transport = waiting.session.transport().clone();
         let answer_url = negotiation.pointer("/links/mediaAnswer").and_then(serde_json::Value::as_str)
-            .filter(|url| transport.validate_response_link(url).is_ok()).map(str::to_owned);
+            .filter(|url| transport.for_calling_url(url).is_ok()).map(str::to_owned);
         let rejection_url = negotiation.pointer("/links/rejection").and_then(serde_json::Value::as_str)
-            .filter(|url| transport.validate_response_link(url).is_ok()).map(str::to_owned);
+            .filter(|url| transport.for_calling_url(url).is_ok()).map(str::to_owned);
         if answer_url.is_none() && rejection_url.is_none() { return None; }
         let content_type = negotiation.pointer("/mediaContent/contentType").and_then(serde_json::Value::as_str).unwrap_or("");
         let blob = negotiation.pointer("/mediaContent/blob").and_then(serde_json::Value::as_str).unwrap_or("");
@@ -1109,7 +1658,10 @@ fn renegotiation_request(waiting: &WaitingMeeting, key: &CallKey, callbacks: &Ca
         let acknowledgement = callbacks.link(CallbackKind::MediaAcknowledgement).to_owned();
         let video_control = callbacks.link(CallbackKind::ControlVideoStreaming).to_owned();
         let modalities = call_join::answer_modalities(negotiation.get("callModalities"), true);
-        let keep = session.sharing().then(|| session.share_mid()).flatten();
+        // Keep our own non-folded presentation mid sendrecv across
+        // renegotiations even before screen sharing starts, so clicking
+        // Share Screen later can transmit immediately via UpdateMediaDescriptions.
+        let keep = session.share_mid();
         let negotiator = session.negotiator();
         return Some(Box::pin(async move {
             let answer = if valid_content {
@@ -1126,13 +1678,17 @@ fn renegotiation_request(waiting: &WaitingMeeting, key: &CallKey, callbacks: &Ca
                         "clientContentForMediaController":{"controlVideoStreaming":video_control},
                         "mediaContent":{"contentType":"application/sdp-ngc-1.0","blob":answer}
                     }});
-                    transport.post_json(answer_url.as_deref().ok_or(ControlError::InvalidResponse)?, &payload).await.map(|_| ())
+                    let url = answer_url.as_deref().ok_or(ControlError::InvalidResponse)?;
+                    let target = transport.for_calling_url(url)?;
+                    target.post_json(url, &payload).await.map(|_| ())
                 }
                 Err(_) => {
                     if let Some(url) = rejection_url {
                         let payload = serde_json::json!({"mediaNegotiationFailure":{"sender":participant,
                             "code":488,"subCode":3102,"phrase":"CallEndReasonMediaAnswerError"}});
-                        let _ = transport.post_json(&url, &payload).await;
+                        if let Ok(target) = transport.for_calling_url(&url) {
+                            let _ = target.post_json(&url, &payload).await;
+                        }
                     }
                     Err(ControlError::InvalidResponse)
                 }
@@ -1172,6 +1728,102 @@ fn camera_source_request(mid: &str, stream_id: u32, source: Option<u32>, sequenc
     serde_json::json!({"applyChannelParameters":{"multiChannelParameter":{
         "mids":[mid],"mediaParameter":control.to_string()
     }}})
+}
+
+#[cfg(feature = "libwebrtc-av")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteVideoSlot {
+    mid: String,
+    stream_id: u32,
+    applied: Option<(String, u32)>,
+    desired: Option<(String, u32)>,
+    failed: Option<Option<(String, u32)>>,
+}
+
+#[cfg(feature = "libwebrtc-av")]
+#[derive(Debug, Default)]
+struct RemoteVideoSlots {
+    slots: Vec<RemoteVideoSlot>,
+}
+
+#[cfg(feature = "libwebrtc-av")]
+impl RemoteVideoSlots {
+    fn sync_slots(&mut self, negotiated: &[(String, u32)]) {
+        if negotiated.is_empty() {
+            return;
+        }
+        let matches = self.slots.len() == negotiated.len()
+            && self
+                .slots
+                .iter()
+                .zip(negotiated)
+                .all(|(slot, (mid, id))| slot.mid == *mid && slot.stream_id == *id);
+        if matches {
+            return;
+        }
+        self.slots = negotiated
+            .iter()
+            .map(|(mid, stream_id)| RemoteVideoSlot {
+                mid: mid.clone(),
+                stream_id: *stream_id,
+                applied: None,
+                desired: None,
+                failed: None,
+            })
+            .collect();
+    }
+
+    fn reconcile(&mut self, active_sources: &[(String, u32)], control: Option<&crate::call_video::Control>) {
+        // Keep existing assignments sticky so turning another camera on/off never
+        // shuffles active streams across mids.
+        for slot in &mut self.slots {
+            if let Some(current) = &slot.desired {
+                if !active_sources.contains(current) {
+                    slot.desired = None;
+                    slot.failed = None;
+                    if let Some(control) = control {
+                        control.set_remote_slot(&slot.mid, None);
+                    }
+                }
+            }
+        }
+        for source in active_sources {
+            if self.slots.iter().any(|slot| slot.desired.as_ref() == Some(source)) {
+                continue;
+            }
+            if let Some(slot) = self.slots.iter_mut().find(|slot| slot.desired.is_none()) {
+                slot.desired = Some(source.clone());
+                slot.failed = None;
+                if let Some(control) = control {
+                    control.set_remote_slot(&slot.mid, Some(source.0.clone()));
+                }
+            }
+        }
+    }
+
+    /// Prefer unsubscribing freed slots before subscribing new ones.
+    fn next_pending(&self) -> Option<(usize, String, u32, Option<(String, u32)>)> {
+        let pending = |(index, slot): (usize, &RemoteVideoSlot)| {
+            (slot.applied != slot.desired && slot.failed.as_ref() != Some(&slot.desired))
+                .then(|| (index, slot.mid.clone(), slot.stream_id, slot.desired.clone()))
+        };
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.desired.is_none())
+            .find_map(pending)
+            .or_else(|| self.slots.iter().enumerate().find_map(pending))
+    }
+
+    fn finish(&mut self, index: usize, sent: Option<(String, u32)>, ok: bool) {
+        let Some(slot) = self.slots.get_mut(index) else { return; };
+        if ok {
+            slot.applied = sent;
+            slot.failed = None;
+        } else {
+            slot.failed = Some(sent);
+        }
+    }
 }
 
 #[cfg(feature = "libwebrtc-av")]
@@ -1251,14 +1903,17 @@ impl CameraOperation {
     }
 }
 
-fn remember_mixer_leg(waiting: &mut WaitingMeeting, keepalive: &mut KeepAlive, body: &serde_json::Value) {
+fn remember_mixer_leg(waiting: &mut WaitingMeeting, keepalive: &mut Option<KeepAlive>, body: &serde_json::Value) {
     let links = call_join::mixer_leg_links(body);
     let transport = waiting.session.transport().clone();
-    let retained = waiting.retain_mixer_leg(&links, |url| transport.validate_response_link(url).is_ok());
+    let retained = waiting.retain_mixer_leg(&links, |url| transport.for_calling_url(url).is_ok());
     let replaced = retained.call_leg.is_some();
     if let Some(url) = retained.call_leg {
         waiting.call_leg = Some(url.clone());
-        keepalive.url = url;
+        match keepalive {
+            Some(ka) => ka.url = url,
+            None => *keepalive = Some(KeepAlive { url, interval: Duration::from_secs(30) }),
+        }
     }
     if retained.stored > 0 {
         crate::live_trace::record("call_mixer_leg_v1", 0, retained.stored, usize::from(replaced));
@@ -1271,7 +1926,8 @@ async fn active(
     waiting: &mut WaitingMeeting,
     key: &CallKey,
     live: &LiveAudio,
-    mut keepalive: KeepAlive,
+    mut keepalive: Option<KeepAlive>,
+    local_mute_allowed: bool,
     commands: &mut watch::Receiver<bool>,
     volume_commands: &mut watch::Receiver<u8>,
     admit_commands: &mut mpsc::Receiver<String>,
@@ -1286,9 +1942,12 @@ async fn active(
     mut pending_negotiation_bytes: usize,
 ) -> Result<(), Fault> {
     let mut cancel = subscription.cancellation();
+    let heartbeat_interval = keepalive
+        .as_ref()
+        .map_or(Duration::from_secs(30), |ka| ka.interval);
     let mut heartbeat = tokio::time::interval_at(
-        tokio::time::Instant::now() + keepalive.interval,
-        keepalive.interval,
+        tokio::time::Instant::now() + heartbeat_interval,
+        heartbeat_interval,
     );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut health = tokio::time::interval(Duration::from_secs(1));
@@ -1322,10 +1981,10 @@ async fn active(
     let (mut rtc_intent, mut rtc_sent, mut rtc_applied, mut rtc_started, mut rtc_failed, mut rtc_sequence) =
         (CameraCommand::default(), CameraCommand::default(), false, false, None, 1u32);
     #[cfg(feature = "libwebrtc-av")]
-    let (mut rtc_source_applied, mut rtc_source_sent, mut rtc_source_failed, mut rtc_source_sequence) =
-        (Some(None::<u32>), None::<u32>, None::<Option<u32>>, 0u32);
+    let mut rtc_video_slots = RemoteVideoSlots::default();
     #[cfg(feature = "libwebrtc-av")]
-    let mut rtc_source_seen: Option<Option<u32>> = None;
+    let (mut rtc_source_inflight, mut rtc_source_sequence) =
+        (None::<(usize, Option<(String, u32)>)>, 0u32);
     #[cfg(feature = "libwebrtc-av")]
     let (mut rtc_screen_applied, mut rtc_screen_sent, mut rtc_screen_failed, mut rtc_screen_sequence) =
         (Some(None::<u32>), None::<u32>, None::<Option<u32>>, 0u32);
@@ -1350,17 +2009,26 @@ async fn active(
     loop {
         #[cfg(feature = "libwebrtc-av")]
         if rtc_active && rtc_source_job.is_none() {
-            let desired = roster.first_remote_video_source();
-            if rtc_source_seen != Some(desired) { rtc_source_seen = Some(desired); rtc_source_failed = None; }
-            if rtc_source_applied != Some(desired) && rtc_source_failed != Some(desired) {
-                let slot = waiting.session.webrtc_mut(key).and_then(|session| session.remote_camera_slot());
-                if let (Some(url), Some((mid, stream_id))) = (waiting.apply_channel_parameters.clone(), slot) {
-                    let Some(next) = rtc_source_sequence.checked_add(1) else { return Err(Fault::Protocol); };
-                    rtc_source_sequence = next;
-                    rtc_source_sent = desired;
-                    let payload = camera_source_request(&mid, stream_id, desired, rtc_source_sequence, false);
-                    let transport = waiting.session.transport().clone();
+            let negotiated = waiting
+                .session
+                .webrtc_mut(key)
+                .map(|session| session.remote_camera_slots().to_vec())
+                .unwrap_or_default();
+            rtc_video_slots.sync_slots(&negotiated);
+            let sources = roster.remote_video_sources();
+            rtc_video_slots.reconcile(&sources, waiting.video_control.as_ref());
+            if let (Some(url), Some((slot_index, mid, stream_id, desired))) =
+                (waiting.apply_channel_parameters.clone(), rtc_video_slots.next_pending())
+            {
+                let Some(next) = rtc_source_sequence.checked_add(1) else { return Err(Fault::Protocol); };
+                rtc_source_sequence = next;
+                let source_msi = desired.as_ref().map(|(_, msi)| *msi);
+                rtc_source_inflight = Some((slot_index, desired));
+                let payload = camera_source_request(&mid, stream_id, source_msi, rtc_source_sequence, false);
+                if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
                     rtc_source_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
+                } else {
+                    rtc_source_inflight = None;
                 }
             }
         }
@@ -1375,8 +2043,9 @@ async fn active(
                     rtc_screen_sequence = next;
                     rtc_screen_sent = desired;
                     let payload = camera_source_request(&mid, stream_id, desired, rtc_screen_sequence, true);
-                    let transport = waiting.session.transport().clone();
-                    rtc_screen_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
+                    if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
+                        rtc_screen_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
+                    }
                 }
             }
         }
@@ -1439,9 +2108,10 @@ async fn active(
                     if sending { description["label"] = serde_json::json!("applicationsharing-video"); }
                     let payload = serde_json::json!({"UpdateMediaDescriptions":{"mediaDescriptions":{
                         "descriptions":[description],"requestId":share_sequence}}});
-                    let transport = waiting.session.transport().clone();
-                    share_inflight = Some(sending);
-                    rtc_share_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
+                    if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
+                        share_inflight = Some(sending);
+                        rtc_share_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
+                    }
                 }
             }
         }
@@ -1466,10 +2136,11 @@ async fn active(
                 if rtc_intent.enabled { description["label"] = serde_json::json!("main-video"); }
                 let payload = serde_json::json!({"UpdateMediaDescriptions":{"mediaDescriptions":{
                     "descriptions":[description],"requestId":rtc_sequence}}});
-                let transport = waiting.session.transport().clone();
-                rtc_sent = rtc_intent;
-                updates.send_modify(|state| state.camera_negotiation_pending = true);
-                rtc_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
+                if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
+                    rtc_sent = rtc_intent;
+                    updates.send_modify(|state| state.camera_negotiation_pending = true);
+                    rtc_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
+                }
             } else if rtc_intent.enabled {
                 rtc_failed = Some(rtc_intent.generation);
                 camera.fail(hub, key, waiting, updates, CameraFailure::Unsupported);
@@ -1536,7 +2207,18 @@ async fn active(
                 note_roster(roster, updates, &event);
                 match event.kind {
                     CallbackKind::CallEnd|CallbackKind::ConversationEnd=>{crate::call_diagnostics::remote_end(&event.body,false);crate::live_trace::record("call_remote_end_connected",0,event.kind as usize,0);live.request_stop();let _=waiting.session.release_locally(key).await;return Ok(());},
-                    CallbackKind::ConversationUpdate=>apply_update(waiting,key,&event.body)?,
+                    CallbackKind::ConversationUpdate => {
+                        let had_mute = waiting.session.mute_supported();
+                        apply_update(waiting, key, &event.body)?;
+                        let can_mute = waiting.session.mute_supported();
+                        if can_mute != had_mute {
+                            updates.send_modify(|state| state.can_mute = local_mute_allowed || can_mute);
+                            if can_mute && !microphone.latest().muted && microphone.is_muted() {
+                                confirmed = None;
+                                commands.mark_changed();
+                            }
+                        }
+                    },
                     CallbackKind::AdmitSuccess if admission_pending => {
                         admission_pending = false;
                         crate::live_trace::record("call_admit_callback",0,1,0);
@@ -1641,9 +2323,15 @@ async fn active(
                     updates.send_modify(|state| state.microphone_level = level);
                 }
             },
-            _=heartbeat.tick(),if keepalive_job.is_none()=>{
-                let transport=waiting.session.transport().clone();let url=keepalive.url.clone();
-                keepalive_job=Some(Box::pin(async move {transport.post_json(&url,&serde_json::json!({"callParticipantUpdate":{}})).await.map(|_|())}) as Request);
+            _=heartbeat.tick(),if keepalive_job.is_none() && keepalive.is_some()=>{
+                if let Some(ka) = keepalive.as_ref() {
+                    if let Ok(transport) = waiting.session.transport().for_calling_url(&ka.url) {
+                        let url = ka.url.clone();
+                        keepalive_job = Some(Box::pin(async move {
+                            transport.post_json(&url, &serde_json::json!({"callParticipantUpdate":{}})).await.map(|_|())
+                        }) as Request);
+                    }
+                }
             },
             result=request(&mut keepalive_job)=>{keepalive_job=None;if result.is_err(){return Err(Fault::Transport);}},
             result=request(&mut rtc_job)=>{
@@ -1662,9 +2350,10 @@ async fn active(
                                     rtc_started = true;
                                     if let (Some(url), Some(mid)) = (waiting.apply_channel_parameters.clone(),
                                         waiting.session.webrtc_mut(key).and_then(|session| session.camera_mid())) {
-                                        let transport = waiting.session.transport().clone();
-                                        let payload = camera_capabilities_request(&mid, rtc_sequence);
-                                        rtc_capability_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
+                                        if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
+                                            let payload = camera_capabilities_request(&mid, rtc_sequence);
+                                            rtc_capability_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
+                                        }
                                     }
                                     updates.send_modify(|state| {state.camera_negotiation_pending=false;state.camera_negotiation_failure=None;});
                                 }
@@ -1681,10 +2370,9 @@ async fn active(
             result=request(&mut rtc_source_job)=>{
                 rtc_source_job=None;
                 #[cfg(feature = "libwebrtc-av")]
-                {
-                    crate::live_trace::record("call_webrtc_video_source", 0, usize::from(rtc_source_sent.is_some()), usize::from(result.is_ok()));
-                    if result.is_ok() { rtc_source_applied=Some(rtc_source_sent); rtc_source_failed=None; }
-                    else { rtc_source_failed=Some(rtc_source_sent); }
+                if let Some((slot_index, sent)) = rtc_source_inflight.take() {
+                    crate::live_trace::record("call_webrtc_video_source", 0, usize::from(sent.is_some()), usize::from(result.is_ok()));
+                    rtc_video_slots.finish(slot_index, sent, result.is_ok());
                 }
                 #[cfg(not(feature = "libwebrtc-av"))]
                 let _ = result;
@@ -1723,11 +2411,12 @@ async fn active(
                                 waiting.session.webrtc_mut(key).and_then(|session| session.share_mid()),
                                 share_size,
                             ) {
-                                let transport = waiting.session.transport().clone();
-                                let payload = share_capabilities_request(&mid, share_sequence, width, height);
-                                rtc_share_capability_job = Some(Box::pin(async move {
-                                    transport.post_json(&url, &payload).await.map(|_| ())
-                                }));
+                                if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
+                                    let payload = share_capabilities_request(&mid, share_sequence, width, height);
+                                    rtc_share_capability_job = Some(Box::pin(async move {
+                                        transport.post_json(&url, &payload).await.map(|_| ())
+                                    }));
+                                }
                             }
                         }
                     }
@@ -1920,7 +2609,17 @@ async fn active(
                         in_flight=desired;
                         updates.send_modify(|s|{s.mute_pending=true;s.command_failed=false;});
                         mute_job=Some(Box::pin(async move {transport.post_json(&url,&payload).await.map(|_|())}) as Request);
-                    },Err(_)=>{confirmed=None;microphone.confirm(desired,false);updates.send_modify(|s|{s.command_failed=true;s.muted=true;});}
+                    },
+                    Err(_) if local_mute_allowed && !server_blocked => {
+                        confirmed = Some(desired);
+                        let muted = microphone.confirm(desired, true);
+                        updates.send_modify(|s| {
+                            s.muted = muted;
+                            s.mute_pending = false;
+                            s.command_failed = false;
+                        });
+                    },
+                    Err(_)=>{confirmed=None;microphone.confirm(desired,false);updates.send_modify(|s|{s.command_failed=true;s.muted=true;});}
                 }
             },
             result=request(&mut renegotiation_job)=>{
@@ -2045,6 +2744,49 @@ mod tests {
         let params: serde_json::Value = serde_json::from_str(caps["applyChannelParameters"]["multiChannelParameter"]["mediaParameter"].as_str().unwrap()).unwrap();
         assert_eq!(params["maxVideoSendCapabilities"]["max-width"], 640);
         assert_eq!(params["maxVideoSendCapabilities"]["max-layers"], 2);
+    }
+
+    #[cfg(feature = "libwebrtc-av")]
+    #[test]
+    fn remote_video_slots_keep_sticky_assignments_and_route_frames_per_participant() {
+        let control = crate::call_video::Control::default();
+        let mut slots = RemoteVideoSlots::default();
+        slots.sync_slots(&[("2".into(), 1002), ("3".into(), 1003), ("4".into(), 1004)]);
+
+        let andre = ("8:orgid:andre".to_owned(), 201u32);
+        let glenda = ("8:orgid:glenda".to_owned(), 302u32);
+        let carol = ("8:orgid:carol".to_owned(), 403u32);
+
+        slots.reconcile(&[andre.clone(), glenda.clone()], Some(&control));
+        let (idx0, mid0, sid0, want0) = slots.next_pending().expect("slot 0 pending");
+        assert_eq!((idx0, mid0.as_str(), sid0, want0.as_ref()), (0, "2", 1002, Some(&andre)));
+        slots.finish(idx0, want0, true);
+        let (idx1, mid1, sid1, want1) = slots.next_pending().expect("slot 1 pending");
+        assert_eq!((idx1, mid1.as_str(), sid1, want1.as_ref()), (1, "3", 1003, Some(&glenda)));
+        slots.finish(idx1, want1, true);
+        assert!(slots.next_pending().is_none());
+
+        let frame_a = iced::widget::image::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
+        let frame_g = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 255, 0, 255]);
+        control.publish_remote_frame(Some("2"), frame_a.clone());
+        control.publish_remote_frame(Some("3"), frame_g.clone());
+        let snapped = control.snapshot_remote_frames();
+        assert_eq!(snapped.len(), 2);
+        assert_eq!(snapped.get("8:orgid:andre").unwrap().id(), frame_a.id());
+        assert_eq!(snapped.get("8:orgid:glenda").unwrap().id(), frame_g.id());
+
+        // Andre turns off camera while Carol turns on camera: Glenda stays pinned on mid 3,
+        // and freed mid 2 unsubscribes/reassigns without leaking Andre's old frame to Carol.
+        slots.reconcile(&[glenda.clone(), carol.clone()], Some(&control));
+        let snapped_after = control.snapshot_remote_frames();
+        assert!(!snapped_after.contains_key("8:orgid:andre"));
+        assert!(!snapped_after.contains_key("8:orgid:carol"), "stale frame cleared before Carol sends");
+        assert_eq!(snapped_after.get("8:orgid:glenda").unwrap().id(), frame_g.id());
+
+        let (idx_c, mid_c, _, want_c) = slots.next_pending().expect("slot 0 reassigned to Carol");
+        assert_eq!((idx_c, mid_c.as_str(), want_c.as_ref()), (0, "2", Some(&carol)));
+        slots.finish(idx_c, want_c, true);
+        assert!(slots.next_pending().is_none());
     }
 
     #[test]

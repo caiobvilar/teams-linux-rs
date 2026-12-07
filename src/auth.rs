@@ -15,7 +15,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use ureq::Agent;
 use url::Url;
 
@@ -95,16 +95,26 @@ pub(crate) struct CalendarCredentials {
     pub skype: String,
 }
 
+/// Proactive refresh margin for AAD, Graph, and Skype tokens. Must stay above
+/// `ost::auth::StoredToken::is_expired()`'s 5-minute window so an expiring AAD
+/// token cannot yield a short-lived Skype token rejected by `ost`.
+const NATIVE_TOKEN_MARGIN: Duration = Duration::from_secs(6 * 60);
+
 struct AccessToken {
     value: String,
     expires_at: Instant,
+    /// Wall-clock expiry catches Linux suspend/resume where `Instant`
+    /// (`CLOCK_MONOTONIC`) pauses while the token expires on the server.
+    expires_at_wall: SystemTime,
 }
 
 impl AccessToken {
     fn new(value: String, expires_in: Option<u64>) -> Self {
+        let ttl = Duration::from_secs(expires_in.unwrap_or(3600));
         Self {
             value,
-            expires_at: Instant::now() + Duration::from_secs(expires_in.unwrap_or(3600)),
+            expires_at: Instant::now() + ttl,
+            expires_at_wall: SystemTime::now() + ttl,
         }
     }
 
@@ -113,13 +123,24 @@ impl AccessToken {
     }
 
     fn valid_for(&self, minimum_remaining: Duration) -> bool {
-        self.expires_at > Instant::now() + minimum_remaining
+        let monotonic_ok = self.expires_at > Instant::now() + minimum_remaining;
+        let wall_ok = SystemTime::now()
+            .checked_add(minimum_remaining)
+            .is_none_or(|cutoff| self.expires_at_wall > cutoff);
+        monotonic_ok && wall_ok
     }
 
     fn remaining(&self) -> u64 {
-        self.expires_at
+        let mono = self
+            .expires_at
             .saturating_duration_since(Instant::now())
-            .as_secs()
+            .as_secs();
+        let wall = self
+            .expires_at_wall
+            .duration_since(SystemTime::now())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        mono.min(wall)
     }
 }
 
@@ -666,8 +687,20 @@ impl TeamsSession {
         ))
     }
 
+    fn ensure_aad(&self, tokens: &mut TokenSet) -> Result<(), String> {
+        if tokens.aad.valid_for(NATIVE_TOKEN_MARGIN) {
+            return Ok(());
+        }
+        tokens.aad = self.refresh_grant(tokens, &self.config.scope, tr("Teams token refresh"))?;
+        Ok(())
+    }
+
     fn ensure_graph(&self, tokens: &mut TokenSet) -> Result<(), String> {
-        if tokens.graph.as_ref().is_some_and(AccessToken::valid) {
+        if tokens
+            .graph
+            .as_ref()
+            .is_some_and(|token| token.valid_for(NATIVE_TOKEN_MARGIN))
+        {
             return Ok(());
         }
         tokens.graph = Some(self.refresh_grant(tokens, GRAPH_SCOPE, "Token Microsoft Graph")?);
@@ -686,21 +719,10 @@ impl TeamsSession {
         Ok(())
     }
 
-    fn ensure_skype(&self, tokens: &mut TokenSet) -> Result<(), String> {
-        // The native Teams client treats Skype tokens with five minutes or
-        // less remaining as expired. Refresh before handing one to that
-        // client, rather than failing a history page after its cursor is read.
-        if tokens.skype.as_ref().is_some_and(|token| {
-            token.valid_for(Duration::from_secs(6 * 60))
-        }) {
-            return Ok(());
-        }
-        if !tokens.aad.valid() {
-            tokens.aad = self.refresh_grant(tokens, &self.config.scope, tr("Teams token refresh"))?;
-        }
+    fn exchange_skype_authz(&self, aad: &str) -> Result<(u16, Value), String> {
         let mut response = agent()
             .post(&self.config.authz_url)
-            .header("Authorization", &format!("Bearer {}", tokens.aad.value))
+            .header("Authorization", &format!("Bearer {aad}"))
             .header("Content-Length", "0")
             .send_empty()
             .map_err(|_| tr("Could not open the Teams/Skype session.").to_owned())?;
@@ -709,6 +731,47 @@ impl TeamsSession {
             .body_mut()
             .read_json()
             .map_err(|_| tr("Invalid Teams/Skype session response.").to_owned())?;
+        Ok((status, body))
+    }
+
+    fn parse_authz_expires_in(body: &Value) -> Option<u64> {
+        body.pointer("/tokens/expiresIn").and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse::<u64>().ok()))
+        })
+    }
+
+    fn ensure_skype(&self, tokens: &mut TokenSet) -> Result<(), String> {
+        // The native Teams client treats Skype tokens with five minutes or
+        // less remaining as expired. Refresh both AAD and Skype with a 6-minute
+        // margin so authz is never called with a nearly-expired AAD token.
+        if tokens
+            .skype
+            .as_ref()
+            .is_some_and(|token| token.valid_for(NATIVE_TOKEN_MARGIN))
+        {
+            return Ok(());
+        }
+        let mut refreshed_aad = false;
+        if !tokens.aad.valid_for(NATIVE_TOKEN_MARGIN) {
+            tokens.aad = self.refresh_grant(tokens, &self.config.scope, tr("Teams token refresh"))?;
+            refreshed_aad = true;
+        }
+        let (mut status, mut body) = self.exchange_skype_authz(&tokens.aad.value)?;
+        let short_lived = (200..300).contains(&status)
+            && Self::parse_authz_expires_in(&body)
+                .is_some_and(|secs| secs <= NATIVE_TOKEN_MARGIN.as_secs());
+        if (status == 401 || short_lived) && !refreshed_aad && tokens.refresh.is_some() {
+            if let Ok(fresh_aad) =
+                self.refresh_grant(tokens, &self.config.scope, tr("Teams token refresh"))
+            {
+                tokens.aad = fresh_aad;
+                let (retry_status, retry_body) = self.exchange_skype_authz(&tokens.aad.value)?;
+                status = retry_status;
+                body = retry_body;
+            }
+        }
         if !(200..300).contains(&status) {
             return Err(format!(
                 "The Teams/Skype session was rejected (HTTP {status})."
@@ -721,7 +784,7 @@ impl TeamsSession {
             .ok_or(tr("Microsoft did not return a Teams/Skype token."))?;
         tokens.skype = Some(AccessToken::new(
             token.to_owned(),
-            body.pointer("/tokens/expiresIn").and_then(Value::as_u64),
+            Self::parse_authz_expires_in(&body),
         ));
         tokens.region_gtms = body.get("regionGtms").cloned();
         Ok(())
@@ -865,18 +928,20 @@ impl TeamsSession {
             .tokens
             .lock()
             .map_err(|_| tr("Could not access the session.").to_owned())?;
-        if !tokens.aad.valid() {
-            tokens.aad = self.refresh_grant(&mut tokens, &self.config.scope, tr("Teams token refresh"))?;
-        }
+        self.ensure_aad(&mut tokens)?;
         self.ensure_skype(&mut tokens)?;
         if include_graph { let _ = self.ensure_graph(&mut tokens); }
         let mut config = ost::config::Config::default();
-        config.set_access_token(tokens.aad.value.clone(), Some(tokens.aad.remaining()));
+        // `TeamsSession` already enforces freshness and silent refresh above.
+        // Pass `None` to this ephemeral in-memory `ost` config so `ost`'s own
+        // 5-minute CLI expiry check cannot spuriously bail with
+        // "Run 'teams-cli login'." right after a valid refresh.
+        config.set_access_token(tokens.aad.value.clone(), None);
         if let Some(skype) = &tokens.skype {
-            config.set_skype_token(skype.value.clone(), Some(skype.remaining()));
+            config.set_skype_token(skype.value.clone(), None);
         }
         if let Some(graph) = &tokens.graph {
-            config.set_graph_token(graph.value.clone(), Some(graph.remaining()));
+            config.set_graph_token(graph.value.clone(), None);
         }
         if let Some(gtms) = &tokens.region_gtms {
             config.set_region_gtms(gtms.clone());
@@ -935,7 +1000,7 @@ impl TeamsSession {
     }
 
     pub(crate) fn image_credentials(&self) -> Result<(String, String, String), String> {
-        let client = self.native_client()?;
+        let client = self.native_teams_client()?;
         let tokens = self
             .tokens
             .lock()
@@ -1809,5 +1874,94 @@ mod tests {
         assert!(tokens.graph.is_none());
         assert!(tokens.skype.is_some());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn near_expiry_aad_and_short_lived_skype_tokens_refresh_silently() {
+        // Case 1: AAD has only 180s left (< 6-minute margin), Skype expired.
+        // Must refresh AAD before calling authz so authz never issues a short-lived Skype token.
+        let (base, server) = mock(vec![
+            token_step(
+                "aad-fresh",
+                "rt-2",
+                vec![("scope", TEAMS_SCOPE), ("refresh_token", "rt-1")],
+            ),
+            Step {
+                path: "/authz",
+                status: 200,
+                form: vec![],
+                bearer: Some("aad-fresh"),
+                body: serde_json::json!({"tokens":{"skypeToken":"skype-fresh","expiresIn":3600}}),
+            },
+        ]);
+        let session = session_with_tokens(
+            config_for(&base),
+            AccessToken::new("aad-near-expiry".into(), Some(180)),
+            Some("rt-1"),
+            None,
+            Some(AccessToken::new("skype-expired".into(), Some(0))),
+        );
+        let _client = session.native_teams_client().unwrap();
+        assert_eq!(session.skype_token().unwrap(), "skype-fresh");
+        assert!(session
+            .tokens
+            .lock()
+            .unwrap()
+            .skype
+            .as_ref()
+            .is_some_and(|t| t.valid_for(NATIVE_TOKEN_MARGIN)));
+        server.join().unwrap();
+
+        // Case 2: AAD looks valid, but authz returns a short-lived Skype token (120s).
+        // Must force-refresh AAD once and retry authz to obtain a fresh Skype token.
+        let (base, server) = mock(vec![
+            Step {
+                path: "/authz",
+                status: 200,
+                form: vec![],
+                bearer: Some("aad-stale-server"),
+                body: serde_json::json!({"tokens":{"skypeToken":"skype-short","expiresIn":120}}),
+            },
+            token_step(
+                "aad-renewed",
+                "rt-3",
+                vec![("scope", TEAMS_SCOPE), ("refresh_token", "rt-2")],
+            ),
+            Step {
+                path: "/authz",
+                status: 200,
+                form: vec![],
+                bearer: Some("aad-renewed"),
+                body: serde_json::json!({"tokens":{"skypeToken":"skype-long","expiresIn":"3600"}}),
+            },
+        ]);
+        let session = session_with_tokens(
+            config_for(&base),
+            AccessToken::new("aad-stale-server".into(), Some(3600)),
+            Some("rt-2"),
+            None,
+            Some(AccessToken::new("skype-old".into(), Some(0))),
+        );
+        let _client = session.native_teams_client().unwrap();
+        assert_eq!(session.skype_token().unwrap(), "skype-long");
+        assert!(session
+            .tokens
+            .lock()
+            .unwrap()
+            .skype
+            .as_ref()
+            .is_some_and(|t| t.valid_for(NATIVE_TOKEN_MARGIN)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn wall_clock_expiry_marks_token_invalid_after_suspend() {
+        let mut token = AccessToken::new("suspended-token".into(), Some(3600));
+        // Simulate Linux suspend/resume: monotonic `Instant` still has 1 hour,
+        // while wall-clock `SystemTime` is already past expiry.
+        token.expires_at_wall = SystemTime::now() - Duration::from_secs(60);
+        assert!(!token.valid());
+        assert!(!token.valid_for(NATIVE_TOKEN_MARGIN));
+        assert_eq!(token.remaining(), 0);
     }
 }

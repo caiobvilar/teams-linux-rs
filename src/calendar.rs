@@ -130,43 +130,6 @@ impl CalendarEvent {
         date_prefix(&start.value).map(str::to_owned)
     }
 
-    pub fn date_heading(&self) -> Option<String> {
-        let key = self.date_key()?;
-        let date = NaiveDate::parse_from_str(&key, "%Y-%m-%d").ok()?;
-        let today = Local::now().date_naive();
-        match date.signed_duration_since(today).num_days() {
-            0 => return Some(tr("Today").into()),
-            1 => return Some(tr("Tomorrow").into()),
-            _ => {}
-        }
-        let weekday = match date.weekday().num_days_from_monday() {
-            0 => tr("Monday"),
-            1 => tr("Tuesday"),
-            2 => tr("Wednesday"),
-            3 => tr("Thursday"),
-            4 => tr("Friday"),
-            5 => tr("Saturday"),
-            _ => tr("Sunday"),
-        };
-        let month = match date.month() {
-            1 => tr("January"),
-            2 => tr("February"),
-            3 => tr("March"),
-            4 => tr("April"),
-            5 => tr("May"),
-            6 => tr("June"),
-            7 => tr("July"),
-            8 => tr("August"),
-            9 => tr("September"),
-            10 => tr("October"),
-            11 => tr("November"),
-            _ => tr("December"),
-        };
-        Some(crate::i18n::format("{weekday}, {month} {day}", &[
-            ("weekday", &weekday), ("month", &month), ("day", &date.day()),
-        ]))
-    }
-
     /// Local start and end minutes, for the day column in the create card.
     pub fn local_span(&self) -> Option<(u16, u16)> {
         if self.all_day {

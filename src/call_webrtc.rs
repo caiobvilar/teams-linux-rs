@@ -26,7 +26,7 @@ use tokio::{sync::watch, task::JoinHandle};
 pub(crate) struct Session {
     engine: Engine,
     gate: MicrophoneGate,
-    remote_camera_slot: Option<(String, u32)>,
+    remote_camera_slots: Vec<(String, u32)>,
     screen_slot: Option<(String, u32)>,
     control: Control,
     camera_task: Option<JoinHandle<()>>,
@@ -40,7 +40,7 @@ pub(crate) struct Session {
 
 impl Session {
     pub async fn connect(
-        mut engine: Engine,
+        engine: Engine,
         answer: &str,
         io: ost::calling::media::PcmAudioIo,
         control: Control,
@@ -50,13 +50,61 @@ impl Session {
             return Err(());
         }
         let plan = engine.receive_plan(answer).map_err(|_| ())?;
-        let remote_camera_slot = plan.cameras.into_iter().next();
+        let remote_camera_slots = plan.cameras;
         let screen_slot = plan.screen;
         let screen_mid = engine.screen_mid().to_owned();
         tokio::select! { biased;
             _ = cancel.changed() => return Err(()),
             result = engine.apply_answer(answer) => result.map_err(|_| ())?,
         }
+        Self::finish_connect(
+            engine,
+            remote_camera_slots,
+            screen_slot,
+            screen_mid,
+            io,
+            control,
+            cancel,
+        )
+        .await
+    }
+
+    /// Connect an incoming call whose remote Teams offer and local answer have
+    /// already been applied via `Engine::prepare_answer`.
+    pub async fn connect_answered(
+        engine: Engine,
+        io: ost::calling::media::PcmAudioIo,
+        control: Control,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Self, ()> {
+        if *cancel.borrow() || cancel.has_changed().is_err() {
+            return Err(());
+        }
+        let plan = engine.initial_receive_plan().unwrap_or_default();
+        let remote_camera_slots = plan.cameras;
+        let screen_slot = plan.screen;
+        let screen_mid = engine.screen_mid().to_owned();
+        Self::finish_connect(
+            engine,
+            remote_camera_slots,
+            screen_slot,
+            screen_mid,
+            io,
+            control,
+            cancel,
+        )
+        .await
+    }
+
+    async fn finish_connect(
+        mut engine: Engine,
+        remote_camera_slots: Vec<(String, u32)>,
+        screen_slot: Option<(String, u32)>,
+        screen_mid: String,
+        io: ost::calling::media::PcmAudioIo,
+        control: Control,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Self, ()> {
         let deadline = tokio::time::sleep(Duration::from_secs(25));
         tokio::pin!(deadline);
         loop {
@@ -100,8 +148,15 @@ impl Session {
                             }
                             MediaStreamTrack::Video(track) => {
                                 videos.retain(|job| !job.is_finished());
-                                if videos.len() >= 12 { break; }
+                                if videos.len() >= 16 { break; }
                                 let output = output.clone();
+                                let mid = incoming.mid.clone();
+                                crate::live_trace::record(
+                                    "call_webrtc_video_track",
+                                    0,
+                                    usize::from(presentation),
+                                    mid.as_deref().and_then(|m| m.parse::<usize>().ok()).unwrap_or(0),
+                                );
                                 videos.push(tokio::spawn(async move {
                                     let mut stream = NativeVideoStream::new(track);
                                     while let Some(frame) = stream.next().await {
@@ -109,7 +164,7 @@ impl Session {
                                             if presentation {
                                                 output.publish_screen_frame(handle);
                                             } else {
-                                                output.publish_received_frame(handle);
+                                                output.publish_remote_frame(mid.as_deref(), handle);
                                             }
                                         }
                                     }
@@ -136,7 +191,7 @@ impl Session {
         Ok(Self {
             engine,
             gate,
-            remote_camera_slot,
+            remote_camera_slots,
             screen_slot,
             control,
             camera_task: None,
@@ -165,8 +220,8 @@ impl Session {
     pub fn negotiator(&self) -> teams_av::engine::Negotiator {
         self.engine.negotiator()
     }
-    pub fn remote_camera_slot(&self) -> Option<(String, u32)> {
-        self.remote_camera_slot.clone()
+    pub fn remote_camera_slots(&self) -> &[(String, u32)] {
+        &self.remote_camera_slots
     }
     pub fn screen_slot(&self) -> Option<(String, u32)> {
         self.screen_slot.clone()
@@ -209,22 +264,36 @@ impl Session {
             crate::live_trace::record("call_webrtc_audio_jitter_us_v1", stats.jitter_micros, 0, 0);
         }
         if self.engine.sharing() {
-            let sender = self.engine.share_sender();
+            if let Some(sender) = self.engine.share_sender() {
             if let Ok(Ok(stats)) =
                 tokio::time::timeout(Duration::from_millis(250), sender.get_stats()).await
             {
-                let (packets, bytes) = stats.into_iter().fold((0u64, 0u64), |(p, b), stat| match stat {
-                    teams_av::rtc::stats::RtcStats::OutboundRtp(stream) => {
-                        (p.saturating_add(stream.sent.packets_sent), b.saturating_add(stream.sent.bytes_sent))
-                    }
-                    _ => (p, b),
-                });
+                let (packets, bytes, target_bps, frame_w, frame_h) = stats.into_iter().fold(
+                    (0u64, 0u64, 0u64, 0u32, 0u32),
+                    |(p, b, bps, w, h), stat| match stat {
+                        teams_av::rtc::stats::RtcStats::OutboundRtp(stream) => (
+                            p.saturating_add(stream.sent.packets_sent),
+                            b.saturating_add(stream.sent.bytes_sent),
+                            bps.max(stream.outbound.target_bitrate.max(0.0) as u64),
+                            w.max(stream.outbound.frame_width),
+                            h.max(stream.outbound.frame_height),
+                        ),
+                        _ => (p, b, bps, w, h),
+                    },
+                );
                 crate::live_trace::record(
                     "call_webrtc_share_tx_v1",
                     bytes,
                     packets.min(usize::MAX as u64) as usize,
                     0,
                 );
+                crate::live_trace::record(
+                    "call_webrtc_share_res_v1",
+                    target_bps,
+                    frame_w as usize,
+                    frame_h as usize,
+                );
+            }
             }
         }
     }
@@ -238,30 +307,31 @@ impl Session {
         self.camera_task = Some(tokio::spawn(async move {
             send_frames(control, source).await;
         }));
-        let control = self.control.clone();
-        let sender = self.engine.camera_sender();
-        self.camera_stats_task = Some(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            let mut previous = None;
-            loop {
-                tick.tick().await;
-                let Ok(stats) = sender.get_stats().await else {
-                    control.network_sending(false);
-                    continue;
-                };
-                let packets = stats
-                    .into_iter()
-                    .filter_map(|stat| match stat {
-                        teams_av::rtc::stats::RtcStats::OutboundRtp(stream) => {
-                            Some(stream.sent.packets_sent)
-                        }
-                        _ => None,
-                    })
-                    .sum::<u64>();
-                control.network_sending(previous.is_some_and(|old| packets > old));
-                previous = Some(packets);
-            }
-        }));
+        if let Some(sender) = self.engine.camera_sender() {
+            let control = self.control.clone();
+            self.camera_stats_task = Some(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                let mut previous = None;
+                loop {
+                    tick.tick().await;
+                    let Ok(stats) = sender.get_stats().await else {
+                        control.network_sending(false);
+                        continue;
+                    };
+                    let packets = stats
+                        .into_iter()
+                        .filter_map(|stat| match stat {
+                            teams_av::rtc::stats::RtcStats::OutboundRtp(stream) => {
+                                Some(stream.sent.packets_sent)
+                            }
+                            _ => None,
+                        })
+                        .sum::<u64>();
+                    control.network_sending(previous.is_some_and(|old| packets > old));
+                    previous = Some(packets);
+                }
+            }));
+        }
         Ok(())
     }
     pub fn share_mid(&self) -> Option<String> {
@@ -583,30 +653,33 @@ fn bgra_to_i420(pixels: &[u8], width: u32, height: u32, stride: u32) -> Option<I
     if stride < width.saturating_mul(4) || pixels.len() < (stride as usize).checked_mul(height as usize)? {
         return None;
     }
-    let mut buffer = I420Buffer::new(out_w, out_h);
-    let (sy, su, sv) = buffer.strides();
-    let (y_plane, u_plane, v_plane) = buffer.data_mut();
-    for row in (0..out_h as usize).step_by(2) {
-        for col in (0..out_w as usize).step_by(2) {
-            let mut u = 0i32;
-            let mut v = 0i32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let src_row = (row + dy) * height as usize / out_h as usize;
-                    let src_col = (col + dx) * width as usize / out_w as usize;
-                    let i = src_row * stride as usize + src_col * 4;
-                    let (b, g, r) = (i32::from(pixels[i]), i32::from(pixels[i + 1]), i32::from(pixels[i + 2]));
-                    y_plane[(row + dy) * sy as usize + col + dx] =
-                        (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
-                    u += ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                    v += ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                }
-            }
-            u_plane[(row / 2) * su as usize + col / 2] = (u / 4).clamp(0, 255) as u8;
-            v_plane[(row / 2) * sv as usize + col / 2] = (v / 4).clamp(0, 255) as u8;
-        }
+    let (src_w, src_h) = (width & !1, height & !1);
+    if src_w < 2 || src_h < 2 {
+        return None;
     }
-    Some(buffer)
+    // libyuv's ARGB is [B, G, R, A] in little-endian memory, matching PipeWire BGRA/BGRx.
+    // Using libyuv SIMD + NV12Buffer::scale (kFilterBox) preserves thin text strokes on
+    // >1920px monitors and avoids scalar point-sampling blur/aliasing.
+    let mut nv12 = teams_av::rtc::video_frame::NV12Buffer::new(src_w, src_h);
+    let (sy, suv) = nv12.strides();
+    let (y_plane, uv_plane) = nv12.data_mut();
+    teams_av::rtc::native::yuv_helper::argb_to_nv12(
+        pixels,
+        stride,
+        y_plane,
+        sy,
+        uv_plane,
+        suv,
+        src_w as i32,
+        src_h as i32,
+    );
+    let scaled = if (src_w, src_h) != (out_w, out_h) {
+        nv12.scale(out_w as i32, out_h as i32)
+    } else {
+        nv12
+    };
+    use teams_av::rtc::video_frame::native::VideoFrameBufferExt as _;
+    Some(scaled.to_i420())
 }
 
 fn fit_even(width: u32, height: u32) -> Option<(u32, u32)> {
@@ -706,6 +779,23 @@ mod tests {
         let bgra = [0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255];
         let screen = bgra_to_i420(&bgra, 2, 2, 8).unwrap();
         assert_eq!((screen.width(), screen.height()), (2, 2));
+        let (sy, su, sv) = screen.data();
+        assert!(sy[0] > 60 && sy[0] < 100 && su[0] < 128 && sv[0] > 128);
+        // Box-filtered downscaling of a 3840x2160 monitor to 1920x1080 must preserve
+        // alternating 1px vertical white strokes instead of dropping them via nearest-neighbor.
+        let mut stripe = vec![0u8; 3840 * 4 * 4];
+        for row in 0..4 {
+            for col in 0..3840 {
+                let val = if col % 2 == 1 { 255u8 } else { 0u8 };
+                let idx = row * 3840 * 4 + col * 4;
+                stripe[idx..idx + 4].copy_from_slice(&[val, val, val, 255]);
+            }
+        }
+        let scaled = bgra_to_i420(&stripe, 3840, 4, 3840 * 4).unwrap();
+        assert_eq!((scaled.width(), scaled.height()), (1920, 2));
+        let avg_luma: u64 = scaled.data().0.iter().map(|&p| u64::from(p)).sum::<u64>()
+            / scaled.data().0.len() as u64;
+        assert!(avg_luma > 90 && avg_luma < 170, "expected mid-grey box average, got {avg_luma}");
         let rgba = [
             255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
         ];

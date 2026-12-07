@@ -1513,7 +1513,17 @@ fn message_from_native_with_authors(
 }
 
 fn native_error(error: impl std::fmt::Display) -> String {
-    format!("Teams: {error}")
+    let text = error.to_string();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("teams-cli login")
+        || lower.contains("skype token expired")
+        || lower.contains("graph token expired")
+        || lower.contains("aad token expired")
+        || lower.contains("401 unauthorized")
+    {
+        return crate::i18n::tr("The Teams session expired.").into();
+    }
+    format!("Teams: {text}")
 }
 
 pub fn load_chats(session: TeamsSession) -> Result<LoadedChats, String> {
@@ -1841,7 +1851,7 @@ fn load_chat_page_with_updates(
     before: Option<&str>,
     message_updates: &[String],
 ) -> Result<(TeamsSession, MessagePage), String> {
-    let client = session.native_client()?;
+    let client = session.native_teams_client()?;
     if let Some(before) = before {
         validate_history_link(before, &client.chat_service_url(), chat_id)?;
     }
@@ -3688,4 +3698,14 @@ mod avatar_group_transport_tests {
         assert!(rejected.is_err());
     }
 
+    #[test]
+    fn native_error_sanitizes_cli_token_expired_messages() {
+        let formatted = native_error("Skype token expired. Run 'teams-cli login'.");
+        assert!(!formatted.contains("teams-cli"));
+        assert_eq!(formatted, crate::i18n::tr("The Teams session expired."));
+        assert_eq!(
+            native_error("HTTP 403 for https://example.test"),
+            "Teams: HTTP 403 for https://example.test"
+        );
+    }
 }

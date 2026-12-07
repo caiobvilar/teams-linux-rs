@@ -1482,16 +1482,39 @@ fn is_public_gif_url(url: &url::Url) -> bool {
         && url.path().to_ascii_lowercase().ends_with(".gif")
 }
 
+fn build_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_idle_age(Duration::from_secs(20))
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_send_request(Some(Duration::from_secs(25)))
+        .timeout_recv_response(Some(Duration::from_secs(25)))
+        .timeout_global(Some(Duration::from_secs(45)))
+        .build()
+        .new_agent()
+}
+
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build()
-            .new_agent()
-    })
+    AGENT.get_or_init(build_agent)
+}
+
+fn send_with_fresh_retry<F>(
+    mut request: F,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>
+where
+    F: FnMut(&ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+{
+    match request(agent()) {
+        Ok(response) => Ok(response),
+        Err(_) => {
+            // Stale keep-alive sockets after idle/NAT/suspend fail on non-GET requests.
+            // Retry once on a brand-new connection before reporting an error.
+            let fresh = build_agent();
+            request(&fresh)
+        }
+    }
 }
 
 fn escape(value: &str) -> String {
@@ -1644,13 +1667,17 @@ fn upload(base: &str, token: &str, chat_id: &str, picture: &mut StagedImage) -> 
     if picture.remote.is_none() {
         let permissions = json!({chat_id:["read"]});
         let body = json!({"type":"pish/image", "permissions":permissions, "sharingMode":"Inline", "filename":"Captura.png"});
-        let mut response = agent()
-            .post(format!("{base}/v1/objects/"))
-            .header("Authorization", &format!("skype_token {token}"))
-            .header("x-ms-client-version", "1415/1.0.0.2018090100")
-            .header("x-ams-post-sharing-mode", "Inline")
-            .send_json(&body)
-            .map_err(|_| "Não foi possível criar o anexo no serviço de mídia.".to_owned())?;
+        let create_url = format!("{base}/v1/objects/");
+        let auth_header = format!("skype_token {token}");
+        let mut response = send_with_fresh_retry(|client| {
+            client
+                .post(&create_url)
+                .header("Authorization", &auth_header)
+                .header("x-ms-client-version", "1415/1.0.0.2018090100")
+                .header("x-ams-post-sharing-mode", "Inline")
+                .send_json(&body)
+        })
+        .map_err(|_| "Não foi possível criar o anexo no serviço de mídia.".to_owned())?;
         if !response.status().is_success() {
             return Err(format!(
                 "O serviço de mídia recusou o anexo (HTTP {}).",
@@ -1682,15 +1709,19 @@ fn upload(base: &str, token: &str, chat_id: &str, picture: &mut StagedImage) -> 
     }
     if !picture.uploaded {
         let id = &picture.remote.as_ref().expect("media reserved above").id;
-        let response = agent()
-            .put(format!("{base}/v1/objects/{id}/content/imgpsh"))
-            .header("Authorization", &format!("skype_token {token}"))
-            .header("x-ms-client-version", "1415/1.0.0.2018090100")
-            .header("Content-Type", "application/octet-stream")
-            .send(picture.png.as_slice())
-            .map_err(|_| {
-                "O upload não terminou. A imagem foi mantida para tentar novamente.".to_owned()
-            })?;
+        let upload_url = format!("{base}/v1/objects/{id}/content/imgpsh");
+        let auth_header = format!("skype_token {token}");
+        let response = send_with_fresh_retry(|client| {
+            client
+                .put(&upload_url)
+                .header("Authorization", &auth_header)
+                .header("x-ms-client-version", "1415/1.0.0.2018090100")
+                .header("Content-Type", "application/octet-stream")
+                .send(picture.png.as_slice())
+        })
+        .map_err(|_| {
+            "O upload não terminou. A imagem foi mantida para tentar novamente.".to_owned()
+        })?;
         if !response.status().is_success() {
             return Err(format!(
                 "O upload da imagem falhou (HTTP {}).",
@@ -2874,5 +2905,33 @@ mod tests {
         upload(&root, "image-fixture", "19:fixture", &mut picture).unwrap();
         assert_eq!(picture.png.as_slice(), original.as_slice());
         assert_eq!((picture.width, picture.height), (1280, 720));
+    }
+
+    #[test]
+    fn upload_retries_once_on_fresh_connection_after_transport_drop() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/objects/", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            request
+                .respond(tiny_http::Response::from_string("{\"id\":\"0-retry-ok\"}").with_status_code(201))
+                .unwrap();
+        });
+        let mut attempts = 0usize;
+        let response = send_with_fresh_retry(|client| {
+            attempts += 1;
+            if attempts == 1 {
+                // Simulate a dead pooled socket on the first attempt.
+                return Err(ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "stale keep-alive socket",
+                )));
+            }
+            client.post(&url).send_json(&json!({"type": "pish/image"}))
+        })
+        .expect("fresh retry should succeed");
+        assert_eq!(attempts, 2);
+        assert_eq!(response.status().as_u16(), 201);
+        worker.join().unwrap();
     }
 }

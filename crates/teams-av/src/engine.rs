@@ -6,7 +6,9 @@ use crate::{
 };
 use libwebrtc::{
     audio_source::native::NativeAudioSource,
-    peer_connection_factory::native::PeerConnectionFactoryExt, prelude::*,
+    peer_connection_factory::native::PeerConnectionFactoryExt,
+    prelude::*,
+    rtp_parameters::{DegradationPreference, Priority},
     video_source::native::NativeVideoSource,
 };
 use rand::Rng;
@@ -14,6 +16,8 @@ use tokio::sync::mpsc;
 
 const RECEIVE_SLOTS: usize = 9;
 const MAX_SDP_BYTES: usize = 256 * 1024;
+const DEFAULT_SHARE_MAX_BITRATE: u64 = 3_000_000;
+const MIN_SHARE_BITRATE: u64 = 1_200_000;
 
 /// Camera slots after our own line, plus the presentation slot when it has a stream id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -82,13 +86,16 @@ impl Negotiator {
             .await
             .map_err(|_| Error::Engine)?;
         let mut browser_answer = answer.to_string();
-        // Share slots stay receive-only. Promoting an x-multi-stream line to
-        // sendrecv is the 301000 rejection; a local share would name its mid here.
-        for mid in remote.plan().screen_share_mids {
-            if keep_share == Some(mid.as_str()) {
+        // Folded x-multi-stream lines must stay receive-only (Teams rejects
+        // sendrecv on x-multi-stream with 301000). A non-folded local share
+        // line named by `keep_share` stays sendrecv so later screen sharing can
+        // transmit immediately via UpdateMediaDescriptions without renegotiation.
+        let plan = remote.plan();
+        for mid in &plan.screen_share_mids {
+            if !is_folded_mid(&plan, mid) && keep_share == Some(mid.as_str()) {
                 continue;
             }
-            browser_answer = sdp::stop_sending_on(&browser_answer, &mid);
+            browser_answer = sdp::stop_sending_on(&browser_answer, mid);
         }
         let local = SessionDescription::parse(&browser_answer, SdpType::Answer)
             .map_err(|_| Error::Engine)?;
@@ -106,13 +113,13 @@ pub struct Engine {
     peer: OwnedPeer,
     /// Kept alive so the meeting offer retains its data m-line.
     #[allow(dead_code)]
-    data_channel: DataChannel,
+    data_channel: Option<DataChannel>,
     audio_source: NativeAudioSource,
     microphone_gate: crate::pcm::MicrophoneGate,
-    camera: RtpTransceiver,
+    camera: Option<RtpTransceiver>,
     camera_source: Option<NativeVideoSource>,
     camera_size: Option<(u32, u32)>,
-    share: RtpTransceiver,
+    share: Option<RtpTransceiver>,
     share_source: Option<NativeVideoSource>,
     share_size: Option<(u32, u32)>,
     send_filter: crate::send_control::RequestFilter,
@@ -120,6 +127,7 @@ pub struct Engine {
     offer: sdp::SignaledOffer,
     browser_offer: String,
     screen_mid: String,
+    remote_plan: Option<ReceivePlan>,
     incoming: Option<mpsc::Receiver<IncomingTrack>>,
     candidates: Option<mpsc::Receiver<IceCandidate>>,
     candidate_overflow: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -272,13 +280,13 @@ impl Engine {
         Ok(Self {
             factory,
             peer,
-            data_channel,
+            data_channel: Some(data_channel),
             audio_source,
             microphone_gate,
-            camera,
+            camera: Some(camera),
             camera_source: None,
             camera_size: None,
-            share,
+            share: Some(share),
             share_source: None,
             share_size: None,
             send_filter: Default::default(),
@@ -286,10 +294,238 @@ impl Engine {
             offer,
             browser_offer,
             screen_mid,
+            remote_plan: None,
             incoming: Some(incoming),
             candidates: Some(candidates),
             candidate_overflow,
         })
+    }
+
+    /// Answer an incoming Teams SDP offer (1:1 direct or mixer) as the callee.
+    ///
+    /// Sets the translated remote offer, attaches our microphone track, keeps
+    /// screen-share and gallery slots receive-only, and sets our local answer.
+    /// Returns `(Engine, signaled_teams_answer_sdp)`.
+    pub async fn prepare_answer(
+        ice_servers: Vec<IceServer>,
+        sample_rate: u32,
+        teams_offer: &str,
+        accept_video: bool,
+    ) -> Result<(Self, String)> {
+        if !matches!(sample_rate, 8_000 | 48_000) || teams_offer.len() > MAX_SDP_BYTES {
+            return Err(Error::Engine);
+        }
+        let remote = sdp::from_teams_offer(teams_offer)?;
+        let remote_plan_meta = remote.plan();
+        let factory = PeerConnectionFactory::default();
+        let mut config = RtcConfiguration::default();
+        if !ice_servers.is_empty() {
+            config.ice_transport_type = IceTransportsType::Relay;
+        }
+        config.ice_servers = ice_servers;
+        let peer = OwnedPeer(
+            factory
+                .create_peer_connection(config)
+                .map_err(|_| Error::Engine)?,
+        );
+        let (candidate_tx, candidates) = mpsc::channel(256);
+        let candidate_overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let overflow = candidate_overflow.clone();
+        peer.0.on_ice_candidate(Some(Box::new(move |candidate| {
+            if candidate_tx.try_send(candidate).is_err() {
+                overflow.store(true, std::sync::atomic::Ordering::Release);
+            }
+        })));
+        let (track_tx, incoming) = mpsc::channel(32);
+        peer.0.on_track(Some(Box::new(move |event| {
+            let _ = track_tx.try_send(IncomingTrack {
+                mid: event.transceiver.mid(),
+                track: event.track,
+            });
+        })));
+
+        let offer = SessionDescription::parse(&remote.browser_sdp, SdpType::Offer)
+            .map_err(|_| Error::Engine)?;
+        peer.0
+            .set_remote_description(offer)
+            .await
+            .map_err(|_| Error::Engine)?;
+
+        let audio_source = NativeAudioSource::new(AudioSourceOptions::default(), sample_rate, 1, 0);
+        let audio_track = factory.create_audio_track("microphone", audio_source.clone());
+        let microphone_gate =
+            crate::pcm::MicrophoneGate::new(audio_track.clone(), audio_source.clone());
+
+        let sending = h264(factory.get_rtp_sender_capabilities(MediaType::Video).codecs);
+        let receiving = h264(
+            factory
+                .get_rtp_receiver_capabilities(MediaType::Video)
+                .codecs,
+        );
+
+        let primary_camera_mid = remote
+            .lines
+            .iter()
+            .find(|line| line.role == sdp::LineRole::MainVideo)
+            .and_then(|line| line.browser_mids.first())
+            .cloned();
+        let primary_share_mid = remote
+            .lines
+            .iter()
+            .find(|line| line.role == sdp::LineRole::ScreenShare)
+            .and_then(|line| line.browser_mids.first())
+            .cloned();
+        let mut camera = None;
+        let mut share = None;
+        let mut audio_attached = false;
+
+        for transceiver in peer.0.transceivers() {
+            let mid = transceiver.mid();
+            match transceiver.receiver().track() {
+                Some(MediaStreamTrack::Audio(_)) if !audio_attached => {
+                    transceiver
+                        .sender()
+                        .set_track(Some(MediaStreamTrack::Audio(audio_track.clone())))
+                        .map_err(|_| Error::Engine)?;
+                    let _ = transceiver.set_direction(RtpTransceiverDirection::SendRecv);
+                    audio_attached = true;
+                }
+                Some(MediaStreamTrack::Video(_)) => {
+                    let is_share = mid
+                        .as_deref()
+                        .is_some_and(|m| remote_plan_meta.screen_share_mids.iter().any(|s| s == m));
+                    let is_folded = mid
+                        .as_deref()
+                        .is_some_and(|m| is_folded_mid(&remote_plan_meta, m));
+                    let is_primary_camera = mid.is_some() && mid == primary_camera_mid;
+                    let is_primary_share = mid.is_some() && mid == primary_share_mid;
+                    if is_primary_camera {
+                        if !sending.is_empty() {
+                            let _ = transceiver.set_codec_preferences(sending.clone());
+                        }
+                        let dir = if is_folded {
+                            RtpTransceiverDirection::RecvOnly
+                        } else {
+                            // Keep negotiated current_direction=SendRecv (no track attached
+                            // until the user enables camera) so turning camera on mid-call
+                            // sends frames immediately via UpdateMediaDescriptions.
+                            let _ = accept_video;
+                            RtpTransceiverDirection::SendRecv
+                        };
+                        let _ = transceiver.set_direction(dir);
+                        camera = Some(transceiver);
+                    } else if is_share || is_primary_share {
+                        if is_primary_share && !is_folded {
+                            if !sending.is_empty() {
+                                let _ = transceiver.set_codec_preferences(sending.clone());
+                            }
+                            // Non-folded presentation line stays SendRecv (with no track
+                            // until the user shares screen) so libwebrtc encodes H.264
+                            // immediately when start_share() attaches the screen track.
+                            let _ = transceiver.set_direction(RtpTransceiverDirection::SendRecv);
+                        } else {
+                            if !receiving.is_empty() {
+                                let _ = transceiver.set_codec_preferences(receiving.clone());
+                            }
+                            let _ = transceiver.set_direction(RtpTransceiverDirection::RecvOnly);
+                        }
+                        if is_primary_share {
+                            share = Some(transceiver);
+                        }
+                    } else {
+                        if !receiving.is_empty() {
+                            let _ = transceiver.set_codec_preferences(receiving.clone());
+                        }
+                        let _ = transceiver.set_direction(RtpTransceiverDirection::RecvOnly);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !audio_attached {
+            return Err(Error::Engine);
+        }
+
+        let answer = peer
+            .0
+            .create_answer(AnswerOptions::default())
+            .await
+            .map_err(|_| Error::Engine)?;
+        let mut browser_answer = answer.to_string();
+        for mid in &remote_plan_meta.screen_share_mids {
+            let keep_local_share =
+                !is_folded_mid(&remote_plan_meta, mid) && primary_share_mid.as_deref() == Some(mid.as_str());
+            if !keep_local_share {
+                browser_answer = sdp::stop_sending_on(&browser_answer, mid);
+            }
+        }
+        for line in &remote.lines {
+            if line.role == sdp::LineRole::MainVideo {
+                for mid in &line.browser_mids {
+                    let keep_local_camera =
+                        !is_folded_mid(&remote_plan_meta, mid) && primary_camera_mid.as_deref() == Some(mid.as_str());
+                    if !keep_local_camera {
+                        browser_answer = sdp::stop_sending_on(&browser_answer, mid);
+                    }
+                }
+            }
+        }
+        let local = SessionDescription::parse(&browser_answer, SdpType::Answer)
+            .map_err(|_| Error::Engine)?;
+        peer.0
+            .set_local_description(local)
+            .await
+            .map_err(|_| Error::Engine)?;
+
+        let mut numbers = || rand::thread_rng().gen_range(1..=u32::MAX - 100);
+        let signaled = sdp::to_teams_answer(&browser_answer, &remote, &mut numbers)?;
+        let signaled_sdp = signaled.sdp.clone();
+
+        let streams = sdp::stream_lines(teams_offer, &remote.lines).unwrap_or_default();
+        let slot = |line: &sdp::StreamLine| Some((line.browser_mid.clone(), line.source_stream_id?));
+        let main_videos: Vec<_> = streams
+            .iter()
+            .filter(|line| line.role == sdp::LineRole::MainVideo)
+            .collect();
+        let skip = usize::from(main_videos.len() > 1);
+        let receive_plan = ReceivePlan {
+            cameras: main_videos.into_iter().skip(skip).filter_map(slot).collect(),
+            screen: streams
+                .iter()
+                .find(|line| line.role == sdp::LineRole::ScreenShare)
+                .and_then(slot),
+        };
+        let screen_mid = primary_share_mid.unwrap_or_default();
+
+        Ok((
+            Self {
+                factory,
+                peer,
+                data_channel: None,
+                audio_source,
+                microphone_gate,
+                camera,
+                camera_source: None,
+                camera_size: None,
+                share,
+                share_source: None,
+                share_size: None,
+                send_filter: Default::default(),
+                send_limits: None,
+                offer: signaled,
+                browser_offer: browser_answer,
+                screen_mid,
+                remote_plan: Some(receive_plan),
+                incoming: Some(incoming),
+                candidates: Some(candidates),
+                candidate_overflow,
+            },
+            signaled_sdp,
+        ))
+    }
+
+    pub fn initial_receive_plan(&self) -> Option<ReceivePlan> {
+        self.remote_plan.clone()
     }
 
     pub fn signaled_offer(&self) -> &str {
@@ -301,11 +537,11 @@ impl Engine {
     }
 
     pub fn camera_mid(&self) -> Option<String> {
-        self.camera.mid()
+        self.camera.as_ref().and_then(RtpTransceiver::mid)
     }
 
     pub fn share_mid(&self) -> Option<String> {
-        self.share.mid()
+        self.share.as_ref().and_then(RtpTransceiver::mid)
     }
 
     pub fn sharing(&self) -> bool {
@@ -317,6 +553,9 @@ impl Engine {
         if !(2..=1920).contains(&width) || !(2..=1920).contains(&height) || width % 2 != 0 || height % 2 != 0 {
             return Err(Error::Engine);
         }
+        if self.share.is_none() {
+            return Err(Error::Engine);
+        }
         if self.share_size == Some((width, height)) && self.share_source.is_some() {
             return Ok(());
         }
@@ -325,21 +564,22 @@ impl Engine {
         // in screen-content mode and stalls at 0 fps on damage-driven Wayland frames.
         let source = NativeVideoSource::new(VideoResolution { width, height }, false);
         let track = self.factory.create_video_track("screen", source.clone());
-        self.share
+        let share = self.share.as_ref().ok_or(Error::Engine)?;
+        share
             .set_direction(RtpTransceiverDirection::SendRecv)
             .map_err(|_| Error::Engine)?;
-        self.share
+        share
             .sender()
             .set_track(Some(MediaStreamTrack::Video(track)))
             .map_err(|_| Error::Engine)?;
         self.share_source = Some(source);
         self.share_size = Some((width, height));
-        let _ = self.configure_share_sender(1.0, Some(15.0), Some(2_500_000));
+        let _ = self.configure_share_sender(1.0, Some(15.0), Some(DEFAULT_SHARE_MAX_BITRATE));
         Ok(())
     }
 
-    pub fn share_sender(&self) -> RtpSender {
-        self.share.sender()
+    pub fn share_sender(&self) -> Option<RtpSender> {
+        self.share.as_ref().map(RtpTransceiver::sender)
     }
 
     /// Briefly nudging scale triggers a fresh IDR keyframe in libwebrtc once
@@ -351,9 +591,9 @@ impl Engine {
         let _ = self.configure_share_sender(
             crate::send_control::KEYFRAME_NUDGE,
             Some(15.0),
-            Some(2_500_000),
+            Some(DEFAULT_SHARE_MAX_BITRATE),
         );
-        self.configure_share_sender(1.0, Some(15.0), Some(2_500_000))
+        self.configure_share_sender(1.0, Some(15.0), Some(DEFAULT_SHARE_MAX_BITRATE))
     }
 
     fn configure_share_sender(
@@ -362,10 +602,14 @@ impl Engine {
         max_framerate: Option<f64>,
         max_bitrate: Option<u64>,
     ) -> Result<()> {
-        let sender = self.share.sender();
+        let sender = self.share.as_ref().ok_or(Error::Engine)?.sender();
         let mut parameters = sender.parameters();
+        // Keep screen text crisp at native resolution: adapt framerate instead
+        // of letting libwebrtc's webcam-mode QualityScaler downscale to 360p.
+        parameters.set_degradation_preference(DegradationPreference::MaintainResolution);
         for encoding in &mut parameters.encodings {
             encoding.active = true;
+            encoding.priority = Priority::High;
             encoding.scale_resolution_down_by = Some(scale_down_by.clamp(1.0, 16.0));
             if let Some(fps) = max_framerate {
                 encoding.max_framerate = Some(fps.clamp(1.0, 60.0));
@@ -385,14 +629,16 @@ impl Engine {
     }
 
     pub fn stop_share(&mut self) -> Result<()> {
-        let _ = self.share.sender().set_track(None);
-        let _ = self.share.set_direction(RtpTransceiverDirection::RecvOnly);
+        if let Some(share) = &self.share {
+            let _ = share.sender().set_track(None);
+            let _ = share.set_direction(RtpTransceiverDirection::RecvOnly);
+        }
         self.share_source = None;
         self.share_size = None;
         Ok(())
     }
-    pub fn camera_sender(&self) -> RtpSender {
-        self.camera.sender()
+    pub fn camera_sender(&self) -> Option<RtpSender> {
+        self.camera.as_ref().map(RtpTransceiver::sender)
     }
     pub fn negotiator(&self) -> Negotiator {
         Negotiator(self.peer.0.clone())
@@ -504,6 +750,7 @@ impl Engine {
 
     pub fn start_camera(&mut self, width: u32, height: u32) -> Result<NativeVideoSource> {
         if self.camera_source.is_some()
+            || self.camera.is_none()
             || width == 0
             || height == 0
             || width > 4096
@@ -513,7 +760,9 @@ impl Engine {
         }
         let source = NativeVideoSource::new(VideoResolution { width, height }, false);
         let track = self.factory.create_video_track("camera", source.clone());
-        self.camera
+        let camera = self.camera.as_ref().ok_or(Error::Engine)?;
+        let _ = camera.set_direction(RtpTransceiverDirection::SendRecv);
+        camera
             .sender()
             .set_track(Some(MediaStreamTrack::Video(track)))
             .map_err(|_| Error::Engine)?;
@@ -549,7 +798,10 @@ impl Engine {
     }
 
     fn apply_share_limits(&self, limits: &[crate::send_control::SendLimit]) -> Result<()> {
-        let sender = self.share.sender();
+        let Some(share) = &self.share else {
+            return Ok(());
+        };
+        let sender = share.sender();
         let rids: Vec<String> = sender
             .parameters()
             .encodings
@@ -565,7 +817,8 @@ impl Engine {
         let bitrate = plan
             .limits
             .and_then(|limit| limit.max_bitrate)
-            .or(Some(2_500_000));
+            .map(|rate| rate.max(MIN_SHARE_BITRATE))
+            .or(Some(DEFAULT_SHARE_MAX_BITRATE));
         if plan.keyframe {
             let _ = self.configure_share_sender(scale * crate::send_control::KEYFRAME_NUDGE, fps, bitrate);
         }
@@ -576,7 +829,10 @@ impl Engine {
         let Some(limits) = &self.send_limits else {
             return Ok(());
         };
-        let sender = self.camera.sender();
+        let Some(camera) = &self.camera else {
+            return Ok(());
+        };
+        let sender = camera.sender();
         let rids: Vec<String> = sender
             .parameters()
             .encodings
@@ -610,12 +866,14 @@ impl Engine {
 
     /// Detach synchronously. A stale producer can no longer publish its frames.
     pub fn stop_camera(&mut self) -> Result<()> {
-        let sender = self.camera.sender();
-        // Fail closed even if detaching the sender is rejected.
-        if let Some(track) = sender.track() {
-            track.set_enabled(false);
+        if let Some(camera) = &self.camera {
+            let sender = camera.sender();
+            // Fail closed even if detaching the sender is rejected.
+            if let Some(track) = sender.track() {
+                track.set_enabled(false);
+            }
+            sender.set_track(None).map_err(|_| Error::Engine)?;
         }
-        sender.set_track(None).map_err(|_| Error::Engine)?;
         self.camera_source = None;
         self.camera_size = None;
         Ok(())
@@ -624,6 +882,12 @@ impl Engine {
     pub fn take_incoming(&mut self) -> Option<mpsc::Receiver<IncomingTrack>> {
         self.incoming.take()
     }
+}
+
+fn is_folded_mid(plan: &sdp::OfferPlan, mid: &str) -> bool {
+    plan.fold_groups
+        .iter()
+        .any(|group| group.iter().any(|member| member == mid))
 }
 
 fn h264(codecs: Vec<RtpCodecCapability>) -> Vec<RtpCodecCapability> {
@@ -687,11 +951,11 @@ mod tests {
     #[tokio::test]
     async fn detached_camera_reports_no_track() {
         let mut engine = Engine::prepare().await.unwrap();
-        assert!(engine.camera.sender().track().is_none());
+        assert!(engine.camera_sender().unwrap().track().is_none());
         let source = engine.start_camera(160, 120).unwrap();
-        assert!(engine.camera.sender().track().is_some());
+        assert!(engine.camera_sender().unwrap().track().is_some());
         engine.stop_camera().unwrap();
-        assert!(engine.camera.sender().track().is_none());
+        assert!(engine.camera_sender().unwrap().track().is_none());
         drop(source);
     }
 
@@ -910,7 +1174,7 @@ mod tests {
         timeout(Duration::from_secs(3), async {
             loop {
                 let audio = engine.audio_metrics().await.unwrap();
-                let video = engine.camera_sender().get_stats().await.unwrap().into_iter().any(|stat| {
+                let video = engine.camera_sender().unwrap().get_stats().await.unwrap().into_iter().any(|stat| {
                     matches!(stat, libwebrtc::stats::RtcStats::OutboundRtp(stream) if stream.sent.packets_sent > 0)
                 });
                 if audio.packets > 0 && video { break; }
@@ -1196,6 +1460,7 @@ mod tests {
         assert!(decoded_bright, "screen share frames were not decoded on remote peer");
         let sent_packets = engine
             .share_sender()
+            .unwrap()
             .get_stats()
             .await
             .unwrap()
@@ -1216,6 +1481,7 @@ mod tests {
         let signaled_range = share_line.value("x-ssrc-range").unwrap().to_owned();
         let outbound_ssrcs: Vec<u32> = engine
             .share_sender()
+            .unwrap()
             .get_stats()
             .await
             .unwrap()
@@ -1231,9 +1497,146 @@ mod tests {
             outbound_ssrcs.iter().any(|&ssrc| (range_lo..=range_hi).contains(&ssrc)),
             "screen share outbound SSRC {outbound_ssrcs:?} outside signaled x-ssrc-range {signaled_range}"
         );
+        assert_eq!(
+            engine.share_sender().unwrap().parameters().degradation_preference(),
+            Some(DegradationPreference::MaintainResolution),
+            "screen share sender must keep MaintainResolution to prevent 360p downscaling"
+        );
         engine.stop_share().unwrap();
         relay.abort();
         share_stream.close();
         receiver.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prepare_answer_answers_teams_offer_and_connects_loopback_audio() {
+        let mut caller = Engine::prepare_layout(Vec::new(), 48_000, 0).await.unwrap();
+        let mut caller_candidates = caller.take_candidates().unwrap();
+
+        let (mut callee, teams_answer) =
+            Engine::prepare_answer(Vec::new(), 48_000, caller.signaled_offer(), false)
+                .await
+                .unwrap();
+        let mut callee_candidates = callee.take_candidates().unwrap();
+
+        let parsed_answer = sdp::parse(&teams_answer).unwrap();
+        let audio = parsed_answer
+            .media
+            .iter()
+            .find(|line| line.kind == "audio")
+            .expect("audio line in answer");
+        assert_eq!(audio.direction(), Some("sendrecv"));
+        let main_video = parsed_answer
+            .media
+            .iter()
+            .find(|line| line.value("label") == Some("main-video"))
+            .expect("main-video line in answer");
+        assert_eq!(main_video.direction(), Some("sendrecv"));
+        let share_video = parsed_answer
+            .media
+            .iter()
+            .find(|line| line.value("label") == Some("applicationsharing-video"))
+            .expect("applicationsharing-video line in answer");
+        assert_eq!(share_video.direction(), Some("sendrecv"));
+
+        caller.apply_answer(&teams_answer).await.unwrap();
+
+        let caller_peer = caller.peer.0.clone();
+        let callee_peer = callee.peer.0.clone();
+        let relay = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(c) = caller_candidates.recv() => { let _ = callee_peer.add_ice_candidate(c).await; }
+                    Some(c) = callee_candidates.recv() => { let _ = caller_peer.add_ice_candidate(c).await; }
+                    else => break,
+                }
+            }
+        });
+
+        timeout(Duration::from_secs(10), async {
+            while caller.connection_state() != PeerConnectionState::Connected
+                || callee.connection_state() != PeerConnectionState::Connected
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("caller and callee both connect via Teams SDP offer/answer");
+
+        // Simulate Teams sending a mid-call renegotiation before the callee
+        // clicks Share Screen (passing keep_share = callee.share_mid()).
+        let renegotiated = callee
+            .negotiator()
+            .answer_keeping(caller.signaled_offer(), callee.share_mid().as_deref())
+            .await
+            .unwrap();
+        let parsed_reneg = sdp::parse(&renegotiated).unwrap();
+        assert_eq!(
+            parsed_reneg
+                .media
+                .iter()
+                .find(|line| line.value("label") == Some("applicationsharing-video"))
+                .and_then(|line| line.direction()),
+            Some("sendrecv"),
+            "non-folded share mid must stay sendrecv across renegotiations"
+        );
+
+        // Now start screen sharing on the callee and verify real outbound H.264
+        // RTP packets are transmitted immediately without another SDP exchange.
+        callee.start_share(320, 240).unwrap();
+        callee.nudge_share_keyframe().unwrap();
+        let mut tick = interval(Duration::from_millis(70));
+        let mut sent_packets = 0u64;
+        for step in 0..35u8 {
+            tick.tick().await;
+            let mut buffer = I420Buffer::new(320, 240);
+            let (y, u, v) = buffer.data_mut();
+            y.fill(140 + (step % 40));
+            u.fill(128);
+            v.fill(128);
+            let _ = callee.push_share(buffer);
+            sent_packets = callee
+                .share_sender()
+                .unwrap()
+                .get_stats()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|stat| match stat {
+                    libwebrtc::stats::RtcStats::OutboundRtp(stream) => Some(stream.sent.packets_sent),
+                    _ => None,
+                })
+                .sum::<u64>();
+            if sent_packets > 0 {
+                break;
+            }
+        }
+        assert!(
+            sent_packets > 0,
+            "callee must send real H.264 screen-share RTP packets after audio-only accept + renegotiation"
+        );
+        callee.stop_share().unwrap();
+
+        // Folded x-multi-stream share lines must still be answered recvonly (avoid 301000).
+        let folded_offer = caller.signaled_offer().replace(
+            "a=label:applicationsharing-video\r\n",
+            "a=label:applicationsharing-video\r\na=x-multi-stream:2 1 1 1\r\n",
+        );
+        let (_folded_callee, folded_answer) =
+            Engine::prepare_answer(Vec::new(), 48_000, &folded_offer, false)
+                .await
+                .unwrap();
+        let parsed_folded = sdp::parse(&folded_answer).unwrap();
+        assert_eq!(
+            parsed_folded
+                .media
+                .iter()
+                .find(|line| line.value("label") == Some("applicationsharing-video"))
+                .and_then(|line| line.direction()),
+            Some("recvonly"),
+            "folded x-multi-stream share line must answer recvonly"
+        );
+
+        relay.abort();
     }
 }
