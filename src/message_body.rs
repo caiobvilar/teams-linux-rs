@@ -374,6 +374,25 @@ pub struct AdaptiveInline {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptivePriority {
+    Highest,
+    High,
+    Medium,
+    Low,
+    Lowest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptiveImageKind {
+    Brand,
+    IssueBug,
+    IssueTask,
+    IssueStory,
+    IssueEpic,
+    Priority(AdaptivePriority),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdaptiveColumnWidth {
     Stretch,
     Auto,
@@ -386,6 +405,7 @@ pub struct AdaptiveColumn {
     pub width: AdaptiveColumnWidth,
     pub style: AdaptiveContainerStyle,
     pub bleed: bool,
+    pub align: CellAlignment,
     pub vertical_align: CellVerticalAlignment,
     pub items: Vec<AdaptiveNode>,
 }
@@ -412,10 +432,12 @@ pub enum AdaptiveNodeKind {
         facts: Vec<CardFact>,
     },
     ActionSet {
+        align: CellAlignment,
         actions: Vec<AdaptiveAction>,
     },
     ImageMark {
-        kind: CardMarkKind,
+        kind: AdaptiveImageKind,
+        size: Option<u16>,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2675,7 +2697,7 @@ fn parse_adaptive_node(
             }
         }
         "columnset" => {
-            let columns = object
+            let mut parsed_columns = object
                 .get("columns")
                 .and_then(serde_json::Value::as_array)
                 .into_iter()
@@ -2685,6 +2707,7 @@ fn parse_adaptive_node(
                     if column.get("isVisible").and_then(serde_json::Value::as_bool) == Some(false) {
                         return None;
                     }
+                    let explicit_width = parse_adaptive_column_width(column);
                     let items = column
                         .get("items")
                         .and_then(serde_json::Value::as_array)
@@ -2693,10 +2716,14 @@ fn parse_adaptive_node(
                         .take(32)
                         .filter_map(|item| parse_adaptive_node(item, depth + 1, budget))
                         .collect::<Vec<_>>();
-                    if items.is_empty() {
+                    if items.is_empty()
+                        && !matches!(
+                            explicit_width,
+                            Some(AdaptiveColumnWidth::Stretch | AdaptiveColumnWidth::Weight(_))
+                        )
+                    {
                         return None;
                     }
-                    let explicit_width = parse_adaptive_column_width(column);
                     let only_mark = items.len() == 1
                         && matches!(items[0].kind, AdaptiveNodeKind::ImageMark { .. });
                     let only_pipe = items.len() == 1
@@ -2710,21 +2737,70 @@ fn parse_adaptive_node(
                     } else {
                         AdaptiveColumnWidth::Stretch
                     });
-                    Some(AdaptiveColumn {
-                        width,
-                        style: parse_adaptive_container_style(column),
-                        bleed: column
-                            .get("bleed")
-                            .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false),
-                        vertical_align: parse_adaptive_vertical_alignment(column),
-                        items,
-                    })
+                    Some((
+                        explicit_width.is_some(),
+                        AdaptiveColumn {
+                            width,
+                            style: parse_adaptive_container_style(column),
+                            bleed: column
+                                .get("bleed")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            align: parse_adaptive_alignment(column),
+                            vertical_align: parse_adaptive_vertical_alignment(column),
+                            items,
+                        },
+                    ))
                 })
                 .collect::<Vec<_>>();
-            if columns.is_empty() {
+            if parsed_columns.is_empty()
+                || parsed_columns.iter().all(|(_, col)| col.items.is_empty())
+            {
                 return None;
             }
+            // If an ImageMark sits immediately left of a Jira priority TextBlock
+            // (e.g. "Medium", "High", "Low"), classify it as a Priority icon even
+            // when the image URL is an opaque proxy or contains "jira".
+            for i in 0..parsed_columns.len().saturating_sub(1) {
+                let next_priority = parsed_columns[i + 1].1.items.first().and_then(|node| {
+                    if let AdaptiveNodeKind::TextBlock(tb) = &node.kind {
+                        parse_adaptive_priority_from_label(&tb.text)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(level) = next_priority
+                    && parsed_columns[i].1.items.len() == 1
+                    && let AdaptiveNodeKind::ImageMark { kind, .. } = &mut parsed_columns[i].1.items[0].kind
+                {
+                    *kind = AdaptiveImageKind::Priority(level);
+                }
+            }
+            // In pipe-separated metadata rows (e.g. "= Medium | BACKLOG"), columns
+            // without an explicit width that hold compact text stay Auto so items pack
+            // naturally on the left instead of stretching "|" to the middle of the card.
+            let has_pipe = parsed_columns.iter().any(|(_, col)| {
+                col.items.len() == 1
+                    && matches!(
+                        &col.items[0].kind,
+                        AdaptiveNodeKind::TextBlock(tb)
+                            if matches!(tb.text.trim(), "|" | "│" | "¦")
+                    )
+            });
+            if has_pipe {
+                for (has_explicit, col) in &mut parsed_columns {
+                    if !*has_explicit
+                        && col.items.len() == 1
+                        && matches!(
+                            &col.items[0].kind,
+                            AdaptiveNodeKind::TextBlock(tb) if card_line_is_compact(&tb.text)
+                        )
+                    {
+                        col.width = AdaptiveColumnWidth::Auto;
+                    }
+                }
+            }
+            let columns = parsed_columns.into_iter().map(|(_, col)| col).collect();
             AdaptiveNodeKind::ColumnSet {
                 style: parse_adaptive_container_style(value),
                 bleed: value
@@ -2758,7 +2834,10 @@ fn parse_adaptive_node(
             if actions.is_empty() {
                 return None;
             }
-            AdaptiveNodeKind::ActionSet { actions }
+            AdaptiveNodeKind::ActionSet {
+                align: parse_adaptive_alignment(value),
+                actions,
+            }
         }
         "image" => {
             let hint = format!(
@@ -2767,7 +2846,8 @@ fn parse_adaptive_node(
                 card_string(value, &["url"]).unwrap_or("")
             );
             AdaptiveNodeKind::ImageMark {
-                kind: mark_kind(&hint),
+                kind: parse_adaptive_image_kind(&hint),
+                size: parse_adaptive_image_size(value),
             }
         }
         _ => return None,
@@ -2778,6 +2858,75 @@ fn parse_adaptive_node(
         separator,
         kind,
     })
+}
+
+fn parse_adaptive_priority_from_label(text: &str) -> Option<AdaptivePriority> {
+    let label = priority_label(text)?;
+    match label.to_ascii_lowercase().as_str() {
+        "highest" => Some(AdaptivePriority::Highest),
+        "high" => Some(AdaptivePriority::High),
+        "medium" => Some(AdaptivePriority::Medium),
+        "low" => Some(AdaptivePriority::Low),
+        "lowest" => Some(AdaptivePriority::Lowest),
+        _ => None,
+    }
+}
+
+fn parse_adaptive_image_kind(hint: &str) -> AdaptiveImageKind {
+    let hint = hint.to_ascii_lowercase();
+    if hint.contains("highest") || hint.contains("blocker") || hint.contains("critical") {
+        AdaptiveImageKind::Priority(AdaptivePriority::Highest)
+    } else if hint.contains("lowest") || hint.contains("trivial") {
+        AdaptiveImageKind::Priority(AdaptivePriority::Lowest)
+    } else if hint.contains("priorit") {
+        if hint.contains("high") || hint.contains("major") {
+            AdaptiveImageKind::Priority(AdaptivePriority::High)
+        } else if hint.contains("low") || hint.contains("minor") {
+            AdaptiveImageKind::Priority(AdaptivePriority::Low)
+        } else {
+            AdaptiveImageKind::Priority(AdaptivePriority::Medium)
+        }
+    } else if hint.contains("medium") {
+        AdaptiveImageKind::Priority(AdaptivePriority::Medium)
+    } else if hint.contains("bug") {
+        AdaptiveImageKind::IssueBug
+    } else if hint.contains("story") {
+        AdaptiveImageKind::IssueStory
+    } else if hint.contains("epic") {
+        AdaptiveImageKind::IssueEpic
+    } else if hint.contains("task") || hint.contains("subtask") {
+        AdaptiveImageKind::IssueTask
+    } else if hint.contains("issue") {
+        AdaptiveImageKind::IssueBug
+    } else if hint.contains("jira") {
+        AdaptiveImageKind::Brand
+    } else {
+        AdaptiveImageKind::IssueBug
+    }
+}
+
+fn parse_adaptive_image_size(value: &serde_json::Value) -> Option<u16> {
+    for key in ["width", "height"] {
+        if let Some(raw) = card_string(value, &[key]) {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if let Some(px) = trimmed.strip_suffix("px")
+                && let Ok(v) = px.trim().parse::<f32>()
+                && v.is_finite()
+                && v > 0.0
+            {
+                return Some(v.round().clamp(12.0, 44.0) as u16);
+            }
+        }
+    }
+    match card_string(value, &["size"])
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("small") => Some(20),
+        Some("medium") => Some(28),
+        Some("large") => Some(36),
+        _ => None,
+    }
 }
 
 fn parse_adaptive_card(value: &serde_json::Value) -> Option<AdaptiveCardTree> {
@@ -5963,7 +6112,7 @@ fn render_block(
             max_image_width.min(crate::images::INLINE_MAX_WIDTH),
         )
     } else if let Some(card) = &block.card {
-        render_card(card, prefs, theme, mine)
+        render_card(card, prefs, theme, mine, max_image_width)
     } else if let Some(table) = &block.table {
         render_table(table, prefs, theme, mine, media, max_image_width)
     } else {
@@ -6240,23 +6389,144 @@ fn is_status_pill(line: &str) -> bool {
 }
 
 fn card_mark_view(kind: CardMarkKind) -> Element<'static, AppMessage> {
-    let (label, color) = match kind {
-        CardMarkKind::Brand => ("J", 0x2684ff),
-        CardMarkKind::Issue => ("", 0xe2483d),
-    };
-    container(
-        text(label)
-            .size(11)
-            .font(typography::semibold())
-            .style(ui_text(Tone::OnPrimary)),
-    )
-    .padding(if label.is_empty() { [7, 7] } else { [2, 5] })
-    .style(move |_theme| container::Style {
-        background: Some(Background::Color(crate::appearance::rgb(color))),
-        border: Border::default().rounded(4.0),
-        ..Default::default()
-    })
-    .into()
+    match kind {
+        CardMarkKind::Brand => render_adaptive_image_mark(AdaptiveImageKind::Brand, Some(18), None),
+        CardMarkKind::Issue => render_adaptive_image_mark(AdaptiveImageKind::IssueBug, Some(24), None),
+    }
+}
+
+fn render_adaptive_image_mark(
+    kind: AdaptiveImageKind,
+    size_hint: Option<u16>,
+    col_px: Option<u16>,
+) -> Element<'static, AppMessage> {
+    use crate::appearance::rgb;
+    match kind {
+        AdaptiveImageKind::Brand => {
+            let side = f32::from(size_hint.unwrap_or(20).clamp(16, 28));
+            container(
+                text("J")
+                    .size((side * 0.62).round())
+                    .font(typography::semibold())
+                    .style(ui_text(Tone::OnPrimary)),
+            )
+            .width(side)
+            .height(side)
+            .center_x(side)
+            .center_y(side)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb(0x2684ff))),
+                border: Border::default().rounded(4.0),
+                ..Default::default()
+            })
+            .into()
+        }
+        AdaptiveImageKind::IssueBug => {
+            let side = f32::from(
+                size_hint
+                    .or_else(|| col_px.map(|px| px.clamp(24, 32)))
+                    .unwrap_or(28)
+                    .clamp(18, 36),
+            );
+            let dot = (side * 0.40).round().max(8.0);
+            let white_dot = container(space::horizontal())
+                .width(dot)
+                .height(dot)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(iced::Color::WHITE)),
+                    border: Border::default().rounded(dot * 0.5),
+                    ..Default::default()
+                });
+            container(white_dot)
+                .width(side)
+                .height(side)
+                .center_x(side)
+                .center_y(side)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgb(0xe2483d))),
+                    border: Border::default().rounded((side * 0.18).clamp(4.0, 6.0)),
+                    ..Default::default()
+                })
+                .into()
+        }
+        AdaptiveImageKind::IssueTask | AdaptiveImageKind::IssueStory | AdaptiveImageKind::IssueEpic => {
+            let side = f32::from(
+                size_hint
+                    .or_else(|| col_px.map(|px| px.clamp(24, 32)))
+                    .unwrap_or(28)
+                    .clamp(18, 36),
+            );
+            let (glyph, color) = match kind {
+                AdaptiveImageKind::IssueTask => ("✓", 0x4bade8),
+                AdaptiveImageKind::IssueStory => ("▪", 0x63ba3c),
+                _ => ("◆", 0x904ee2),
+            };
+            container(
+                text(glyph)
+                    .size((side * 0.56).round())
+                    .font(typography::semibold())
+                    .style(ui_text(Tone::OnPrimary)),
+            )
+            .width(side)
+            .height(side)
+            .center_x(side)
+            .center_y(side)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb(color))),
+                border: Border::default().rounded((side * 0.18).clamp(4.0, 6.0)),
+                ..Default::default()
+            })
+            .into()
+        }
+        AdaptiveImageKind::Priority(level) => match level {
+            AdaptivePriority::Medium => {
+                let bar = || {
+                    container(space::horizontal())
+                        .width(11.0)
+                        .height(2.0)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(rgb(0xe97f33))),
+                            border: Border::default().rounded(1.0),
+                            ..Default::default()
+                        })
+                };
+                container(column![bar(), bar()].spacing(2.5))
+                    .width(14.0)
+                    .height(14.0)
+                    .center_x(14.0)
+                    .center_y(14.0)
+                    .into()
+            }
+            AdaptivePriority::Highest | AdaptivePriority::High => {
+                let glyph = if level == AdaptivePriority::Highest { "⬆" } else { "⌃" };
+                container(
+                    text(glyph)
+                        .size(13.0)
+                        .font(typography::semibold())
+                        .color(rgb(0xe2483d)),
+                )
+                .width(14.0)
+                .height(14.0)
+                .center_x(14.0)
+                .center_y(14.0)
+                .into()
+            }
+            AdaptivePriority::Low | AdaptivePriority::Lowest => {
+                let glyph = if level == AdaptivePriority::Lowest { "⬇" } else { "⌄" };
+                container(
+                    text(glyph)
+                        .size(13.0)
+                        .font(typography::semibold())
+                        .color(rgb(0x2684ff)),
+                )
+                .width(14.0)
+                .height(14.0)
+                .center_x(14.0)
+                .center_y(14.0)
+                .into()
+            }
+        },
+    }
 }
 
 fn column_row_starting_at(card: &CardFallback, index: usize) -> Option<&CardColumnRow> {
@@ -6569,12 +6839,36 @@ fn render_adaptive_action_button(
 fn render_adaptive_actions_row(
     actions: &[AdaptiveAction],
     theme: &Theme,
+    fill_width: bool,
+    align: CellAlignment,
+    split_trailing_icon: bool,
 ) -> Element<'static, AppMessage> {
     let mut bar = row![].spacing(8).align_y(iced::Alignment::Center);
-    for action in actions.iter().take(8) {
+    let actions: Vec<&AdaptiveAction> = actions.iter().take(8).collect();
+    if fill_width && matches!(align, CellAlignment::End | CellAlignment::Center) {
+        bar = bar.push(space::horizontal());
+    }
+    let split_last = fill_width
+        && split_trailing_icon
+        && align == CellAlignment::Start
+        && actions.len() >= 3
+        && actions.last().is_some_and(|last| {
+            last.icon || last.label.eq_ignore_ascii_case("notify")
+        });
+    for (index, action) in actions.iter().enumerate() {
+        if split_last && index + 1 == actions.len() {
+            bar = bar.push(space::horizontal());
+        }
         bar = bar.push(render_adaptive_action_button(action, theme));
     }
-    bar.width(Fill).into()
+    if fill_width && align == CellAlignment::Center {
+        bar = bar.push(space::horizontal());
+    }
+    if fill_width {
+        bar.width(Fill).into()
+    } else {
+        bar.into()
+    }
 }
 
 fn render_adaptive_nodes(
@@ -6585,9 +6879,15 @@ fn render_adaptive_nodes(
     surface: iced::Color,
     base_size: f32,
     top_level: bool,
+    fill_width: bool,
+    col_px: Option<u16>,
 ) -> Element<'static, AppMessage> {
     let dark = adaptive_is_dark(theme);
-    let mut stack = column![].width(Fill);
+    let mut stack = if fill_width {
+        column![].width(Fill)
+    } else {
+        column![]
+    };
     for (index, node) in nodes.iter().enumerate() {
         let is_bleed = top_level
             && match &node.kind {
@@ -6602,21 +6902,25 @@ fn render_adaptive_nodes(
             if node.separator {
                 let half = (gap * 0.6).max(6.0);
                 stack = stack.push(space::vertical().height(half));
-                let div = adaptive_divider(dark);
-                stack = stack.push(if top_level {
-                    container(div).width(Fill).padding([0, 16]).into()
-                } else {
-                    div
-                });
+                if fill_width {
+                    let div = adaptive_divider(dark);
+                    stack = stack.push(if top_level {
+                        container(div).width(Fill).padding([0, 16]).into()
+                    } else {
+                        div
+                    });
+                }
                 stack = stack.push(space::vertical().height(half));
             } else if gap > 0.0 {
                 stack = stack.push(space::vertical().height(gap));
             }
         } else if top_level && !is_bleed {
-            stack = stack.push(space::vertical().height(14.0));
+            stack = stack.push(space::vertical().height(12.0));
         }
 
-        let rendered = render_adaptive_node(node, prefs, theme, mine, surface, base_size, top_level);
+        let rendered = render_adaptive_node(
+            node, prefs, theme, mine, surface, base_size, top_level, fill_width, col_px,
+        );
         if top_level && !is_bleed {
             stack = stack.push(container(rendered).width(Fill).padding([0, 16]));
         } else {
@@ -6634,12 +6938,16 @@ fn render_adaptive_node(
     surface: iced::Color,
     base_size: f32,
     top_level: bool,
+    fill_width: bool,
+    col_px: Option<u16>,
 ) -> Element<'static, AppMessage> {
     let dark = adaptive_is_dark(theme);
     match &node.kind {
         AdaptiveNodeKind::TextBlock(tb) => {
             let size = adaptive_font_size_px(tb.size, base_size);
-            let color_hex = adaptive_text_color_hex(tb.color, tb.subtle, dark);
+            let is_pipe = matches!(tb.text.trim(), "|" | "│" | "¦");
+            let subtle = tb.subtle || (is_pipe && tb.color == AdaptiveTextColor::Default);
+            let color_hex = adaptive_text_color_hex(tb.color, subtle, dark);
             let bold = tb.weight == AdaptiveFontWeight::Bolder;
             let mut runs = card_markdown_runs(&tb.text);
             if runs.is_empty() {
@@ -6656,7 +6964,7 @@ fn render_adaptive_node(
                     run.style.color = Some(color_hex);
                 }
             }
-            let rendered = render_runs(
+            render_runs(
                 &runs,
                 size,
                 prefs,
@@ -6665,18 +6973,10 @@ fn render_adaptive_node(
                 false,
                 false,
                 Some(surface),
-                Some(tb.align),
+                fill_width.then_some(tb.align),
                 None,
                 0,
-            );
-            if is_status_pill(&tb.text) {
-                container(rendered)
-                    .padding([2, 8])
-                    .style(ui_surface(Tone::Hover, false, 10.0))
-                    .into()
-            } else {
-                rendered
-            }
+            )
         }
         AdaptiveNodeKind::RichTextBlock { align, inlines } => {
             let default_size = adaptive_font_size_px(AdaptiveFontSize::Default, base_size);
@@ -6709,7 +7009,7 @@ fn render_adaptive_node(
                 false,
                 false,
                 Some(surface),
-                Some(*align),
+                fill_width.then_some(*align),
                 None,
                 0,
             )
@@ -6722,15 +7022,27 @@ fn render_adaptive_node(
         } => {
             let styled = adaptive_container_colors(*style, dark);
             let inner_surface = styled.map(|(bg, _)| bg).unwrap_or(surface);
-            let inner = render_adaptive_nodes(items, prefs, theme, mine, inner_surface, base_size, false);
+            let inner = render_adaptive_nodes(
+                items,
+                prefs,
+                theme,
+                mine,
+                inner_surface,
+                base_size,
+                false,
+                fill_width,
+                col_px,
+            );
+            let mut boxed = container(inner).align_y(vertical_align.iced());
+            if fill_width {
+                boxed = boxed.width(Fill);
+            }
             if let Some((bg, border_color)) = styled {
                 let full_bleed = top_level && *bleed;
                 let pad = if full_bleed { [12, 16] } else { [10, 14] };
                 let radius = if full_bleed { 0.0 } else { 4.0 };
-                container(inner)
-                    .width(Fill)
+                boxed
                     .padding(pad)
-                    .align_y(vertical_align.iced())
                     .style(move |_| container::Style {
                         background: Some(Background::Color(bg)),
                         border: match border_color {
@@ -6741,10 +7053,7 @@ fn render_adaptive_node(
                     })
                     .into()
             } else {
-                container(inner)
-                    .width(Fill)
-                    .align_y(vertical_align.iced())
-                    .into()
+                boxed.into()
             }
         }
         AdaptiveNodeKind::ColumnSet {
@@ -6754,8 +7063,74 @@ fn render_adaptive_node(
         } => {
             let styled = adaptive_container_colors(*style, dark);
             let inner_surface = styled.map(|(bg, _)| bg).unwrap_or(surface);
-            let mut row_widget = row![].spacing(12).width(Fill);
-            for col in columns {
+            let compact_meta = columns.iter().any(|col| {
+                col.items.len() == 1
+                    && match &col.items[0].kind {
+                        AdaptiveNodeKind::ImageMark {
+                            kind: AdaptiveImageKind::Priority(_),
+                            ..
+                        } => true,
+                        AdaptiveNodeKind::TextBlock(tb) => {
+                            matches!(tb.text.trim(), "|" | "│" | "¦")
+                        }
+                        _ => false,
+                    }
+            });
+            let row_spacing = if compact_meta { 8 } else { 12 };
+            let any_stretch = columns.iter().any(|col| {
+                matches!(
+                    col.width,
+                    AdaptiveColumnWidth::Stretch | AdaptiveColumnWidth::Weight(_)
+                )
+            });
+            let row_fills = fill_width || any_stretch;
+            let mut row_widget = if row_fills {
+                row![].spacing(row_spacing).width(Fill)
+            } else {
+                row![].spacing(row_spacing)
+            };
+            if compact_meta
+                || columns.iter().all(|col| {
+                    col.items.len() == 1
+                        && matches!(col.items[0].kind, AdaptiveNodeKind::ActionSet { .. })
+                })
+            {
+                row_widget = row_widget.align_y(iced::Alignment::Center);
+            }
+            let push_right_last = row_fills
+                && !any_stretch
+                && columns.len() >= 2
+                && columns.last().is_some_and(|last| {
+                    last.align == CellAlignment::End
+                        || last.items.iter().any(|item| {
+                            matches!(
+                                &item.kind,
+                                AdaptiveNodeKind::ActionSet {
+                                    align: CellAlignment::End,
+                                    ..
+                                }
+                            )
+                        })
+                });
+            for (index, col) in columns.iter().enumerate() {
+                if push_right_last && index + 1 == columns.len() {
+                    row_widget = row_widget.push(space::horizontal());
+                }
+                let col_width = match col.width {
+                    AdaptiveColumnWidth::Stretch => iced::Length::FillPortion(1),
+                    AdaptiveColumnWidth::Weight(w) => iced::Length::FillPortion(w.max(1)),
+                    AdaptiveColumnWidth::Auto => iced::Length::Shrink,
+                    AdaptiveColumnWidth::Pixels(px) => iced::Length::Fixed(f32::from(px)),
+                };
+                if col.items.is_empty() {
+                    row_widget = row_widget.push(container(space::horizontal()).width(col_width));
+                    continue;
+                }
+                let col_fill = !matches!(col.width, AdaptiveColumnWidth::Auto);
+                let col_fixed_px = match col.width {
+                    AdaptiveColumnWidth::Pixels(px) => Some(px),
+                    _ => None,
+                };
                 let col_styled = adaptive_container_colors(col.style, dark);
                 let col_surface = col_styled.map(|(bg, _)| bg).unwrap_or(inner_surface);
                 let col_body = render_adaptive_nodes(
@@ -6766,16 +7141,15 @@ fn render_adaptive_node(
                     col_surface,
                     base_size,
                     false,
+                    col_fill,
+                    col_fixed_px,
                 );
-                let col_width = match col.width {
-                    AdaptiveColumnWidth::Stretch => iced::Length::FillPortion(1),
-                    AdaptiveColumnWidth::Weight(w) => iced::Length::FillPortion(w.max(1)),
-                    AdaptiveColumnWidth::Auto => iced::Length::Shrink,
-                    AdaptiveColumnWidth::Pixels(px) => iced::Length::Fixed(f32::from(px)),
-                };
                 let mut cell = container(col_body)
                     .width(col_width)
                     .align_y(col.vertical_align.iced());
+                if col_fill && col.align != CellAlignment::Start {
+                    cell = cell.align_x(col.align.iced());
+                }
                 if let Some((bg, border_color)) = col_styled {
                     cell = cell.padding([8, 10]).style(move |_| container::Style {
                         background: Some(Background::Color(bg)),
@@ -6792,9 +7166,11 @@ fn render_adaptive_node(
                 let full_bleed = top_level && *bleed;
                 let pad = if full_bleed { [12, 16] } else { [10, 14] };
                 let radius = if full_bleed { 0.0 } else { 4.0 };
-                container(row_widget)
-                    .width(Fill)
-                    .padding(pad)
+                let mut boxed = container(row_widget).padding(pad);
+                if fill_width {
+                    boxed = boxed.width(Fill);
+                }
+                boxed
                     .style(move |_| container::Style {
                         background: Some(Background::Color(bg)),
                         border: match border_color {
@@ -6811,7 +7187,11 @@ fn render_adaptive_node(
         AdaptiveNodeKind::FactSet { facts } => {
             let fact_size = adaptive_font_size_px(AdaptiveFontSize::Default, base_size) - 0.5;
             let text_hex = adaptive_text_color_hex(AdaptiveTextColor::Default, false, dark);
-            let mut list = column![].spacing(8).width(Fill);
+            let mut list = if fill_width {
+                column![].spacing(8).width(Fill)
+            } else {
+                column![].spacing(8)
+            };
             for fact in facts {
                 let mut title_runs = card_markdown_runs(&fact.title);
                 if title_runs.is_empty() {
@@ -6864,21 +7244,45 @@ fn render_adaptive_node(
                     None,
                     0,
                 );
-                list = list.push(
+                let fact_row = if fill_width {
                     row![
                         container(title_el).width(iced::Length::FillPortion(36)),
                         container(value_el).width(iced::Length::FillPortion(64)),
                     ]
                     .spacing(12)
                     .align_y(iced::Alignment::Start)
-                    .width(Fill),
-                );
+                    .width(Fill)
+                } else {
+                    row![title_el, value_el]
+                        .spacing(12)
+                        .align_y(iced::Alignment::Start)
+                };
+                list = list.push(fact_row);
             }
             list.into()
         }
-        AdaptiveNodeKind::ActionSet { actions } => render_adaptive_actions_row(actions, theme),
-        AdaptiveNodeKind::ImageMark { kind } => card_mark_view(*kind),
+        AdaptiveNodeKind::ActionSet { align, actions } => {
+            render_adaptive_actions_row(actions, theme, fill_width, *align, false)
+        }
+        AdaptiveNodeKind::ImageMark { kind, size } => {
+            render_adaptive_image_mark(*kind, *size, col_px)
+        }
     }
+}
+
+fn adaptive_tree_has_jira_brand(nodes: &[AdaptiveNode]) -> bool {
+    nodes.iter().any(|node| match &node.kind {
+        AdaptiveNodeKind::ImageMark {
+            kind: AdaptiveImageKind::Brand,
+            ..
+        } => true,
+        AdaptiveNodeKind::TextBlock(tb) => card_line_visible(&tb.text).eq_ignore_ascii_case("jira"),
+        AdaptiveNodeKind::Container { items, .. } => adaptive_tree_has_jira_brand(items),
+        AdaptiveNodeKind::ColumnSet { columns, .. } => {
+            columns.iter().any(|col| adaptive_tree_has_jira_brand(&col.items))
+        }
+        _ => false,
+    })
 }
 
 fn render_adaptive_card(
@@ -6887,10 +7291,48 @@ fn render_adaptive_card(
     prefs: &Preferences,
     theme: &Theme,
     mine: bool,
+    max_width: f32,
 ) -> Element<'static, AppMessage> {
     let base_size = f32::from(prefs.message_size);
+    let dark = adaptive_is_dark(theme);
     let surface = tone(theme, if mine { Tone::Outgoing } else { Tone::Card });
     let mut stack = column![].width(Fill);
+    if !adaptive_tree_has_jira_brand(&tree.body)
+        && card.lines.iter().any(|line| line.contains("atlassian.net"))
+    {
+        let pill_bg = if dark {
+            crate::appearance::rgb(0x383838)
+        } else {
+            crate::appearance::rgb(0xf0f0f0)
+        };
+        let header_pill = container(
+            row![
+                render_adaptive_image_mark(AdaptiveImageKind::Brand, Some(18), None),
+                text("Jira")
+                    .size(13.0)
+                    .font(typography::semibold())
+                    .style(ui_text(Tone::Text)),
+            ]
+            .spacing(7)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([4, 10])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(pill_bg)),
+            border: Border::default().rounded(6.0),
+            ..Default::default()
+        });
+        stack = stack.push(
+            container(header_pill)
+                .width(Fill)
+                .padding(iced::Padding {
+                    top: 12.0,
+                    left: 16.0,
+                    right: 16.0,
+                    bottom: 0.0,
+                }),
+        );
+    }
     if let Some(title) = &card.title {
         let first_text = tree.body.first().and_then(|node| match &node.kind {
             AdaptiveNodeKind::TextBlock(tb) => Some(tb.text.as_str()),
@@ -6916,19 +7358,25 @@ fn render_adaptive_card(
     }
     if !tree.body.is_empty() {
         stack = stack.push(render_adaptive_nodes(
-            &tree.body, prefs, theme, mine, surface, base_size, true,
+            &tree.body, prefs, theme, mine, surface, base_size, true, true, None,
         ));
     }
     if !tree.actions.is_empty() {
         stack = stack.push(
-            container(render_adaptive_actions_row(&tree.actions, theme))
-                .width(Fill)
-                .padding(iced::Padding {
-                    top: 12.0,
-                    left: 16.0,
-                    right: 16.0,
-                    bottom: 0.0,
-                }),
+            container(render_adaptive_actions_row(
+                &tree.actions,
+                theme,
+                true,
+                CellAlignment::Start,
+                true,
+            ))
+            .width(Fill)
+            .padding(iced::Padding {
+                top: 12.0,
+                left: 16.0,
+                right: 16.0,
+                bottom: 0.0,
+            }),
         );
     }
     let last_bleed = tree.actions.is_empty()
@@ -6942,9 +7390,11 @@ fn render_adaptive_card(
     if !last_bleed {
         stack = stack.push(space::vertical().height(14.0));
     }
+    let card_width = text_card_width(card)
+        .map_or(max_width, |cap| max_width.min(cap))
+        .max(160.0);
     container(stack)
-        .width(Fill)
-        .max_width(text_card_width(card).unwrap_or(f32::INFINITY))
+        .width(iced::Length::Fixed(card_width))
         .clip(true)
         .style(move |theme: &Theme| {
             let role = if mine { Tone::Outgoing } else { Tone::Card };
@@ -6965,9 +7415,10 @@ fn render_card(
     prefs: &Preferences,
     theme: &Theme,
     mine: bool,
+    max_width: f32,
 ) -> Element<'static, AppMessage> {
     if let Some(tree) = &card.adaptive {
-        return render_adaptive_card(card, tree, prefs, theme, mine);
+        return render_adaptive_card(card, tree, prefs, theme, mine, max_width);
     }
     let adaptive = card.kind == "Cartão adaptável";
     let mut content = column![].spacing(10);
@@ -7090,9 +7541,11 @@ fn render_card(
         }
         content = content.push(bar.width(Fill));
     }
+    let card_width = text_card_width(card)
+        .map_or(max_width, |cap| max_width.min(cap))
+        .max(160.0);
     container(content)
-        .width(Fill)
-        .max_width(text_card_width(card).unwrap_or(f32::INFINITY))
+        .width(iced::Length::Fixed(card_width))
         .padding(12)
         .style(move |theme: &Theme| {
             let role = if mine { Tone::Outgoing } else { Tone::Card };

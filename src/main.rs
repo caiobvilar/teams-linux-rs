@@ -7232,8 +7232,7 @@ impl TeamsApp {
             let text_card_width = message.rich.as_deref().and_then(message_body::Document::standalone_text_card_width);
             let bubble_width = message_body::bubble_width(width, message.is_mine, compact);
             let text_with_file = !message.files.is_empty() && !message.body.trim().is_empty();
-            let expand_bubble = !message.is_deleted
-                && (text_with_file || message.rich.as_deref().is_some_and(message_body::Document::combines_text_and_card));
+            let expand_bubble = !message.is_deleted && text_with_file;
             let mut bubble = container(if expand_bubble { body.width(Fill) } else { body })
                 .padding(if text_card_width.is_some() { [0, 0] } else { [10, 14] })
                 .max_width(text_card_width.unwrap_or(bubble_width).min(bubble_width))

@@ -963,3 +963,284 @@ fn holding_backspace_across_line_break_continues_deleting_to_empty() {
     send_key(&mut state, &mut tree, Key::Character("x".into()), Code::KeyX, Some("x"), false);
     assert_eq!(state.draft, "x");
 }
+
+#[test]
+fn jira_adaptive_card_preserves_metadata_columns_icons_and_right_notify_action() {
+    let payload = serde_json::json!({
+        "type": "AdaptiveCard",
+        "version": "1.2",
+        "body": [
+            {
+                "type": "ColumnSet",
+                "columns": [
+                    {
+                        "type": "Column",
+                        "width": "36px",
+                        "verticalContentAlignment": "Center",
+                        "items": [
+                            {"type": "Image", "url": "https://example.atlassian.net/images/icons/issuetypes/bug.png", "altText": "Bug"}
+                        ]
+                    },
+                    {
+                        "type": "Column",
+                        "width": "stretch",
+                        "items": [
+                            {"type": "TextBlock", "text": "[DEMO-101: [App] Exemplo de tarefa fictícia com título longo para validar quebra de linha](https://example.atlassian.net/browse/DEMO-101)", "wrap": true},
+                            {"type": "TextBlock", "text": "Unassigned", "isSubtle": true, "spacing": "None"}
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "ColumnSet",
+                "columns": [
+                    {
+                        "type": "Column",
+                        "width": "18px",
+                        "verticalContentAlignment": "Center",
+                        "items": [
+                            {"type": "Image", "url": "https://jira-teams.example/icons/priority.png", "altText": "Priority"}
+                        ]
+                    },
+                    {
+                        "type": "Column",
+                        "items": [
+                            {"type": "TextBlock", "text": "**Medium**"}
+                        ]
+                    },
+                    {
+                        "type": "Column",
+                        "items": [
+                            {"type": "TextBlock", "text": "|"}
+                        ]
+                    },
+                    {
+                        "type": "Column",
+                        "items": [
+                            {"type": "TextBlock", "text": "**BACKLOG**"}
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "ColumnSet",
+                "columns": [
+                    {
+                        "type": "Column",
+                        "width": "auto",
+                        "items": [
+                            {
+                                "type": "ActionSet",
+                                "actions": [
+                                    {"type": "Action.Submit", "title": "Comment", "style": "positive"},
+                                    {"type": "Action.Submit", "title": "Edit"}
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "type": "Column",
+                        "width": "stretch",
+                        "items": [
+                            {
+                                "type": "ActionSet",
+                                "horizontalAlignment": "Right",
+                                "actions": [
+                                    {"type": "Action.Submit", "title": "Notify", "iconUrl": "https://example.com/bell.png"}
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let html = format!(
+        r#"<p><a href="https://example.atlassian.net/browse/DEMO-101">https://example.atlassian.net/browse/DEMO-101</a> - Atualização de exemplo</p><attachment contenttype="application/vnd.microsoft.card.adaptive">{payload}</attachment>"#
+    );
+    let doc = message_body::Document::from_html(&html).unwrap();
+
+    // 1. Render just the card at 540px and inspect layout height + pixels.
+    let prefs = preferences::Preferences {
+        appearance: preferences::Appearance::Dark,
+        message_size: 14,
+        ..preferences::Preferences::default()
+    };
+    let theme = teams_theme(prefs.appearance);
+    let media = images::MediaCache::default();
+    let mut element: Element<'_, AppMessage> = container(message_body::view_with_media(
+        Some(&doc),
+        "",
+        &prefs,
+        &theme,
+        false,
+        &media,
+        540.0,
+        None,
+    ))
+    .padding(16)
+    .into();
+    let mut renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let size = Size::new(620, 420);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+    let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let total_height = node.bounds().height;
+    let rgba = capture(&mut renderer, &element, &tree, &node, &theme, size, 1.0);
+    save_snapshot("jira-card.png", size, &rgba);
+
+    // Compact Jira card with link header + title + Unassigned + Medium|BACKLOG + actions
+    // must NOT inflate into a 350px+ tall card from zero-width wrapped text columns.
+    assert!(
+        total_height < 280.0,
+        "Jira adaptive card should stay compact without zero-width wrapped text, got height={total_height:.1}"
+    );
+
+    // Count pixels in the right half of the bottom action row (where "🔔 Notify" sits):
+    // Notify button has a bordered outline + bright label in x=[420..550].
+    let stride = size.width as usize * 4;
+    let card_bg = appearance::rgb(0x292929).into_rgba8();
+    let bottom_y = (total_height as usize).min(size.height as usize).saturating_sub(60);
+    let bottom_end = (total_height as usize).min(size.height as usize).saturating_sub(18);
+    let right_action_pixels = (bottom_y..bottom_end)
+        .flat_map(|y| {
+            let row = &rgba[y * stride..y * stride + stride];
+            (410..550).filter(move |&x| {
+                let px = &row[x * 4..x * 4 + 4];
+                px[0].abs_diff(card_bg[0]) > 24
+                    || px[1].abs_diff(card_bg[1]) > 24
+                    || px[2].abs_diff(card_bg[2]) > 24
+            })
+        })
+        .count();
+    assert!(
+        right_action_pixels > 150,
+        "Right-aligned Notify action button must be visible inside the card, got only {right_action_pixels} painted pixels"
+    );
+
+    // Red bug icon should paint a square (>= 24x24px) rather than a skinny vertical sliver,
+    // and amber priority icon should paint orange/amber pixels instead of a blue J badge.
+    let red_bug = appearance::rgb(0xe2483d).into_rgba8();
+    let red_pixels = rgba.chunks_exact(4).filter(|px| *px == red_bug).count();
+    assert!(
+        red_pixels >= 400,
+        "Issue icon should be a full square badge, got only {red_pixels} red pixels"
+    );
+    let amber = appearance::rgb(0xe97f33).into_rgba8();
+    let amber_pixels = rgba.chunks_exact(4).filter(|px| *px == amber).count();
+    assert!(
+        amber_pixels >= 20,
+        "Medium priority icon should render amber '=' bars, got {amber_pixels} amber pixels"
+    );
+
+    // 2. Also verify the explicit width:"auto" metadata + stretch/auto ActionSet variant
+    // inside a full wide chat message bubble (1280px window): the outer bubble must hug
+    // the 540px card instead of stretching to 976px, and Medium/BACKLOG/Notify must not collapse.
+    let auto_payload = serde_json::json!({
+        "type": "AdaptiveCard",
+        "version": "1.2",
+        "body": [
+            {
+                "type": "ColumnSet",
+                "columns": [
+                    {
+                        "type": "Column",
+                        "width": "auto",
+                        "items": [{"type": "Image", "url": "https://example.atlassian.net/bug.png", "altText": "Bug"}]
+                    },
+                    {
+                        "type": "Column",
+                        "width": "stretch",
+                        "items": [
+                            {"type": "TextBlock", "text": "[DEMO-102: Exemplo fictício de cartão de tarefa](https://example.atlassian.net/browse/DEMO-102)", "wrap": true},
+                            {"type": "TextBlock", "text": "Unassigned", "isSubtle": true, "spacing": "None"}
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "ColumnSet",
+                "columns": [
+                    {"type": "Column", "width": "auto", "items": [{"type": "Image", "url": "https://jira-teams.example/p.png"}]},
+                    {"type": "Column", "width": "auto", "items": [{"type": "TextBlock", "text": "**Medium**"}]},
+                    {"type": "Column", "width": "auto", "items": [{"type": "TextBlock", "text": "|"}]},
+                    {"type": "Column", "width": "auto", "items": [{"type": "TextBlock", "text": "**BACKLOG**"}]}
+                ]
+            },
+            {
+                "type": "ColumnSet",
+                "columns": [
+                    {
+                        "type": "Column",
+                        "width": "stretch",
+                        "items": [{
+                            "type": "ActionSet",
+                            "actions": [
+                                {"type": "Action.Submit", "title": "Comment", "style": "positive"},
+                                {"type": "Action.Submit", "title": "Edit"}
+                            ]
+                        }]
+                    },
+                    {
+                        "type": "Column",
+                        "width": "auto",
+                        "items": [{
+                            "type": "ActionSet",
+                            "actions": [
+                                {"type": "Action.Submit", "title": "Notify", "iconUrl": "https://example.com/bell.png"}
+                            ]
+                        }]
+                    }
+                ]
+            }
+        ]
+    });
+    let auto_html = format!(
+        r#"<p><a href="https://example.atlassian.net/browse/DEMO-102">https://example.atlassian.net/browse/DEMO-102</a> - Atualização de exemplo</p><attachment contenttype="application/vnd.microsoft.card.adaptive">{auto_payload}</attachment>"#
+    );
+    let auto_doc = message_body::Document::from_html(&auto_html).unwrap();
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.preferences.appearance = preferences::Appearance::Dark;
+    state.preferences.message_size = 14;
+    state.selected_chat = Some("chat:jira".into());
+    state.messages = vec![GraphMessage {
+        id: "jira-auto-1".into(),
+        author: "Teste Jira".into(),
+        time: "14:59".into(),
+        body: auto_doc.clipboard_payload().text,
+        rich: Some(std::sync::Arc::new(auto_doc)),
+        ..Default::default()
+    }];
+    let wide = Size::new(1280, 520);
+    let mut chat_el = state.history_view(
+        &state.messages,
+        false,
+        false,
+        wide.width as f32,
+        false,
+        false,
+        None,
+    );
+    let mut chat_tree = Tree::new(chat_el.as_widget());
+    let chat_limits = layout::Limits::new(Size::ZERO, Size::new(wide.width as f32, wide.height as f32));
+    let chat_node = chat_el.as_widget_mut().layout(&mut chat_tree, &renderer, &chat_limits);
+    let chat_rgba = capture(&mut renderer, &chat_el, &chat_tree, &chat_node, &theme, wide, 1.0);
+    save_snapshot("jira-card-bubble.png", wide, &chat_rgba);
+
+    // In a 1280px wide chat pane, the incoming bubble (Tone::Incoming = #292929) around
+    // a 540px Jira card + short link must stay snug (no wide empty bubble past x=700).
+    let incoming_bg = appearance::rgb(0x292929).into_rgba8();
+    let wide_stride = wide.width as usize * 4;
+    let max_bubble_x = (0..wide.height as usize)
+        .flat_map(|y| {
+            let row = &chat_rgba[y * wide_stride..y * wide_stride + wide_stride];
+            (0..wide.width as usize)
+                .filter(move |&x| row[x * 4..x * 4 + 4] == incoming_bg)
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_bubble_x < 700,
+        "Jira message bubble should hug the 540px card instead of stretching across the 1280px pane, got max_bubble_x={max_bubble_x}"
+    );
+}
