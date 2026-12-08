@@ -14,8 +14,8 @@ use teams_av::{
     pcm::{MicrophoneGate, PcmBridge},
     rtc::{
         prelude::{
-            I420Buffer, MediaStreamTrack, PeerConnectionState, VideoBuffer, VideoFormatType,
-            VideoFrame, VideoRotation,
+            I420Buffer, IceConnectionState, IceGatheringState, MediaStreamTrack,
+            PeerConnectionState, VideoBuffer, VideoFormatType, VideoFrame, VideoRotation,
         },
         video_source::native::NativeVideoSource,
         video_stream::native::NativeVideoStream,
@@ -105,20 +105,67 @@ impl Session {
         control: Control,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<Self, ()> {
+        let started = std::time::Instant::now();
+        let record_fail = |reason: usize, engine: &Engine| {
+            let peer_code = match engine.connection_state() {
+                PeerConnectionState::New => 0,
+                PeerConnectionState::Connecting => 1,
+                PeerConnectionState::Connected => 2,
+                PeerConnectionState::Disconnected => 3,
+                PeerConnectionState::Failed => 4,
+                PeerConnectionState::Closed => 5,
+            };
+            let ice_code = match engine.ice_connection_state() {
+                IceConnectionState::New => 0,
+                IceConnectionState::Checking => 1,
+                IceConnectionState::Connected => 2,
+                IceConnectionState::Completed => 3,
+                IceConnectionState::Failed => 4,
+                IceConnectionState::Disconnected => 5,
+                IceConnectionState::Closed => 6,
+                IceConnectionState::Max => 7,
+            };
+            let gather_code = match engine.ice_gathering_state() {
+                IceGatheringState::New => 0,
+                IceGatheringState::Gathering => 1,
+                IceGatheringState::Complete => 2,
+            };
+            let state_bits = (reason << 12) | (peer_code << 8) | (ice_code << 4) | gather_code;
+            let counts = engine.candidate_counts();
+            let cand_bits = (counts.total.min(255) << 16)
+                | (counts.relay_udp.min(255) << 8)
+                | counts.relay_tcp.min(255);
+            crate::live_trace::record(
+                "call_webrtc_connect_fail_v1",
+                started.elapsed().as_millis() as u64,
+                state_bits,
+                cand_bits,
+            );
+        };
         let deadline = tokio::time::sleep(Duration::from_secs(25));
         tokio::pin!(deadline);
         loop {
             if engine.candidate_overflowed() {
+                record_fail(1, &engine);
                 return Err(());
             }
             match engine.connection_state() {
                 PeerConnectionState::Connected => break,
-                PeerConnectionState::Failed | PeerConnectionState::Closed => return Err(()),
+                PeerConnectionState::Failed | PeerConnectionState::Closed => {
+                    record_fail(2, &engine);
+                    return Err(());
+                }
                 _ => {}
             }
             tokio::select! {
-                _ = cancel.changed() => return Err(()),
-                _ = &mut deadline => return Err(()),
+                _ = cancel.changed() => {
+                    record_fail(3, &engine);
+                    return Err(());
+                }
+                _ = &mut deadline => {
+                    record_fail(4, &engine);
+                    return Err(());
+                }
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {},
             }
         }

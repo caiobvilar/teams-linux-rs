@@ -108,6 +108,49 @@ impl Negotiator {
     }
 }
 
+#[derive(Debug, Default)]
+struct CandidateTracker {
+    total: std::sync::atomic::AtomicUsize,
+    relay_udp: std::sync::atomic::AtomicUsize,
+    relay_tcp: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CandidateCounts {
+    pub total: usize,
+    pub relay_udp: usize,
+    pub relay_tcp: usize,
+}
+
+impl CandidateTracker {
+    fn record(&self, candidate: &IceCandidate) {
+        use std::sync::atomic::Ordering;
+        self.total.fetch_add(1, Ordering::Relaxed);
+        let text = candidate.candidate();
+        let mut parts = text.split_whitespace();
+        let transport = parts.nth(2).unwrap_or_default();
+        let is_relay = text
+            .split_whitespace()
+            .zip(text.split_whitespace().skip(1))
+            .any(|(k, v)| k.eq_ignore_ascii_case("typ") && v.eq_ignore_ascii_case("relay"));
+        if is_relay {
+            if transport.eq_ignore_ascii_case("udp") {
+                self.relay_udp.fetch_add(1, Ordering::Relaxed);
+            } else if transport.eq_ignore_ascii_case("tcp") {
+                self.relay_tcp.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    fn snapshot(&self) -> CandidateCounts {
+        use std::sync::atomic::Ordering;
+        CandidateCounts {
+            total: self.total.load(Ordering::Relaxed),
+            relay_udp: self.relay_udp.load(Ordering::Relaxed),
+            relay_tcp: self.relay_tcp.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub struct Engine {
     factory: PeerConnectionFactory,
     peer: OwnedPeer,
@@ -131,6 +174,7 @@ pub struct Engine {
     incoming: Option<mpsc::Receiver<IncomingTrack>>,
     candidates: Option<mpsc::Receiver<IceCandidate>>,
     candidate_overflow: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    candidate_tracker: std::sync::Arc<CandidateTracker>,
 }
 
 impl Engine {
@@ -178,8 +222,11 @@ impl Engine {
         let (candidate_tx, candidates) = mpsc::channel(256);
         let candidate_overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let overflow = candidate_overflow.clone();
+        let candidate_tracker = std::sync::Arc::new(CandidateTracker::default());
+        let tracker = candidate_tracker.clone();
         // Install before set_local_description; gathering may start immediately.
         peer.0.on_ice_candidate(Some(Box::new(move |candidate| {
+            tracker.record(&candidate);
             if candidate_tx.try_send(candidate).is_err() {
                 overflow.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -298,6 +345,7 @@ impl Engine {
             incoming: Some(incoming),
             candidates: Some(candidates),
             candidate_overflow,
+            candidate_tracker,
         })
     }
 
@@ -331,7 +379,10 @@ impl Engine {
         let (candidate_tx, candidates) = mpsc::channel(256);
         let candidate_overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let overflow = candidate_overflow.clone();
+        let candidate_tracker = std::sync::Arc::new(CandidateTracker::default());
+        let tracker = candidate_tracker.clone();
         peer.0.on_ice_candidate(Some(Box::new(move |candidate| {
+            tracker.record(&candidate);
             if candidate_tx.try_send(candidate).is_err() {
                 overflow.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -519,6 +570,7 @@ impl Engine {
                 incoming: Some(incoming),
                 candidates: Some(candidates),
                 candidate_overflow,
+                candidate_tracker,
             },
             signaled_sdp,
         ))
@@ -707,6 +759,18 @@ impl Engine {
 
     pub fn connection_state(&self) -> PeerConnectionState {
         self.peer.0.connection_state()
+    }
+
+    pub fn ice_connection_state(&self) -> libwebrtc::peer_connection::IceConnectionState {
+        self.peer.0.ice_connection_state()
+    }
+
+    pub fn ice_gathering_state(&self) -> libwebrtc::peer_connection::IceGatheringState {
+        self.peer.0.ice_gathering_state()
+    }
+
+    pub fn candidate_counts(&self) -> CandidateCounts {
+        self.candidate_tracker.snapshot()
     }
 
     /// Aggregate counters only; no SDP, addresses, SSRCs, or identities.

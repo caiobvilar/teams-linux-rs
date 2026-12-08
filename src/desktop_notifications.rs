@@ -62,11 +62,54 @@ impl DesktopMessages {
 }
 impl Drop for DesktopMessages { fn drop(&mut self) { self.reset(); } }
 
+const MAX_TITLE_GRAPHEMES: usize = 60;
+const MAX_BODY_GRAPHEMES: usize = 60;
+
+fn single_line_summary(text: &str, max_graphemes: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let collapsed = text
+        .replace(['\u{200b}', '\u{feff}'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ends: Vec<usize> = collapsed
+        .grapheme_indices(true)
+        .map(|(start, grapheme)| start + grapheme.len())
+        .collect();
+    if ends.len() <= max_graphemes {
+        return collapsed;
+    }
+    let keep = max_graphemes.saturating_sub(3);
+    if keep == 0 {
+        return "...".into();
+    }
+    let cut = ends[keep - 1];
+    let mut prefix = &collapsed[..cut];
+    if collapsed[cut..].chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+        if let Some(space) = prefix.rfind(' ') {
+            if space * 2 >= cut {
+                prefix = &prefix[..space];
+            }
+        }
+    }
+    let prefix = prefix.trim_end_matches(|ch: char| ch.is_whitespace() || ch == '.' || ch == '…');
+    if prefix.is_empty() {
+        "...".into()
+    } else {
+        format!("{prefix}...")
+    }
+}
+
+fn title_text(text: &str) -> String {
+    single_line_summary(text, MAX_TITLE_GRAPHEMES)
+}
+
 // Summary is plain text; notification bodies support markup on many DEs.
 fn body_text(text: &str) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-    let truncated: String = text.graphemes(true).take(240).collect();
-    truncated.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    single_line_summary(text, MAX_BODY_GRAPHEMES)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 pub(crate) async fn close(proxy: &zbus::Proxy<'_>, id: u32) {
     let _ = tokio::time::timeout(Duration::from_secs(1), proxy.call::<_, _, ()>("CloseNotification", &(id,))).await;
@@ -86,7 +129,8 @@ pub(crate) async fn notify(proxy: &zbus::Proxy<'_>, replaces: u32, notice: &Mess
     else { hints.insert("suppress-sound", Value::from(true)); }
     hints.insert("urgency", Value::from(1u8));
     // Timeout -1 and normal priority leave presentation, sound and DND to the DE.
-    let args = ("Teams Linux", replaces, icon, notice.title.as_str(),
+    let title = title_text(&notice.title);
+    let args = ("Teams Linux", replaces, icon, title.as_str(),
         body_text(&notice.body), actions, hints, timeout);
     tokio::time::timeout(Duration::from_secs(5), proxy.call("Notify", &args)).await.map_err(|_| ())?.map_err(|_| ())
 }
@@ -220,6 +264,7 @@ mod tests {
             if self.fail_first.swap(false, Ordering::AcqRel) { return Err(zbus::fdo::Error::Failed("fixture transient failure".into())); }
             assert_eq!(app_name, "Teams Linux"); assert!(["mail-message-new","call-start","appointment-soon"].contains(&app_icon));
             assert_eq!(<&str>::try_from(hints.get("desktop-entry").unwrap()).unwrap(), crate::APP_ID);
+            assert!(!hints.contains_key("image-data") && !hints.contains_key("image-path"));
             let category = <&str>::try_from(hints.get("category").unwrap()).unwrap().to_owned();
             self.received.lock().unwrap().push(Received { replaces: replaces_id, title: summary.into(), body: body.into(), actions, timeout: expire_timeout, category,
                 sound:hints.get("sound-name").and_then(|v|<&str>::try_from(v).ok()).map(str::to_owned),
@@ -348,6 +393,35 @@ mod tests {
             assert_eq!(tokio::time::timeout(Duration::from_secs(2),worker).await.unwrap().unwrap().unwrap(),None);
             assert_eq!(*closed.lock().unwrap(),[41,42]);
         });
+    }
+
+    #[test]
+    fn desktop_notification_text_is_summarized_to_one_line_with_ellipsis() {
+        use unicode_segmentation::UnicodeSegmentation;
+        let multiline = "Pedro:\n\n\nEtapa\nConcluídas\nPendentes\nEm revisão\n\n\nLote Exemplo\n1000\n950";
+        let body = body_text(multiline);
+        assert!(!body.contains('\n') && !body.contains('\r') && !body.contains('\t'));
+        assert!(!body.contains("  "));
+        assert!(body.ends_with("..."));
+        assert!(body.graphemes(true).count() <= MAX_BODY_GRAPHEMES);
+        assert_eq!(body, "Pedro: Etapa Concluídas Pendentes Em revisão Lote Exemplo...");
+
+        let mid_word = "Ana: Pessoal, precisamos revisar o cronograma semanal antes da reunião de amanhã";
+        assert_eq!(body_text(mid_word), "Ana: Pessoal, precisamos revisar o cronograma semanal...");
+
+        let long_url = "https://example.test/a/very/long/path/without/any/spaces/at/all/1234567890";
+        let url_summary = body_text(long_url);
+        assert!(url_summary.ends_with("..."));
+        assert!(url_summary.graphemes(true).count() <= MAX_BODY_GRAPHEMES);
+
+        let spaced_title = "Equipe\n\n  Sincronização   Semanal:\tGrupo A e Grupo B  ";
+        assert_eq!(title_text(spaced_title), "Equipe Sincronização Semanal: Grupo A e Grupo B");
+
+        let markup_body = "Ana:\n\n<img src=\"x\"> & detalhes muito longos para testar o limite de uma linha na notificação";
+        let escaped = body_text(markup_body);
+        assert!(!escaped.contains('\n'));
+        assert!(escaped.contains("&lt;img"));
+        assert!(escaped.ends_with("..."));
     }
 
 }

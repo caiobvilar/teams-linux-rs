@@ -1118,7 +1118,7 @@ fn stream_ssrcs(teams_line: &Media, stream_index: u32) -> (Option<u32>, Option<u
 }
 
 fn browser_candidate(value: &str) -> String {
-    let mut parts: Vec<&str> = value.split(' ').collect();
+    let mut parts: Vec<&str> = value.split_whitespace().collect();
     if let Some(position) = parts.iter().position(|part| *part == "MTURNID") {
         parts.truncate(position);
     }
@@ -1274,6 +1274,94 @@ fn folded_mids(carrier: &str, count: usize, taken: &[String]) -> Vec<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OfferShape {
+    pub media_lines: usize,
+    pub remote_candidates: usize,
+    pub ice_lite: bool,
+    pub setup_code: u8,
+    pub folded_lines: usize,
+}
+
+/// Fixed-shape offer metadata for diagnostics (counts and enums only; no IPs/IDs).
+pub fn inspect_teams_offer(teams_sdp: &str) -> Option<OfferShape> {
+    let teams = parse(teams_sdp).ok()?;
+    let ice_lite = teams
+        .session
+        .attributes
+        .iter()
+        .any(|attr| attr.name == "ice-lite");
+    let mut remote_candidates = 0usize;
+    for attr in &teams.session.attributes {
+        if attr.name == "x-candidate-ipv6"
+            || (attr.name == "candidate"
+                && attr
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| !v.contains(PLACEHOLDER_CANDIDATE_TAIL)))
+        {
+            remote_candidates += 1;
+        }
+    }
+    let mut setup_code = 0u8;
+    let mut folded_lines = 0usize;
+    for line in &teams.media {
+        if line
+            .value("x-multi-stream")
+            .and_then(|v| v.split_whitespace().next()?.parse::<usize>().ok())
+            .is_some_and(|count| count > 1)
+        {
+            folded_lines += 1;
+        }
+        if setup_code == 0 {
+            if let Some(setup) = line.value("setup") {
+                setup_code = match setup.trim() {
+                    "actpass" => 1,
+                    "active" => 2,
+                    "passive" => 3,
+                    "holdconn" => 4,
+                    _ => 5,
+                };
+            }
+        }
+        for attr in &line.attributes {
+            if attr.name == "x-candidate-ipv6"
+                || (attr.name == "candidate"
+                    && attr
+                        .value
+                        .as_deref()
+                        .is_some_and(|v| !v.contains(PLACEHOLDER_CANDIDATE_TAIL)))
+            {
+                remote_candidates += 1;
+            }
+        }
+    }
+    if setup_code == 0 {
+        if let Some(setup) = teams
+            .session
+            .attributes
+            .iter()
+            .find(|attr| attr.name == "setup")
+            .and_then(|attr| attr.value.as_deref())
+        {
+            setup_code = match setup.trim() {
+                "actpass" => 1,
+                "active" => 2,
+                "passive" => 3,
+                "holdconn" => 4,
+                _ => 5,
+            };
+        }
+    }
+    Some(OfferShape {
+        media_lines: teams.media.len(),
+        remote_candidates,
+        ice_lite,
+        setup_code,
+        folded_lines,
+    })
+}
+
 pub fn from_teams_offer(teams_sdp: &str) -> Result<RemoteOffer> {
     let teams = parse(teams_sdp)?;
     let mut media = Vec::new();
@@ -1318,13 +1406,38 @@ pub fn from_teams_offer(teams_sdp: &str) -> Result<RemoteOffer> {
             role,
         });
     }
+    // If the first active bundled m-line carried no real remote candidates,
+    // copy any real candidates signaled on the session or other bundled m-lines
+    // so libwebrtc still receives the mixer's reachable endpoints.
+    if let Some(primary) = media.iter_mut().find(|line| line.port != "0") {
+        let has_candidates = primary.attributes.iter().any(|attr| attr.name == "candidate");
+        if !has_candidates {
+            let mut seen = HashSet::new();
+            let extra = teams
+                .session
+                .attributes
+                .iter()
+                .chain(teams.media.iter().flat_map(|line| line.attributes.iter()));
+            for attr in extra {
+                let value = attr.value.as_deref().unwrap_or_default();
+                let is_real = attr.name == "x-candidate-ipv6"
+                    || (attr.name == "candidate" && !value.contains(PLACEHOLDER_CANDIDATE_TAIL));
+                if is_real {
+                    let translated = browser_candidate(value);
+                    if seen.insert(translated.clone()) {
+                        primary.attributes.push(Attribute::new("candidate", translated));
+                    }
+                }
+            }
+        }
+    }
     let mut session = teams.session.clone();
     session.bandwidths.clear();
     session.connection = None;
     session.attributes.retain(|attribute| {
         matches!(
             attribute.name.as_str(),
-            "extmap-allow-mixed" | "msid-semantic"
+            "extmap-allow-mixed" | "msid-semantic" | "ice-lite"
         )
     });
     session.attributes.push(Attribute::new(
@@ -2019,6 +2132,30 @@ mod tests {
         assert_eq!(
             force_fmtp_parameter("111 minptime=10;usedtx=1", "usedtx", "0"),
             "111 minptime=10;usedtx=0"
+        );
+    }
+
+    #[test]
+    fn meeting_offer_preserves_ice_lite_and_fallback_candidates_for_answerer() {
+        let offer = "v=0\r\no=- 7 0 IN IP4 52.114.0.1\r\ns=session\r\nt=0 0\r\na=ice-lite\r\na=group:BUNDLE 0 1\r\nm=audio 1234 RTP/SAVP 111\r\nc=IN IP4 10.10.10.10\r\na=rtpmap:111 opus/48000/2\r\na=mid:0\r\na=sendrecv\r\na=ice-ufrag:U\r\na=ice-pwd:P\r\na=fingerprint:sha-256 AA\r\na=setup:passive\r\na=candidate:1755259772 1 UDP 2122197247 10.10.10.10 1234 typ host\r\na=label:main-audio\r\nm=video 3480 RTP/SAVP 102\r\nc=IN IP4 52.114.0.1\r\na=rtpmap:102 H264/90000\r\na=mid:1\r\na=sendrecv\r\na=x-multi-stream:2 1 1 1\r\na=candidate:1 1 UDP 54001663 52.114.0.1 3480 typ relay raddr 10.0.0.1 rport 3480 MTURNID 9 \r\na=candidate:2 1 TCP-PASS 174455295 52.114.0.1 443 typ relay raddr 10.0.0.1 rport 443 \r\na=label:main-video\r\n";
+        let shape = inspect_teams_offer(offer).expect("shape");
+        assert!(shape.ice_lite);
+        assert_eq!(shape.setup_code, 3);
+        assert_eq!(shape.media_lines, 2);
+        assert_eq!(shape.remote_candidates, 2);
+        assert_eq!(shape.folded_lines, 1);
+
+        let remote = from_teams_offer(offer).unwrap();
+        let text = remote.browser_sdp.replace("\r\n", "\n");
+        assert!(text.contains("\na=ice-lite\n"), "a=ice-lite must survive for answerer ICE-controlling role: {text}");
+        let parsed = parse(&remote.browser_sdp).unwrap();
+        let primary_candidates: Vec<&str> = parsed.media[0].values("candidate").collect();
+        assert_eq!(
+            primary_candidates,
+            vec![
+                "1 1 UDP 54001663 52.114.0.1 3480 typ relay raddr 10.0.0.1 rport 3480",
+                "2 1 tcp 174455295 52.114.0.1 443 typ relay raddr 10.0.0.1 rport 443 tcptype passive",
+            ]
         );
     }
 }

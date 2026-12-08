@@ -140,16 +140,27 @@ fn tag_name(body: &str) -> &str {
 /// Spacing-aware (om-chatnames): block-level tag boundaries become a
 /// single space so `</p><p>` never glues words ("tag-boundary glue").
 /// No leading/trailing space is added (`<p>hi</p>` → `hi`).
+fn collapse_preview_whitespace(value: &str) -> String {
+    value
+        .replace(['\u{200b}', '\u{feff}'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn directory_preview_body(message: &NativeMessage) -> String {
     let raw = message.content.as_deref().unwrap_or_default();
-    let text = preview_without_quotes(raw);
+    let text = collapse_preview_whitespace(&preview_without_quotes(raw));
     let kind = message.messagetype.as_deref().unwrap_or_default();
     if kind.eq_ignore_ascii_case("RichText/Media_GenericFile") {
         "Enviou um arquivo".into()
-    } else if !text.trim().is_empty() { text
+    } else if !text.is_empty() {
+        text
     } else if raw.to_ascii_lowercase().contains("/amsimage") {
         "Enviou uma imagem".into()
-    } else { text }
+    } else {
+        text
+    }
 }
 
 fn preview_without_quotes(raw: &str) -> String {
@@ -3009,7 +3020,7 @@ fn directory_preview(message: &NativeMessage) -> String {
         .take_while(|&i| i <= 77)
         .last()
         .unwrap_or(0);
-    format!("{}...", &text[..end])
+    format!("{}...", text[..end].trim_end())
 }
 
 async fn fetch_chat_conversations(client: &TeamsClient, limit: usize) -> Result<Vec<Conversation>> {
@@ -4358,6 +4369,19 @@ mod tests {
         assert_eq!(directory_preview_body(&file), "Enviou um arquivo");
         let image: NativeMessage = serde_json::from_value(serde_json::json!({"messagetype":"RichText/Html", "content":"<img itemtype='http://schema.skype.com/AMSImage' src='https://example.test/image'>"})).unwrap();
         assert_eq!(directory_preview_body(&image), "Enviou uma imagem");
+        let zwsp_image: NativeMessage = serde_json::from_value(serde_json::json!({"messagetype":"RichText/Html", "content":"<p>\u{200b}\n  </p><img itemtype='http://schema.skype.com/AMSImage' src='https://example.test/image'>"})).unwrap();
+        assert_eq!(directory_preview_body(&zwsp_image), "Enviou uma imagem");
+    }
+
+    #[test]
+    fn directory_preview_collapses_multiline_tables_whitespace_and_strips_images() {
+        let table: NativeMessage = serde_json::from_value(serde_json::json!({
+            "messagetype": "RichText/Html",
+            "content": "<p>&nbsp;</p>\n<table>\n<tr><td>Etapa</td><td>Concluídas</td><td>Pendentes</td><td>Em revisão</td></tr>\n\n<tr><td>Lote Exemplo</td><td>1000</td></tr></table><img itemtype='http://schema.skype.com/AMSImage' src='https://example.test/img'>"
+        })).unwrap();
+        let preview = directory_preview(&table);
+        assert!(!preview.contains('\n') && !preview.contains("  ") && !preview.contains("<img"));
+        assert_eq!(preview, "Etapa Concluídas Pendentes Em revisão Lote Exemplo 1000");
     }
 
     #[test]

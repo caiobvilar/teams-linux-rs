@@ -9,8 +9,10 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     net::SocketAddr,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -29,9 +31,41 @@ pub enum RelayError {
     Expired,
 }
 
+#[derive(Clone)]
 pub struct Grant {
     pub credentials: Credentials,
     expires: Instant,
+}
+
+static GRANT_CACHE: OnceLock<Mutex<Option<([u8; 32], Grant)>>> = OnceLock::new();
+const CACHE_MIN_REMAINING: Duration = Duration::from_secs(60);
+
+fn grant_cache() -> &'static Mutex<Option<([u8; 32], Grant)>> {
+    GRANT_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn cached_grant(key: &[u8; 32]) -> Option<Grant> {
+    let guard = grant_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let (stored_key, grant) = guard.as_ref()?;
+    if stored_key == key && grant.expires > Instant::now() + CACHE_MIN_REMAINING {
+        Some(grant.clone())
+    } else {
+        None
+    }
+}
+
+fn store_grant(key: [u8; 32], grant: &Grant) {
+    if grant.expires > Instant::now() + CACHE_MIN_REMAINING {
+        let mut guard = grant_cache().lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((key, grant.clone()));
+    }
+}
+
+fn invalidate_grant(key: &[u8; 32]) {
+    let mut guard = grant_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|(stored, _)| stored == key) {
+        *guard = None;
+    }
 }
 impl std::fmt::Debug for Grant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -103,6 +137,7 @@ pub(crate) struct RelayRequest {
     client: Client,
     url: String,
     headers: HeaderMap,
+    cache_key: Option<[u8; 32]>,
     #[cfg(test)]
     relay_fixture: Option<SocketAddr>,
 }
@@ -119,9 +154,11 @@ impl RelayRequest {
         if token.token_type != CallingTokenType::Skype {
             return Err(RelayError::Credential);
         }
-        Self::build(TOKEN_URL, token.expose_to_transport())
+        let secret = token.expose_to_transport();
+        let cache_key: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+        Self::build(TOKEN_URL, secret, Some(cache_key))
     }
-    fn build(url: &str, token: &str) -> Result<Self, RelayError> {
+    fn build(url: &str, token: &str, cache_key: Option<[u8; 32]>) -> Result<Self, RelayError> {
         let mut headers = HeaderMap::new();
         let mut secret = HeaderValue::from_str(token).map_err(|_| RelayError::Credential)?;
         secret.set_sensitive(true);
@@ -136,13 +173,14 @@ impl RelayRequest {
         );
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(8))
             .build()
             .map_err(|_| RelayError::Network)?;
         Ok(Self {
             client,
             url: url.into(),
             headers,
+            cache_key,
             #[cfg(test)]
             relay_fixture: None,
         })
@@ -150,7 +188,7 @@ impl RelayRequest {
     #[cfg(test)]
     pub(crate) fn fixture(base: &str) -> Self {
         assert!(base.starts_with("http://127.0.0.1:"));
-        Self::build(&format!("{base}/trap/tokens"), "synthetic-skype-token").unwrap()
+        Self::build(&format!("{base}/trap/tokens"), "synthetic-skype-token", None).unwrap()
     }
     #[cfg(test)]
     pub(crate) fn with_relay_fixture(mut self, server: SocketAddr) -> Self {
@@ -189,6 +227,11 @@ impl RelayRequest {
             .map_err(|_| RelayError::Expired)
     }
     pub async fn fetch(self) -> Result<Grant, RelayError> {
+        if let Some(ref key) = self.cache_key {
+            if let Some(cached) = cached_grant(key) {
+                return Ok(cached);
+            }
+        }
         let mut response = self
             .client
             .get(self.url)
@@ -203,6 +246,11 @@ impl RelayRequest {
                 }
             })?;
         if !response.status().is_success() {
+            if response.status().as_u16() == 401 {
+                if let Some(ref key) = self.cache_key {
+                    invalidate_grant(key);
+                }
+            }
             return Err(RelayError::Http(response.status().as_u16()));
         }
         if response.content_length().is_some_and(|len| len > 65536) {
@@ -215,7 +263,11 @@ impl RelayRequest {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Grant::parse(&bytes)
+        let grant = Grant::parse(&bytes)?;
+        if let Some(key) = self.cache_key {
+            store_grant(key, &grant);
+        }
+        Ok(grant)
     }
 }
 
@@ -364,5 +416,41 @@ mod tests {
             }
             worker.join().unwrap();
         }
+    }
+    #[tokio::test]
+    async fn trap_grant_cache_reuses_valid_grant_per_token_and_respects_invalidation() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let response = tiny_http::Response::from_string(
+                    json!({"expires":600,"realm":"rtcmedia","username":"fixture-user","password":"fixture-secret"}).to_string(),
+                )
+                .with_status_code(200);
+                req.respond(response).unwrap();
+            }
+        });
+        let key_a: [u8; 32] = Sha256::digest(b"cache-test-token-a").into();
+        let key_b: [u8; 32] = Sha256::digest(b"cache-test-token-b").into();
+        invalidate_grant(&key_a);
+        invalidate_grant(&key_b);
+        let req_a = RelayRequest::build(&format!("{base}/trap/tokens"), "token-a", Some(key_a)).unwrap();
+        assert!(req_a.clone().fetch().await.is_ok());
+        assert!(req_a.fetch().await.is_ok());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let req_b = RelayRequest::build(&format!("{base}/trap/tokens"), "token-b", Some(key_b)).unwrap();
+        assert!(req_b.fetch().await.is_ok());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+        invalidate_grant(&key_a);
+        invalidate_grant(&key_b);
+        worker.join().unwrap();
     }
 }

@@ -1253,6 +1253,17 @@ async fn drive_incoming(
             else {
                 return stopped(&subscription);
             };
+            if let Some(shape) = teams_av::sdp::inspect_teams_offer(&attached.offer_sdp) {
+                let flags = (usize::from(shape.ice_lite) << 8)
+                    | ((usize::from(shape.setup_code) & 0xf) << 4)
+                    | shape.folded_lines.min(15);
+                crate::live_trace::record(
+                    "call_incoming_offer_shape_v1",
+                    shape.media_lines as u64,
+                    flags,
+                    shape.remote_candidates,
+                );
+            }
             let (engine, teams_answer) = tokio::select! { biased;
                 _ = cancel.changed() => return stopped(&subscription),
                 result = teams_av::engine::Engine::prepare_answer(

@@ -1762,14 +1762,11 @@ pub async fn attach_incoming_call(
             .and_then(Value::as_str)
             .filter(|url| ServiceOrigin::from_calling_url(url).is_ok())
             .map(str::to_owned);
-        let raw_blob = signal
-            .media_blob
-            .as_deref()
-            .or_else(|| {
-                response
-                    .pointer("/callInvitation/mediaContent/blob")
-                    .and_then(Value::as_str)
-            })
+        let raw_blob = response
+            .pointer("/callInvitation/mediaContent/blob")
+            .and_then(Value::as_str)
+            .filter(|blob| !blob.is_empty() && blob.len() <= crate::call_media::MAX_SDP_BYTES)
+            .or(signal.media_blob.as_deref())
             .filter(|blob| !blob.is_empty() && blob.len() <= crate::call_media::MAX_SDP_BYTES)
             .ok_or(JoinError::InvalidAcceptance)?;
         let offer_sdp = ost::calling::sdp_compress::decompress_sdp_with_limit(
@@ -1956,6 +1953,11 @@ pub async fn send_incoming_acceptance(
         }
     };
     crate::live_trace::record("call_incoming_accept_ok", 0, 0, 0);
+    let accept_flags = usize::from(response.get("callAcceptanceAcknowledgement").is_some())
+        | (usize::from(response.pointer("/callAcceptanceAcknowledgement/mediaContent").is_some()) << 1)
+        | (usize::from(response.pointer("/callAcceptance/mediaContent").is_some()) << 2)
+        | (usize::from(response.get("mediaContent").is_some()) << 3);
+    crate::live_trace::record("call_incoming_accept_shape_v1", 0, accept_flags, 0);
 
     let links = mixer_leg_links(&response);
     let retained = attached

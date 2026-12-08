@@ -1587,7 +1587,8 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
         .as_deref()
         .map(|body| {
             if mine == Some(true) {
-                let body = if body.trim().is_empty() { "Mensagem" } else { body };
+                let body = collapse_preview_text(body);
+                let body = if body.is_empty() { "Mensagem" } else { body.as_str() };
                 format!("Você: {body}")
             } else {
                 // A known other sender must not become "Você" just because the
@@ -1647,11 +1648,19 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
     }
 }
 
+fn collapse_preview_text(body: &str) -> String {
+    body.replace(['\u{200b}', '\u{feff}'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Resolve a direct chat's peer without guessing from a display name. The
 /// native roster supplies identities; no Graph chat-members grant is needed.
 pub fn conversation_preview(group: bool, sender: Option<&str>, body: &str, own_name: &str) -> String {
     let sender = sender.unwrap_or_default().trim();
-    let body = if body.trim().is_empty() { "Mensagem" } else { body };
+    let body = collapse_preview_text(body);
+    let body = if body.is_empty() { "Mensagem" } else { body.as_str() };
     if !sender.is_empty() && sender == own_name.trim() {
         format!("Você: {body}")
     } else if group && !sender.is_empty() {
@@ -2417,6 +2426,7 @@ mod tests {
     #[test]
     fn group_preview_names_sender_and_direct_preview_does_not_repeat_peer() {
         assert_eq!(conversation_preview(true, Some("Rodrigo Silva"), "Já estamos validando", "Alex"), "Rodrigo: Já estamos validando");
+        assert_eq!(conversation_preview(true, Some("Pedro Silva"), "\n\nEtapa\nConcluídas   Pendentes\n\n", "Alex"), "Pedro: Etapa Concluídas Pendentes");
         assert_eq!(conversation_preview(false, Some("Rodrigo Silva"), "Olá", "Alex"), "Olá");
         assert_eq!(conversation_preview(false, Some("Alex"), "Olá", "Alex"), "Você: Olá");
         assert_eq!(
