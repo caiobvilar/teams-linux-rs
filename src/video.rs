@@ -98,6 +98,17 @@ impl Drop for Inner {
 pub struct Preview(Arc<Inner>);
 impl Preview {
     pub fn start(device: &CameraDevice, cancellation: Cancellation) -> Result<Self, String> {
+        Self::start_with_blur(
+            device,
+            cancellation,
+            crate::background_blur::BlurControl::default(),
+        )
+    }
+    pub fn start_with_blur(
+        device: &CameraDevice,
+        cancellation: Cancellation,
+        blur: crate::background_blur::BlurControl,
+    ) -> Result<Self, String> {
         if cancellation.is_cancelled() {
             return Err("Captura cancelada.".into());
         }
@@ -123,11 +134,22 @@ impl Preview {
             "-i",
             &device.path,
         ]);
-        Self::spawn(cmd, cancellation, true)
+        Self::spawn(cmd, cancellation, true, blur)
     }
     /// Latest camera frame for the in-call self-view. No output frame rate:
     /// pacing the decoded H.264 made motion lag the camera.
     pub fn start_latest(device: &CameraDevice, cancellation: Cancellation) -> Result<Self, String> {
+        Self::start_latest_with_blur(
+            device,
+            cancellation,
+            crate::background_blur::BlurControl::default(),
+        )
+    }
+    pub fn start_latest_with_blur(
+        device: &CameraDevice,
+        cancellation: Cancellation,
+        blur: crate::background_blur::BlurControl,
+    ) -> Result<Self, String> {
         if cancellation.is_cancelled() {
             return Err("Captura cancelada.".into());
         }
@@ -167,7 +189,7 @@ impl Preview {
             "-i",
             &device.path,
         ]);
-        Self::spawn(cmd, cancellation, false)
+        Self::spawn(cmd, cancellation, false, blur)
     }
     /// Offline fixture source: no device, account or remote transport.
     pub(crate) fn synthetic() -> Result<Self, String> {
@@ -183,9 +205,19 @@ impl Preview {
             "-i",
             "testsrc2=size=640x480:rate=15",
         ]);
-        Self::spawn(command, Cancellation::default(), true)
+        Self::spawn(
+            command,
+            Cancellation::default(),
+            true,
+            crate::background_blur::BlurControl::default(),
+        )
     }
-    fn spawn(mut command: Command, cancellation: Cancellation, paced: bool) -> Result<Self, String> {
+    fn spawn(
+        mut command: Command,
+        cancellation: Cancellation,
+        paced: bool,
+        blur: crate::background_blur::BlurControl,
+    ) -> Result<Self, String> {
         if cancellation.is_cancelled() {
             return Err("Captura cancelada.".into());
         }
@@ -270,7 +302,7 @@ impl Preview {
         let cancel = preview.0.cancel.clone();
         thread::Builder::new()
             .name("teams-camera-frames".into())
-            .spawn(move || read_frames(stdout, latest, cancel))
+            .spawn(move || read_frames(stdout, latest, cancel, blur))
             .map_err(|_| "Não foi possível receber os quadros da câmera.".to_owned())?;
         Ok(preview)
     }
@@ -304,12 +336,19 @@ impl Preview {
                 .unwrap_or(true))
     }
 }
-fn read_frames(mut reader: impl Read, latest: Arc<Mutex<Latest>>, cancel: Arc<AtomicBool>) {
+fn read_frames(
+    mut reader: impl Read,
+    latest: Arc<Mutex<Latest>>,
+    cancel: Arc<AtomicBool>,
+    blur: crate::background_blur::BlurControl,
+) {
+    let mut processor = crate::background_blur::BackgroundBlurProcessor::new(blur);
     while !cancel.load(Ordering::Acquire) {
         let mut pixels = vec![0; FRAME_BYTES];
         if reader.read_exact(&mut pixels).is_err() {
             break;
         }
+        processor.process_frame(&mut pixels);
         let frame = Handle::from_rgba(WIDTH, HEIGHT, pixels);
         let Ok(mut state) = latest.lock() else {
             break;
@@ -330,7 +369,12 @@ mod tests {
     fn cancelled_queued_capture_never_spawns_a_process() {
         let cancellation = Cancellation::default();
         cancellation.cancel();
-        let result = Preview::spawn(Command::new("must-not-execute-any-process"), cancellation, true);
+        let result = Preview::spawn(
+            Command::new("must-not-execute-any-process"),
+            cancellation,
+            true,
+            crate::background_blur::BlurControl::default(),
+        );
         assert!(matches!(result,Err(ref error) if error == "Captura cancelada."));
     }
 
@@ -380,6 +424,7 @@ mod tests {
             std::io::Cursor::new(bytes),
             latest.clone(),
             Arc::new(AtomicBool::new(false)),
+            crate::background_blur::BlurControl::default(),
         );
         let mut state = latest.lock().unwrap();
         assert_eq!(state.count, 2);
@@ -441,5 +486,57 @@ mod tests {
         assert!(!cancel.load(Ordering::Acquire));
         drop(clone);
         assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn read_frames_applies_background_blur_only_when_enabled() {
+        let mut raw = vec![0u8; FRAME_BYTES];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let idx = ((y * WIDTH + x) * 4) as usize;
+                let stripe = ((x / 6) + (y / 6)) % 2 == 0;
+                raw[idx] = if stripe { 240 } else { 20 };
+                raw[idx + 1] = if stripe { 240 } else { 30 };
+                raw[idx + 2] = if stripe { 240 } else { 40 };
+                raw[idx + 3] = 255;
+            }
+        }
+        // Off: pixels stay identical and no accelerator backend is initialized.
+        let off_control = crate::background_blur::BlurControl::new(
+            crate::background_blur::BackgroundBlur::Off,
+        );
+        let latest_off = Arc::new(Mutex::new(Latest::default()));
+        read_frames(
+            std::io::Cursor::new(raw.clone()),
+            latest_off.clone(),
+            Arc::new(AtomicBool::new(false)),
+            off_control.clone(),
+        );
+        let Handle::Rgba { pixels: off_px, .. } =
+            latest_off.lock().unwrap().frame.take().unwrap()
+        else {
+            panic!("rgba");
+        };
+        assert_eq!(off_px.as_ref(), raw.as_slice());
+        assert!(off_control.active_backend().is_none());
+
+        // Standard blur: frame is processed by active backend (NPU/GPU/CPU) and softened.
+        let blur_control = crate::background_blur::BlurControl::new(
+            crate::background_blur::BackgroundBlur::Standard,
+        );
+        let latest_blur = Arc::new(Mutex::new(Latest::default()));
+        read_frames(
+            std::io::Cursor::new(raw.clone()),
+            latest_blur.clone(),
+            Arc::new(AtomicBool::new(false)),
+            blur_control.clone(),
+        );
+        let Handle::Rgba { pixels: blur_px, .. } =
+            latest_blur.lock().unwrap().frame.take().unwrap()
+        else {
+            panic!("rgba");
+        };
+        assert_ne!(blur_px.as_ref(), raw.as_slice());
+        assert!(blur_control.active_backend().is_some());
     }
 }

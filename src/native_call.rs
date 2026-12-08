@@ -182,6 +182,7 @@ pub struct Snapshot {
     pub camera_receiving: bool,
     pub camera_capture_ready: bool,
     pub camera_capture_failed: bool,
+    pub blur_backend: Option<crate::background_blur::BlurBackend>,
     pub camera_negotiation_pending: bool,
     pub camera_negotiation_failure: Option<CameraFailure>,
     pub screen_sharing: bool,
@@ -204,6 +205,7 @@ impl Default for Snapshot {
             camera_available:false,camera_enabled:false,camera_sending:false,camera_failed:false,camera_receiving:false,
             camera_capture_ready: false,
             camera_capture_failed: false,
+            blur_backend: None,
             camera_negotiation_pending: false,
             camera_negotiation_failure: None,
             screen_sharing: false,
@@ -530,6 +532,7 @@ impl Client {
                 _ => Fault::Transport,
             })?;
         let video=crate::call_video::Control::default();
+        video.set_blur(link.background_blur);
         if let Some((device,enabled))=&link.camera{video.configure(device.clone(),*enabled);}
         let worker_video=video.clone();
         let stop = subscription.stop.clone();
@@ -616,6 +619,7 @@ impl Client {
         snapshot.camera_receiving=self.video.receiving();
         snapshot.camera_capture_ready=self.video.capture_ready();
         snapshot.camera_capture_failed=self.video.capture_failed();
+        snapshot.blur_backend=self.video.blur_backend();
         snapshot
     }
     pub fn changes(&self) -> watch::Receiver<Snapshot> {
@@ -634,6 +638,9 @@ impl Client {
     }
     pub fn request_camera(&self) {
         self.set_camera_enabled(true);
+    }
+    pub fn set_background_blur(&self, mode: crate::background_blur::BackgroundBlur) {
+        self.video.set_blur(mode);
     }
     pub fn set_screen_sharing(&self, enabled: bool) {
         self.share_commands.send_replace(enabled);

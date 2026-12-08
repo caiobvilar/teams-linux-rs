@@ -5,6 +5,7 @@ mod auth_webview;
 mod avatars;
 mod avatar_assets;
 mod background;
+mod background_blur;
 mod calendar;
 mod calendar_ui;
 mod calendar_transport;
@@ -776,6 +777,7 @@ enum AppMessage {
     LeaveNativeMeeting,
     MeetingCamerasLoaded(u64, u64, Result<Vec<video::CameraDevice>, String>),
     SelectMeetingCamera(video::CameraDevice),
+    SelectBackgroundBlur(background_blur::BackgroundBlur),
     RefreshMeetingCameras,
     ToggleMeetingCamera,
     MeetingCameraReady(u64, u64, u64, Result<video::Preview, String>),
@@ -2047,6 +2049,7 @@ struct TeamsApp {
     chat_list_offset: f32,
     chat_list_height: f32,
     preferences: Preferences,
+    blur_control: background_blur::BlurControl,
     settings_open: bool,
     settings_page: settings::Page,
     settings_query: String,
@@ -5114,6 +5117,7 @@ impl TeamsApp {
         let demo_mode = client_id.is_empty();
         let preferences = reading_preferences(demo_mode);
         let calendar_mode = preferences.calendar_view;
+        let blur_control = background_blur::BlurControl::new(preferences.background_blur);
         let mut app = Self {
             resizing_sidebar: false,
             chat_render_revision: 0,
@@ -5172,6 +5176,7 @@ impl TeamsApp {
             chat_list_offset: 0.0,
             chat_list_height: 720.0,
             preferences,
+            blur_control,
             settings_open: demo_mode && std::env::args().any(|a| a == "--settings-demo"),
             settings_page: if demo_mode { settings::Page::demo() } else { settings::Page::default() },
             settings_query: String::new(),
@@ -11229,7 +11234,7 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
     let composer_only = matches!(&message,
         AppMessage::MessageEditAction(_) | AppMessage::MessageEditTextChanged(_) | AppMessage::ToggleEditFormatting | AppMessage::ApplyEditMark(_)
         | AppMessage::MeetingCameraTick | AppMessage::StartupPulse | AppMessage::PerformancePulse | AppMessage::DraftChanged(_) | AppMessage::DraftAction(_) | AppMessage::UndoDraft | AppMessage::RedoDraft
-        | AppMessage::NativeCallPulse(..) | AppMessage::NativeCallMute(_) | AppMessage::NativeCallVolume(_) | AppMessage::ToggleNativeCamera | AppMessage::RetryNativeCamera
+        | AppMessage::NativeCallPulse(..) | AppMessage::NativeCallMute(_) | AppMessage::NativeCallVolume(_) | AppMessage::ToggleNativeCamera | AppMessage::RetryNativeCamera | AppMessage::SelectBackgroundBlur(_)
         | AppMessage::ToggleCallPanel(_) | AppMessage::CloseCallPanel | AppMessage::MeetingParticipantSearch(_)
         | AppMessage::MeetingGalleryStep(_)
         | AppMessage::MeetingChatRefresh | AppMessage::MeetingChatLoaded(..) | AppMessage::MeetingChatDraftChanged(_)
@@ -13462,6 +13467,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 ) {
                     Ok(mut client) => {
                         client.set_muted(false);
+                        client.set_background_blur(state.preferences.background_blur);
                         state.native_call_snapshot = Some(client.snapshot());
                         state.native_call = Some(client);
                         Task::batch([open_task, native_call_watch(state), focus_call_window(state)])
@@ -13514,6 +13520,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 ) {
                     Ok(mut client) => {
                         client.set_muted(false);
+                        client.set_background_blur(state.preferences.background_blur);
                         state.native_call_snapshot = Some(client.snapshot());
                         state.native_call = Some(client);
                         Task::batch([open_task, native_call_watch(state), focus_call_window(state)])
@@ -16012,6 +16019,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let mut link=match join.invitation(){Ok(link)=>link,Err(error)=>{join.error=Some(error);return Task::none();}};
             let Some(session)=state.session.clone()else{join.error=Some(native_call::Fault::Session.message().into());return Task::none();};
             if let Some(device)=join.selected_camera.clone(){link.camera=Some((device,join.preview.is_some()));}
+            link.background_blur = state.preferences.background_blur;
             join.chat.end_session(); join.call_panel=None; join.connected_at=None;
             join.stop_camera();join.frame=None;join.remote_frames.clear();join.error=None;
             let key=call_lifecycle::CallKey{generation:join.id,id:format!("native-meeting:{}",call_context::native_id())};
@@ -16144,6 +16152,14 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             Task::none()
         }
+        AppMessage::SelectBackgroundBlur(mode) => {
+            state.preferences.background_blur = mode;
+            state.blur_control.set_mode(mode);
+            if let Some(call) = &state.native_call {
+                call.set_background_blur(mode);
+            }
+            state.save_preferences()
+        }
         AppMessage::ToggleMeetingCamera => {
             if state.native_call.is_some(){return update_inner(state,AppMessage::ToggleNativeCamera);}
             let Some(join) = &mut state.prejoin else { return Task::none(); };
@@ -16153,8 +16169,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             join.camera_sequence = join.camera_sequence.wrapping_add(1);
             join.camera_starting = true; join.error = None;
             let cancellation=video::Cancellation::default(); join.camera_cancel=Some(cancellation.clone());
+            let blur = state.blur_control.clone();
             let (epoch, id, sequence) = (state.session_epoch, join.id, join.camera_sequence);
-            Task::perform(background::run(move || video::Preview::start(&device,cancellation)),
+            Task::perform(background::run(move || video::Preview::start_with_blur(&device,cancellation,blur)),
                 move |result| AppMessage::MeetingCameraReady(epoch, id, sequence, result))
         }
         AppMessage::MeetingCameraReady(epoch, id, sequence, result) => {

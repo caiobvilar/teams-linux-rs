@@ -12,6 +12,7 @@ pub struct JoinLink {
     url: String,
     chat: Option<(String, Option<String>)>,
     pub camera: Option<(video::CameraDevice, bool)>,
+    pub background_blur: crate::background_blur::BackgroundBlur,
 }
 
 /// Legacy invitation coordinates. These are routing identities, never log them.
@@ -66,7 +67,12 @@ impl JoinLink {
         {
             return Err(tr("The link does not identify a known meeting.").into());
         }
-        let link = Self { url: url.to_string(), chat: None, camera: None };
+        let link = Self {
+            url: url.to_string(),
+            chat: None,
+            camera: None,
+            background_blur: crate::background_blur::BackgroundBlur::Off,
+        };
         link.meeting_coordinates()?;
         Ok(link)
     }
@@ -148,7 +154,12 @@ impl JoinLink {
         let peer = peer.map(|id| crate::avatars::person_id(id)
             .map(|id| format!("8:orgid:{id}"))
             .ok_or_else(|| tr("This contact has no valid calling identity.").to_owned())).transpose()?;
-        Ok(Self { url: String::new(), chat: Some((thread.into(), peer)), camera:None })
+        Ok(Self {
+            url: String::new(),
+            chat: Some((thread.into(), peer)),
+            camera: None,
+            background_blur: crate::background_blur::BackgroundBlur::Off,
+        })
     }
     /// Official Microsoft Teams Test Call / Echo Bot target (`teamsEchoBotMri`
     /// from `config-prod` in the pinned MSIX bundle).
@@ -164,6 +175,7 @@ impl JoinLink {
             url: String::new(),
             chat: Some((thread.into(), Some(ECHO_BOT_MRI.to_owned()))),
             camera: None,
+            background_blur: crate::background_blur::BackgroundBlur::Off,
         })
     }
     pub(crate) fn callee(&self) -> Option<&str> {
@@ -190,9 +202,11 @@ impl JoinLink {
                     .ok_or_else(|| tr("The invitation did not return a valid target.").to_owned())?;
                 let target = url::Url::parse(current.browser_url()).unwrap().join(location)
                     .map_err(|_| tr("The invitation target is invalid.").to_owned())?;
-                let camera=current.camera.take();
+                let camera = current.camera.take();
+                let blur = current.background_blur;
                 current = Self::parse(target.as_str())?;
-                current.camera=camera;
+                current.camera = camera;
+                current.background_blur = blur;
             }
             if current.thread_id().is_some() { Ok(current) }
             else { Err(tr("Could not identify the chat. Use the full /l/meetup-join/ link from the meeting invitation.").into()) }
@@ -512,6 +526,15 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
         .spacing(8)
         .padding(12)
         .align_y(Alignment::Center),
+        crate::divider(),
+        container(background_blur_controls(
+            state.preferences.background_blur,
+            camera_on
+                .then(|| state.blur_control.active_backend())
+                .flatten(),
+            narrow,
+        ))
+        .padding([8, 12]),
     ]
     .height(if narrow { iced::Length::Shrink } else { Fill }))
     .width(Fill)
@@ -1772,7 +1795,78 @@ fn camera_notice(snapshot: &crate::native_call::Snapshot) -> Option<&'static str
     }
 }
 
-fn camera_panel<'a>(join: &'a Prejoin, snapshot: &'a crate::native_call::Snapshot, height: f32, width: f32) -> Element<'a, AppMessage> {
+fn background_blur_controls(
+    selected: crate::background_blur::BackgroundBlur,
+    backend: Option<crate::background_blur::BlurBackend>,
+    stacked: bool,
+) -> Element<'static, AppMessage> {
+    let mut header = row![
+        text(tr("Background blur"))
+            .size(12)
+            .font(semibold())
+            .style(ui_text(Tone::Secondary)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if selected.is_enabled() {
+        if let Some(backend) = backend {
+            header = header.push(
+                container(
+                    text(backend.label())
+                        .size(11)
+                        .font(semibold())
+                        .style(ui_text(Tone::Accent)),
+                )
+                .padding([2, 6])
+                .style(ui_surface(Tone::Hover, false, 4.0)),
+            );
+        }
+    }
+    let mut choices = row![].spacing(6).align_y(Alignment::Center);
+    for mode in crate::background_blur::BackgroundBlur::ALL {
+        let active = mode == selected;
+        choices = choices.push(
+            button(
+                text(mode.short_label())
+                    .size(12)
+                    .font(if active { semibold() } else { crate::typography::regular() }),
+            )
+            .on_press(AppMessage::SelectBackgroundBlur(mode))
+            .padding([5, 10])
+            .style(move |theme: &iced::Theme, status| {
+                let mut style = if active {
+                    ui_button(Tone::Primary, Tone::Accent, Tone::OnPrimary, 4.0)(theme, status)
+                } else {
+                    ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status)
+                };
+                if !active {
+                    style.border = iced::Border::default()
+                        .rounded(4.0)
+                        .width(1.0)
+                        .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                }
+                style
+            }),
+        );
+    }
+    if stacked {
+        column![header, choices].spacing(8).width(Fill).into()
+    } else {
+        row![header, space::horizontal(), choices]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Fill)
+            .into()
+    }
+}
+
+fn camera_panel<'a>(
+    state: &'a TeamsApp,
+    join: &'a Prejoin,
+    snapshot: &'a crate::native_call::Snapshot,
+    height: f32,
+    width: f32,
+) -> Element<'a, AppMessage> {
     let preview: Element<'a, AppMessage> = if snapshot.camera_enabled {
         if let Some(frame) = &join.local_frame {
             container(crate::video_surface::view(join.id.wrapping_add(1u64 << 63), frame.clone(), true))
@@ -1786,10 +1880,14 @@ fn camera_panel<'a>(join: &'a Prejoin, snapshot: &'a crate::native_call::Snapsho
             .width(Fill).height(170).center_x(Fill).center_y(Fill).style(ui_surface(Tone::Canvas,false,4.0)).into()
     };
     let label = join.selected_camera.as_ref().map(|device| device.label.as_str()).unwrap_or(tr("No camera selected"));
+    let blur_backend = snapshot.camera_enabled.then_some(snapshot.blur_backend).flatten();
     let content = column![
         preview,
         text(tr("Camera")).size(13).font(semibold()).style(ui_text(Tone::Text)),
         text(label).size(14).style(ui_text(Tone::Text)),
+        crate::divider(),
+        background_blur_controls(state.preferences.background_blur, blur_backend, true),
+        crate::divider(),
         text(tr("Choose your camera before joining the meeting.")).size(12).style(ui_text(Tone::Secondary)),
         text(camera_notice(snapshot).unwrap_or("")).size(12).style(ui_text(Tone::Secondary)),
     ].spacing(10).padding(16);
@@ -2139,7 +2237,7 @@ fn native_view_at<'a>(
     let panel_height = desired_height.min((size.height - 78.0).max(180.0)).min(570.0);
     let flyout = (size.width - 24.0).clamp(240.0, 360.0);
     let panel_view = if panel == CallPanel::Audio { audio_panel(state, snapshot, panel_height, flyout) }
-        else { camera_panel(join, snapshot, panel_height, flyout) };
+        else { camera_panel(state, join, snapshot, panel_height, flyout) };
     let x = ((size.width - flyout) / 2.0).max(12.0);
     let outside = mouse_area(container(space::vertical()).width(Fill).height(Fill)).on_press(AppMessage::CloseCallPanel);
     let positioned = container(opaque(panel_view)).width(Fill).height(Fill).align_left(Fill).align_top(Fill)

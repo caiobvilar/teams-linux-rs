@@ -54,6 +54,7 @@ struct State {
     received_at: Mutex<Option<Instant>>,
     screen_received_at: Mutex<Option<Instant>>,
     device: Mutex<Option<CameraDevice>>,
+    blur: crate::background_blur::BlurControl,
     #[cfg(test)]
     test_frames: Mutex<Option<std::sync::mpsc::Receiver<AccessUnit>>>,
 }
@@ -73,6 +74,12 @@ impl Control {
             self.0.capture_generation.fetch_add(1, Ordering::AcqRel);
         }
         self.set_enabled(on);
+    }
+    pub fn set_blur(&self, mode: crate::background_blur::BackgroundBlur) {
+        self.0.blur.set_mode(mode);
+    }
+    pub fn blur_backend(&self) -> Option<crate::background_blur::BlurBackend> {
+        self.0.blur.active_backend()
     }
     pub fn set_enabled(&self, on: bool) {
         {
@@ -360,7 +367,11 @@ fn capture_loop(owner: Weak<State>) {
                     continue;
                 };
                 if !capture_current(&state, generation) || Arc::strong_count(&state) == 1 { continue; }
-                match crate::video::Preview::start_latest(&device, crate::video::Cancellation::default()) {
+                match crate::video::Preview::start_latest_with_blur(
+                    &device,
+                    crate::video::Cancellation::default(),
+                    state.blur.clone(),
+                ) {
                     Ok(preview) => {
                         crate::live_trace::record("call_video_preview", 0, 1, 0);
                         live = Some(preview);

@@ -32,3 +32,8 @@ ce451cc20949c3c9afb9ccb3d4f376cde53ca1f9, rust/ostmac-core/src/live.rs
 (VSR packet layout, H264 receive framing) and calls.rs (AV negotiation).
 The Linux camera/codec adapter and bounded receive implementation are local.
 The upstream license and copyright notice remain in third_party/better-teams/.
+
+Bundled background segmentation weights (assets/models/selfie_segmenter_landscape.*)
+are derived from Google MediaPipe Selfie Segmenter Landscape (float16),
+Copyright The MediaPipe Authors, licensed under the Apache License 2.0.
+License: third-party-licenses/mediapipe-Apache-2.0.txt.

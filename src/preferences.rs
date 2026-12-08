@@ -113,6 +113,7 @@ pub struct Preferences {
     pub calendar_view: crate::calendar::CalendarView,
     pub audio_input: String,
     pub audio_output: String,
+    pub background_blur: crate::background_blur::BackgroundBlur,
 }
 
 impl Default for Preferences {
@@ -136,6 +137,7 @@ impl Default for Preferences {
             calendar_view: crate::calendar::CalendarView::default(),
             audio_input: String::new(),
             audio_output: String::new(),
+            background_blur: crate::background_blur::BackgroundBlur::Off,
         }
     }
 }
@@ -244,6 +246,20 @@ mod tests {
         let unknown: Preferences = serde_json::from_str(r#"{"font_family":"future","appearance":"light"}"#).unwrap();
         assert_eq!(unknown.font_family, FontFamily::Selawik);
         assert_eq!(unknown.appearance, Appearance::Light);
+    }
+    #[test]
+    fn background_blur_preference_roundtrips_and_defaults_safely() {
+        let old: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.background_blur, crate::background_blur::BackgroundBlur::Off);
+        for mode in crate::background_blur::BackgroundBlur::ALL {
+            let prefs = Preferences { background_blur: mode, ..old.clone() };
+            let restored: Preferences =
+                serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+            assert_eq!(restored.background_blur, mode);
+        }
+        let future: Preferences =
+            serde_json::from_str(r#"{"background_blur":"future_mode"}"#).unwrap();
+        assert_eq!(future.background_blur, crate::background_blur::BackgroundBlur::Off);
     }
     #[test]
     fn old_sidebar_default_is_upgraded_once_and_custom_widths_survive() {
