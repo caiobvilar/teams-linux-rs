@@ -601,6 +601,7 @@ enum AppMessage {
     AlertBannersChanged(bool),
     AlertSoundsChanged(bool),
     MeetingSoundsChanged(bool),
+    KeepOnlineChanged(bool),
     TestDesktopNotification,
     TestMeetingSound(alert_sounds::Cue),
     DesktopIncomingCallAction(u64,String),
@@ -3492,7 +3493,7 @@ impl TeamsApp {
         if self.closing_window { return Task::none(); }
         if self.demo_mode { return Task::none(); }
         let Some(session) = self.session.clone() else { return Task::none(); };
-        let Some(probe) = self.automatic_presence.begin(Instant::now()) else { return Task::none(); };
+        let Some(probe) = self.automatic_presence.begin(Instant::now(), self.preferences.keep_online) else { return Task::none(); };
         let epoch = self.session_epoch;
         Task::perform(desktop_presence::probe(session, probe), move |result| AppMessage::AutomaticPresenceFinished(epoch, result))
     }
@@ -15498,6 +15499,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.preferences.alerts.meeting_sounds=value;
             if !value {state.event_sounds.reset();}
             state.save_preferences()
+        }
+        AppMessage::KeepOnlineChanged(value)=>{
+            state.preferences.keep_online=value;
+            state.automatic_presence.force_next_probe();
+            Task::batch([state.save_preferences(), state.automatic_presence_task()])
         }
         AppMessage::TestDesktopNotification=>{
             if !state.demo_mode && state.preferences.alerts.banners {

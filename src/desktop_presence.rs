@@ -24,14 +24,19 @@ impl Default for Monitor {
 }
 #[derive(Clone)]
 pub struct Report { pub registered: bool, pub active: bool, pub sent: bool }
-pub struct Probe { endpoint: String, stopped: Arc<AtomicBool>, registered: bool, active: Option<bool>, heartbeat_due: bool }
+pub struct Probe { endpoint: String, stopped: Arc<AtomicBool>, registered: bool, active: Option<bool>, heartbeat_due: bool, keep_online: bool }
 impl Monitor {
-    pub fn begin(&mut self, now: Instant) -> Option<Probe> {
+    pub fn begin(&mut self, now: Instant, keep_online: bool) -> Option<Probe> {
         if self.stopped.load(Ordering::Relaxed) || self.in_flight || self.last_probe.is_some_and(|last| now.duration_since(last) < if self.error.is_some() { Duration::from_secs(60) } else { PROBE_INTERVAL }) { return None; }
         self.in_flight = true;
         self.last_probe = Some(now);
         Some(Probe { endpoint: self.endpoint.clone(), stopped: self.stopped.clone(), registered: self.registered, active: self.active,
-            heartbeat_due: self.last_sent.is_none_or(|last| now.duration_since(last) >= HEARTBEAT_INTERVAL) })
+            heartbeat_due: self.last_sent.is_none_or(|last| now.duration_since(last) >= HEARTBEAT_INTERVAL), keep_online })
+    }
+    pub fn force_next_probe(&mut self) {
+        self.last_probe = None;
+        self.last_sent = None;
+        self.error = None;
     }
     pub fn stop(&mut self) -> String {
         self.stopped.store(true, Ordering::Relaxed);
@@ -68,9 +73,13 @@ fn observed_activity(idle: &str, locked: &str) -> Result<bool, String> {
 }
 pub async fn probe(session: TeamsSession, request: Probe) -> Result<Report, String> {
     crate::background::run(move || {
-        let idle = gnome("org.gnome.Mutter.IdleMonitor.GetIdletime", "org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core")?;
-        let locked = gnome("org.gnome.ScreenSaver.GetActive", "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")?;
-        let active = observed_activity(&idle, &locked)?;
+        let active = if request.keep_online {
+            true
+        } else {
+            let idle = gnome("org.gnome.Mutter.IdleMonitor.GetIdletime", "org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core")?;
+            let locked = gnome("org.gnome.ScreenSaver.GetActive", "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")?;
+            observed_activity(&idle, &locked)?
+        };
         let sent = !request.registered || request.active != Some(active) || request.heartbeat_due;
         if request.stopped.load(Ordering::Relaxed) { return Err("Presença encerrada.".into()); }
         if sent { presence::report_automatic_activity(session.clone(), &request.endpoint, !request.registered || request.active != Some(active), active)?; }
@@ -96,23 +105,35 @@ mod tests {
     #[test]
     fn stopping_invalidates_a_pending_probe_and_prevents_new_ones() {
         let mut monitor = Monitor::default();
-        let probe = monitor.begin(Instant::now()).unwrap();
+        let probe = monitor.begin(Instant::now(), false).unwrap();
         let endpoint = monitor.stop();
         assert_eq!(endpoint, probe.endpoint);
         assert!(probe.stopped.load(Ordering::Relaxed));
-        assert!(monitor.begin(Instant::now() + Duration::from_secs(60)).is_none());
+        assert!(monitor.begin(Instant::now() + Duration::from_secs(60), false).is_none());
     }
     #[test]
     fn monitor_bounds_inflight_and_refreshes_after_activity_changes() {
         let mut monitor = Monitor::default(); let now = Instant::now();
-        assert!(monitor.begin(now).is_some()); assert!(monitor.begin(now).is_none());
+        assert!(monitor.begin(now, false).is_some()); assert!(monitor.begin(now, false).is_none());
         assert!(monitor.complete(Ok(Report { registered: true, active: true, sent: true }), now));
-        assert!(monitor.begin(now + Duration::from_secs(5)).is_none());
-        let probe = monitor.begin(now + Duration::from_secs(10)).unwrap();
+        assert!(monitor.begin(now + Duration::from_secs(5), false).is_none());
+        let probe = monitor.begin(now + Duration::from_secs(10), false).unwrap();
         assert!(probe.registered); assert!(!probe.heartbeat_due); assert_eq!(probe.active, Some(true));
         monitor.complete(Err("fixture".into()), now);
         assert!(!monitor.registered);
         assert!(monitor.error.is_some());
+    }
+    #[test]
+    fn keep_online_flag_and_force_next_probe_trigger_immediate_heartbeat() {
+        let mut monitor = Monitor::default();
+        let now = Instant::now();
+        assert!(monitor.begin(now, false).is_some());
+        assert!(monitor.complete(Ok(Report { registered: true, active: false, sent: true }), now));
+        assert!(monitor.begin(now + Duration::from_secs(2), true).is_none());
+        monitor.force_next_probe();
+        let probe = monitor.begin(now + Duration::from_secs(2), true).unwrap();
+        assert!(probe.keep_online);
+        assert!(probe.heartbeat_due);
     }
 }
 

@@ -36,7 +36,7 @@ impl Page {
     }
     pub fn matches(self, query: &str) -> bool {
         let terms = match self {
-            Self::Appearance => "appearance theme light dark language skin tone emoji",
+            Self::Appearance => "appearance theme light dark language skin tone emoji presence keep online away status",
             Self::Chats => "chats channels sidebar list width conversation",
             Self::Accessibility => "accessibility reading font size zoom line spacing",
             Self::Notifications => "notifications sounds calls meetings alerts banners gnome",
@@ -206,6 +206,14 @@ fn appearance_content(state: &TeamsApp) -> Element<'_, AppMessage> {
                 text(tr("Choose the display language for Teams Linux.")).size(13).style(ui_text(Tone::Secondary)),
             ].spacing(3).width(Fill),
             language_picker,
+        ].spacing(18).align_y(Alignment::Center)),
+        card(row![
+            crate::icon_tone(crate::Icon::Activity, Tone::Secondary, 20.0),
+            column![
+                text(tr("Keep online")).size(15).font(semibold()),
+                text(tr("Stay active while Teams Linux is open so your status does not switch to Away.")).size(13).style(ui_text(Tone::Secondary)),
+            ].spacing(3).width(Fill),
+            iced::widget::toggler(prefs.keep_online).on_toggle(AppMessage::KeepOnlineChanged),
         ].spacing(18).align_y(Alignment::Center)),
     ].spacing(12).into()
 }
