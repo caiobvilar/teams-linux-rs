@@ -691,10 +691,19 @@ pub(crate) fn share_offer_payload(
     media_answer: &str,
     rejection: &str,
     control_video_streaming: &str,
+    video_active: bool,
+    sharing: bool,
 ) -> Value {
+    let mut modalities = vec!["Audio"];
+    if video_active {
+        modalities.push("Video");
+    }
+    if sharing {
+        modalities.push("ScreenSharer");
+    }
     json!({
         "mediaNegotiation": {
-            "callModalities": ["Audio", "Video", "VideoBasedScreenSharing"],
+            "callModalities": modalities,
             "sender": sender,
             "links": {"mediaAnswer": media_answer, "rejection": rejection},
             "clientContentForMediaController": {"controlVideoStreaming": control_video_streaming},

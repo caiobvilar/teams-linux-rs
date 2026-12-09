@@ -390,6 +390,9 @@ impl Session {
     pub fn share_can_send(&self) -> bool {
         self.engine.share_can_send()
     }
+    pub fn share_direction_code(&self) -> usize {
+        self.engine.share_direction_code()
+    }
     pub fn sharing(&self) -> bool {
         self.engine.sharing()
     }
@@ -399,6 +402,12 @@ impl Session {
     pub async fn prepare_share_reoffer(&mut self, width: u32, height: u32) -> Result<String, ()> {
         self.engine
             .prepare_share_reoffer(width, height)
+            .await
+            .map_err(|_| ())
+    }
+    pub async fn prepare_share_stop_reoffer(&mut self) -> Result<String, ()> {
+        self.engine
+            .prepare_share_stop_reoffer()
             .await
             .map_err(|_| ())
     }

@@ -465,9 +465,38 @@ fn signal_rtp_line(
     };
     let mid = source.mid().unwrap_or_default().to_owned();
 
+    let browser_ssrcs: Vec<u32> = source
+        .values("ssrc")
+        .filter_map(|value| value.split(' ').next()?.parse().ok())
+        .collect();
+    let simulcast = source.has("simulcast");
+    let receive_only = source.direction() == Some("recvonly");
+    // Official Teams VBSS (`b6`): a sending folded `applicationsharing-video`
+    // carrier keeps `a=sendrecv` + its real SSRC and signals
+    // `a=x-multi-stream:<N> <REAL_SSRC> 99` (3 numbers, no `x-ssrc-range`).
+    // Receive-only folded lines and gallery `main-video` (`y6`) use `N 1 1 1`.
+    let vbss_start_ssrc =
+        if multi_stream.is_some() && role == LineRole::ScreenShare && !receive_only {
+            Some(
+                browser_ssrcs
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| numbers.next_u32()),
+            )
+        } else {
+            None
+        };
+
     let mut attributes = Vec::new();
     if let Some(count) = multi_stream {
-        attributes.push(Attribute::new("x-multi-stream", format!("{count} 1 1 1")));
+        if let Some(start_ssrc) = vbss_start_ssrc {
+            attributes.push(Attribute::new(
+                "x-multi-stream",
+                format!("{count} {start_ssrc} 99"),
+            ));
+        } else {
+            attributes.push(Attribute::new("x-multi-stream", format!("{count} 1 1 1")));
+        }
     }
     attributes.push(Attribute::new(
         "x-signaling-fb",
@@ -476,14 +505,18 @@ fn signal_rtp_line(
             _ => "* x-message app send:src recv:src,vc",
         },
     ));
-    let browser_ssrcs: Vec<u32> = source
-        .values("ssrc")
-        .filter_map(|value| value.split(' ').next()?.parse().ok())
-        .collect();
-    let simulcast = source.has("simulcast");
-    let receive_only = source.direction() == Some("recvonly");
     // Teams rejects x-ssrc-range and ssrc-group on an x-multi-stream line (301000).
-    let (range, ssrc_lines, copy_ssrc_groups) = if multi_stream.is_some() {
+    let (range, ssrc_lines, copy_ssrc_groups) = if let Some(start_ssrc) = vbss_start_ssrc {
+        let lines = if !browser_ssrcs.is_empty() {
+            source
+                .values("ssrc")
+                .map(|value| Attribute::new("ssrc", rewrite_ssrc_msid(value, &mid)))
+                .collect()
+        } else {
+            vec![Attribute::new("ssrc", format!("{start_ssrc} cname:{cname}"))]
+        };
+        (None, lines, false)
+    } else if multi_stream.is_some() {
         (
             None,
             vec![Attribute::new("ssrc", format!("1 cname:{cname}"))],
@@ -1025,7 +1058,17 @@ fn browser_rtp_line(
             .map(|value| Attribute::new("ptime", value)),
     );
     if let Some(direction) = teams_line.direction() {
-        attributes.push(Attribute::flag(direction));
+        // Respect RFC 3264 when a folded Teams carrier (e.g. mid:3 sendrecv)
+        // expands to both a recvonly sub-stream ("3-0") and a sendrecv carrier ("3").
+        let negotiated = match (offered.direction(), direction) {
+            (Some("recvonly"), "sendrecv") => "sendonly",
+            (Some("recvonly"), "recvonly") => "inactive",
+            (Some("sendonly"), "sendrecv") => "recvonly",
+            (Some("sendonly"), "sendonly") => "inactive",
+            (Some("inactive"), _) => "inactive",
+            _ => direction,
+        };
+        attributes.push(Attribute::flag(negotiated));
     }
     if carries_candidates {
         attributes.extend(
@@ -1373,6 +1416,32 @@ pub fn inspect_teams_offer(teams_sdp: &str) -> Option<OfferShape> {
     })
 }
 
+/// Inspect the `applicationsharing-video` m-line in a Teams SDP answer for
+/// numeric trace diagnostics: returns `(port, direction_code)` where
+/// `direction_code` is 0=none, 1=sendrecv, 2=recvonly, 3=sendonly, 4=inactive.
+pub fn inspect_share_answer(teams_sdp: &str) -> (u16, usize) {
+    let Ok(teams) = parse(teams_sdp) else {
+        return (0, 0);
+    };
+    let Some(line) = teams
+        .media
+        .iter()
+        .rev()
+        .find(|line| role_of_teams_line(line) == LineRole::ScreenShare)
+    else {
+        return (0, 0);
+    };
+    let port = line.port.parse::<u16>().unwrap_or(0);
+    let dir = match line.direction() {
+        Some("sendrecv") => 1,
+        Some("recvonly") => 2,
+        Some("sendonly") => 3,
+        Some("inactive") => 4,
+        _ => 0,
+    };
+    (port, dir)
+}
+
 pub fn from_teams_offer(teams_sdp: &str) -> Result<RemoteOffer> {
     let teams = parse(teams_sdp)?;
     let mut media = Vec::new();
@@ -1401,11 +1470,17 @@ pub fn from_teams_offer(teams_sdp: &str) -> Result<RemoteOffer> {
             let converted = if role == LineRole::Data {
                 browser_data_from_teams(source, mid, &teams.session)
             } else {
+                // Official Teams `nb`: extra folded VBSS sub-streams ("3-0") are
+                // offered as sendonly so the browser answers them recvonly, while
+                // the carrier ("3") keeps Teams' offered sendrecv direction.
+                let force_sendonly =
+                    folded.is_some() && role == LineRole::ScreenShare && mid != &carrier;
                 browser_rtp_from_teams(
                     source,
                     mid,
                     role,
                     folded.is_some(),
+                    force_sendonly,
                     index == 0 && lines.is_empty(),
                     &teams.session,
                 )
@@ -1496,6 +1571,7 @@ fn browser_rtp_from_teams(
     mid: &str,
     role: LineRole,
     folded: bool,
+    force_sendonly: bool,
     carries_candidate: bool,
     session: &Session,
 ) -> Media {
@@ -1556,6 +1632,9 @@ fn browser_rtp_from_teams(
                 ),
                 None => attributes.push(attribute.clone()),
             },
+            "sendrecv" | "recvonly" | "sendonly" | "inactive" if force_sendonly => {
+                attributes.push(Attribute::flag("sendonly"));
+            }
             _ => attributes.push(attribute.clone()),
         }
     }

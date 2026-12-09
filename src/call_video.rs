@@ -135,6 +135,14 @@ impl Control {
     pub fn has_device(&self) -> bool {
         self.0.device.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
+    pub fn set_device(&self, device: Option<crate::video::CameraDevice>) {
+        let has_device = device.is_some();
+        *self.0.device.lock().unwrap_or_else(|e| e.into_inner()) = device;
+        if has_device {
+            self.0.failed.store(false, Ordering::Release);
+            self.0.capture_failed.store(false, Ordering::Release);
+        }
+    }
     pub fn prepare_send(&self) {
         self.0.failed.store(false, Ordering::Release);
         self.set_enabled(true);

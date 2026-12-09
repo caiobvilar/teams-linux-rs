@@ -977,6 +977,7 @@ async fn drive(
     };
     publish(updates, Phase::Joining, None);
     let self_mri = identity.id.clone();
+    let uses_mixer = link.callee().is_none();
     let created = call_join::start_meeting(
         route,
         transport,
@@ -1131,7 +1132,7 @@ async fn drive(
         if let Some(gate) = waiting.session.webrtc_gate(&key) { microphone.attach_webrtc(gate); }
         crate::call_diagnostics::phase(Phase::Connected);
         updates.send_modify(|state|{state.phase=Phase::Connected;state.can_mute=waiting.session.mute_supported();});
-        active(&hub,&mut subscription,&mut waiting,&key,live.as_ref().unwrap(),Some(keepalive),false,&mut commands,&mut volume_commands,&mut admit_commands,&mut camera_commands,&mut share_commands,&addresses,&callbacks,updates,microphone,&mut roster,pending_negotiations,pending_negotiation_bytes).await
+        active(&hub,&mut subscription,&mut waiting,&key,live.as_ref().unwrap(),Some(keepalive),false,uses_mixer,&mut commands,&mut volume_commands,&mut admit_commands,&mut camera_commands,&mut share_commands,&addresses,&callbacks,updates,microphone,&mut roster,pending_negotiations,pending_negotiation_bytes).await
     }.await;
     cleanup(&mut waiting, &key, &mut live, false, updates).await;
     if subscription.stop.reason() != StopReason::Running {
@@ -1265,7 +1266,18 @@ async fn drive_incoming(
     {
         updates.send_modify(|state| state.chat_target = Some(target));
     }
+    let uses_mixer = signal.is_multiparty;
     let mut cancel = subscription.cancellation();
+    // Incoming calls can be answered before the UI's asynchronous camera
+    // enumeration completes; populate a fallback device off the UI thread so
+    // enabling the camera mid-call never fails with CameraFailure::NoDevice.
+    if !video_control.has_device() {
+        if let Ok(Ok(mut devices)) = tokio::task::spawn_blocking(crate::video::enumerate).await {
+            if !video_control.has_device() {
+                video_control.set_device(devices.drain(..).next());
+            }
+        }
+    }
     publish(updates, Phase::Joining, None);
     let self_mri = identity.id.clone();
     let mut attached = call_join::attach_incoming_call(
@@ -1518,6 +1530,7 @@ async fn drive_incoming(
                 live.as_ref().unwrap(),
                 keepalive,
                 true,
+                uses_mixer,
                 &mut commands,
                 &mut volume_commands,
                 &mut admit_commands,
@@ -1710,10 +1723,9 @@ fn renegotiation_request(waiting: &WaitingMeeting, key: &CallKey, callbacks: &Ca
         let acknowledgement = callbacks.link(CallbackKind::MediaAcknowledgement).to_owned();
         let video_control = callbacks.link(CallbackKind::ControlVideoStreaming).to_owned();
         let modalities = call_join::answer_modalities(negotiation.get("callModalities"), true);
-        // Keep our own non-folded presentation mid sendrecv across
-        // renegotiations even before screen sharing starts, so clicking
-        // Share Screen later can transmit immediately via UpdateMediaDescriptions.
-        let keep = session.share_mid();
+        // Keep our own send-capable presentation mid sendrecv across
+        // renegotiations, while keeping non-sending folded lines recvonly.
+        let keep = session.share_can_send().then(|| session.share_mid()).flatten();
         let negotiator = session.negotiator();
         return Some(Box::pin(async move {
             let answer = if valid_content {
@@ -1880,10 +1892,10 @@ impl RemoteVideoSlots {
 
 #[cfg(feature = "libwebrtc-av")]
 fn camera_capabilities_request(mid: &str, sequence: u32) -> serde_json::Value {
-    let capabilities = serde_json::json!({"maxVideoSendCapabilities":{
+    let capabilities = serde_json::json!({"maxVideoSendCapabilities":{"caps":{
         "max-width":crate::video::WIDTH,"max-height":crate::video::HEIGHT,"max-fps":30,"max-streams":3,
         "max-layers":2,"sequence-number":sequence
-    }});
+    }}});
     serde_json::json!({"applyChannelParameters":{"multiChannelParameter":{
         "mids":[mid],"mediaParameter":capabilities.to_string()
     }}})
@@ -1891,10 +1903,10 @@ fn camera_capabilities_request(mid: &str, sequence: u32) -> serde_json::Value {
 
 #[cfg(feature = "libwebrtc-av")]
 fn share_capabilities_request(mid: &str, sequence: u32, width: u32, height: u32) -> serde_json::Value {
-    let capabilities = serde_json::json!({"maxVideoSendCapabilities":{
-        "max-width":width.clamp(320, 1920),"max-height":height.clamp(240, 1080),"max-fps":15,"max-streams":1,
+    let capabilities = serde_json::json!({"maxVideoSendCapabilities":{"caps":{
+        "max-width":width.clamp(320, 1920),"max-height":height.clamp(240, 1920),"max-fps":15,"max-streams":1,
         "max-layers":1,"sequence-number":sequence
-    }});
+    }}});
     serde_json::json!({"applyChannelParameters":{"multiChannelParameter":{
         "mids":[mid],"mediaParameter":capabilities.to_string()
     }}})
@@ -1960,6 +1972,8 @@ struct ShareReoffer {
     generation: Option<u64>,
     #[allow(dead_code)]
     size: Option<(u32, u32)>,
+    #[allow(dead_code)]
+    stopping: bool,
     http: Option<Pin<Box<dyn Future<Output = Result<serde_json::Value, ControlError>> + Send>>>,
     reply: Option<call_join::CameraOfferReply>,
     deadline: Option<tokio::time::Instant>,
@@ -1976,6 +1990,7 @@ impl ShareReoffer {
             hub.clear_camera_callbacks(key, generation);
         }
         self.size = None;
+        self.stopping = false;
         self.http = None;
         self.reply = None;
         self.deadline = None;
@@ -2024,6 +2039,7 @@ async fn active(
     live: &LiveAudio,
     mut keepalive: Option<KeepAlive>,
     local_mute_allowed: bool,
+    #[allow(unused_variables)] uses_mixer: bool,
     commands: &mut watch::Receiver<bool>,
     volume_commands: &mut watch::Receiver<u8>,
     admit_commands: &mut mpsc::Receiver<String>,
@@ -2092,6 +2108,8 @@ async fn active(
     #[cfg(feature = "libwebrtc-av")]
     let (mut share_failed, mut share_size, mut share_want, mut share_posted, mut share_inflight, mut share_generation) =
         (false, None::<(u32, u32)>, None::<bool>, false, None::<bool>, 0u64);
+    #[cfg(feature = "libwebrtc-av")]
+    let mut share_reoffered = false;
     #[cfg(feature = "libwebrtc-av")]
     let mut share_sequence = 0u32;
     #[cfg(feature = "libwebrtc-av")]
@@ -2165,18 +2183,59 @@ async fn active(
                 // Do not show "You are sharing your screen" until the portal
                 // actually delivers a stream frame and WebRTC starts sending.
             }
-            if !enabled && (share_pump.is_some() || share_posted || last_share_frame.is_some() || share_failed || share_reoffer.is_active()) {
+            if !enabled && (share_pump.is_some() || share_posted || share_reoffered || last_share_frame.is_some() || share_failed || (share_reoffer.is_active() && !share_reoffer.stopping)) {
                 share_pump = None;
                 last_share_frame = None;
-                if share_reoffer.is_active() {
+                if share_reoffer.is_active() && !share_reoffer.stopping {
                     if let Some(session) = waiting.session.webrtc_mut(key) {
                         session.rollback_share_reoffer().await;
                     }
                     share_reoffer.clear(hub, key);
                 }
-                if let Some(session) = waiting.session.webrtc_mut(key) { session.stop_share(); }
-                if share_posted { share_want = Some(false); }
-                share_posted = false;
+                let mut sent_stop_reoffer = false;
+                if share_reoffered && !uses_mixer && !share_reoffer.is_active() && renegotiation_job.is_none() {
+                    if let Some(url) = waiting.media_renegotiation.clone() {
+                        share_reoffer.sequence = share_reoffer.sequence.wrapping_add(1).max(1);
+                        let generation = (1u64 << 62) | share_reoffer.sequence;
+                        if let Some(op_callbacks) = hub.register_camera_callbacks(key, generation) {
+                            if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
+                                let offer_sdp = match waiting.session.webrtc_mut(key) {
+                                    Some(session) => session.prepare_share_stop_reoffer().await.ok(),
+                                    None => None,
+                                };
+                                if let Some(sdp) = offer_sdp {
+                                    let payload = call_join::share_offer_payload(
+                                        waiting.session.participant(),
+                                        &sdp,
+                                        op_callbacks.link(CallbackKind::MediaAnswer),
+                                        op_callbacks.link(CallbackKind::MediaRejection),
+                                        callbacks.link(CallbackKind::ControlVideoStreaming),
+                                        rtc_started,
+                                        false,
+                                    );
+                                    share_reoffer.generation = Some(generation);
+                                    share_reoffer.stopping = true;
+                                    share_reoffer.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                                    share_reoffer.http = Some(Box::pin(async move {
+                                        transport.post_json(&url, &payload).await
+                                    }));
+                                    sent_stop_reoffer = true;
+                                    crate::live_trace::record("call_screen_share_reoffer_v1", 0, 3, 0);
+                                } else {
+                                    hub.clear_camera_callbacks(key, generation);
+                                }
+                            } else {
+                                hub.clear_camera_callbacks(key, generation);
+                            }
+                        }
+                    }
+                }
+                if !sent_stop_reoffer {
+                    if let Some(session) = waiting.session.webrtc_mut(key) { session.stop_share(); }
+                    share_reoffered = false;
+                    if share_posted { share_want = Some(false); }
+                    share_posted = false;
+                }
                 share_size = None;
                 share_failed = false;
                 updates.send_modify(|state| state.screen_sharing = false);
@@ -2184,6 +2243,7 @@ async fn active(
             if share_reoffer.is_active() && share_reoffer.reply.is_some() {
                 let reply = share_reoffer.reply.take().unwrap();
                 let target_size = share_reoffer.size;
+                let was_stopping = share_reoffer.stopping;
                 let mut ok = false;
                 let mut fail_code = 4usize;
                 if let call_join::CameraOfferReply::Answer { content_type, blob, acknowledgement } = reply {
@@ -2192,8 +2252,17 @@ async fn active(
                         || content_type.eq_ignore_ascii_case("application/sdp-ngc-1.0");
                     if valid_ct {
                         if let Ok(sdp) = ost::calling::sdp_compress::decompress_sdp_with_limit(&blob, crate::call_media::MAX_SDP_BYTES) {
+                            let (ans_port, ans_dir) = teams_av::sdp::inspect_share_answer(&sdp);
                             if let Some(session) = waiting.session.webrtc_mut(key) {
-                                if session.apply_share_reoffer_answer(&sdp).await.is_ok() && session.share_can_send() {
+                                let applied = session.apply_share_reoffer_answer(&sdp).await.is_ok();
+                                let rtc_dir = session.share_direction_code();
+                                crate::live_trace::record(
+                                    "call_screen_share_answer_shape_v1",
+                                    u64::from(ans_port),
+                                    ans_dir,
+                                    rtc_dir,
+                                );
+                                if applied && (was_stopping || session.share_can_send()) {
                                     ok = true;
                                     if let Some(url) = acknowledgement
                                         && let Ok(transport) = waiting.session.transport().for_calling_url(&url)
@@ -2213,8 +2282,21 @@ async fn active(
                         fail_code = 2;
                     }
                 }
-                if ok {
+                if was_stopping {
+                    if !ok {
+                        if let Some(session) = waiting.session.webrtc_mut(key) {
+                            session.rollback_share_reoffer().await;
+                            session.stop_share();
+                        }
+                    }
                     share_reoffer.clear(hub, key);
+                    share_reoffered = false;
+                    if share_posted { share_want = Some(false); }
+                    share_posted = false;
+                    crate::live_trace::record("call_screen_share_reoffer_v1", 0, 3, usize::from(ok));
+                } else if ok {
+                    share_reoffer.clear(hub, key);
+                    share_reoffered = true;
                     share_size = target_size;
                     share_want = Some(true);
                     updates.send_modify(|state| state.screen_sharing = true);
@@ -2225,6 +2307,23 @@ async fn active(
                         }
                         session.nudge_share_keyframe();
                     }
+                    // On 1:1 direct calls without an UpdateMediaDescriptions link,
+                    // still advertise maxVideoSendCapabilities (wrapped in `caps`).
+                    if waiting.update_media_descriptions.is_none() {
+                        if let (Some(url), Some(mid), Some((width, height))) = (
+                            waiting.apply_channel_parameters.clone(),
+                            waiting.session.webrtc_mut(key).and_then(|session| session.share_mid()),
+                            share_size,
+                        ) {
+                            if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
+                                share_sequence = share_sequence.saturating_add(1);
+                                let payload = share_capabilities_request(&mid, share_sequence, width, height);
+                                rtc_share_capability_job = Some(Box::pin(async move {
+                                    transport.post_json(&url, &payload).await.map(|_| ())
+                                }));
+                            }
+                        }
+                    }
                     crate::live_trace::record("call_screen_share", 0, 1, 0);
                     crate::live_trace::record("call_screen_share_reoffer_v1", 0, 2, 1);
                 } else {
@@ -2232,6 +2331,7 @@ async fn active(
                         session.rollback_share_reoffer().await;
                     }
                     share_reoffer.clear(hub, key);
+                    share_reoffered = false;
                     share_failed = true;
                     share_pump = None;
                     last_share_frame = None;
@@ -2241,7 +2341,7 @@ async fn active(
             }
             if let Some(pump) = share_pump.as_ref() {
                 if pump.finished() {
-                    if share_reoffer.is_active() {
+                    if share_reoffer.is_active() && !share_reoffer.stopping {
                         if let Some(session) = waiting.session.webrtc_mut(key) {
                             session.rollback_share_reoffer().await;
                         }
@@ -2250,8 +2350,9 @@ async fn active(
                     share_failed = true;
                     share_pump = None;
                     last_share_frame = None;
-                    if share_size.is_some() {
+                    if share_size.is_some() || share_reoffered {
                         if let Some(session) = waiting.session.webrtc_mut(key) { session.stop_share(); }
+                        share_reoffered = false;
                         if share_posted { share_want = Some(false); }
                         share_posted = false;
                         share_size = None;
@@ -2267,8 +2368,14 @@ async fn active(
                             .session
                             .webrtc_mut(key)
                             .is_some_and(|session| session.share_can_send());
+                        // Official Teams `isSharingReinvitelessEnabled()` requires
+                        // `callUsesMixer`: 1:1 direct calls MUST send a
+                        // `mediaRenegotiation` re-offer with `ScreenSharer` so the
+                        // remote peer enters ScreenViewer mode. Mixer calls only
+                        // re-offer if `share_can_send()` is false (e.g. folded mid).
+                        let needs_reoffer = !can_send || (!uses_mixer && !share_reoffered);
                         if !share_reoffer.is_active() {
-                            if can_send {
+                            if !needs_reoffer {
                                 if let Some(session) = waiting.session.webrtc_mut(key) {
                                     if share_size != Some(size) && session.start_share(cached.width, cached.height).is_ok() {
                                         share_size = Some(size);
@@ -2285,10 +2392,6 @@ async fn active(
                                     }
                                 }
                             } else if renegotiation_job.is_none() {
-                                // The call has no send-capable non-folded screen-share m-line
-                                // yet (e.g. incoming call where applicationsharing-video arrived
-                                // folded with x-multi-stream and had to be answered recvonly).
-                                // Send a client-initiated SDP re-offer to open a sendrecv share line.
                                 let url = waiting.media_renegotiation.clone();
                                 share_reoffer.sequence = share_reoffer.sequence.wrapping_add(1).max(1);
                                 let generation = (1u64 << 62) | share_reoffer.sequence;
@@ -2315,9 +2418,12 @@ async fn active(
                                         op_callbacks.link(CallbackKind::MediaAnswer),
                                         op_callbacks.link(CallbackKind::MediaRejection),
                                         callbacks.link(CallbackKind::ControlVideoStreaming),
+                                        rtc_started,
+                                        true,
                                     );
                                     share_reoffer.generation = Some(generation);
                                     share_reoffer.size = Some(size);
+                                    share_reoffer.stopping = false;
                                     share_reoffer.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(20));
                                     share_reoffer.http = Some(Box::pin(async move {
                                         transport.post_json(&url, &payload).await
@@ -2349,7 +2455,11 @@ async fn active(
                 if let (Some(url), Some(mid)) = (url, mid) {
                     let Some(next) = share_sequence.checked_add(1) else { return Err(Fault::Protocol); };
                     share_sequence = next;
-                    let mut description = serde_json::json!({"mid": mid, "direction": if sending { "sendrecv" } else { "recvonly" }});
+                    let mut description = serde_json::json!({
+                        "mid": mid,
+                        "direction": if sending { "sendrecv" } else { "recvonly" },
+                        "subStreamIndex": 0,
+                    });
                     if sending { description["label"] = serde_json::json!("applicationsharing-video"); }
                     let payload = serde_json::json!({"UpdateMediaDescriptions":{"mediaDescriptions":{
                         "descriptions":[description],"requestId":share_sequence}}});
@@ -2697,15 +2807,26 @@ async fn active(
             _ = async { match share_reoffer.deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
                 #[cfg(feature = "libwebrtc-av")]
                 {
+                    let was_stopping = share_reoffer.stopping;
                     if let Some(session) = waiting.session.webrtc_mut(key) {
                         session.rollback_share_reoffer().await;
+                        if was_stopping {
+                            session.stop_share();
+                        }
                     }
                     share_reoffer.clear(hub, key);
-                    share_failed = true;
-                    share_pump = None;
-                    last_share_frame = None;
-                    updates.send_modify(|state| state.screen_sharing = false);
-                    crate::live_trace::record("call_screen_share_reoffer_v1", 0, 0, 5);
+                    share_reoffered = false;
+                    if was_stopping {
+                        if share_posted { share_want = Some(false); }
+                        share_posted = false;
+                        crate::live_trace::record("call_screen_share_reoffer_v1", 0, 3, 5);
+                    } else {
+                        share_failed = true;
+                        share_pump = None;
+                        last_share_frame = None;
+                        updates.send_modify(|state| state.screen_sharing = false);
+                        crate::live_trace::record("call_screen_share_reoffer_v1", 0, 0, 5);
+                    }
                 }
                 #[cfg(not(feature = "libwebrtc-av"))]
                 share_reoffer.clear(hub, key);
@@ -3027,9 +3148,14 @@ mod tests {
         assert_eq!(share_body["controlVideoStreaming"]["controlInfo"]["sourceId"], 77);
         let caps = camera_capabilities_request("1", 3);
         let params: serde_json::Value = serde_json::from_str(caps["applyChannelParameters"]["multiChannelParameter"]["mediaParameter"].as_str().unwrap()).unwrap();
-        assert_eq!(params["maxVideoSendCapabilities"]["max-width"], 1280);
-        assert_eq!(params["maxVideoSendCapabilities"]["max-height"], 720);
-        assert_eq!(params["maxVideoSendCapabilities"]["max-layers"], 2);
+        assert_eq!(params["maxVideoSendCapabilities"]["caps"]["max-width"], 1280);
+        assert_eq!(params["maxVideoSendCapabilities"]["caps"]["max-height"], 720);
+        assert_eq!(params["maxVideoSendCapabilities"]["caps"]["max-layers"], 2);
+        let share_caps = share_capabilities_request("2", 4, 1920, 1200);
+        let share_params: serde_json::Value = serde_json::from_str(share_caps["applyChannelParameters"]["multiChannelParameter"]["mediaParameter"].as_str().unwrap()).unwrap();
+        assert_eq!(share_params["maxVideoSendCapabilities"]["caps"]["max-width"], 1920);
+        assert_eq!(share_params["maxVideoSendCapabilities"]["caps"]["max-height"], 1200);
+        assert_eq!(share_params["maxVideoSendCapabilities"]["caps"]["max-fps"], 15);
     }
 
     #[cfg(feature = "libwebrtc-av")]

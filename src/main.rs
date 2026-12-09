@@ -16624,6 +16624,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         if !join.selected_camera.as_ref().is_some_and(|device| devices.contains(device)) {
                             join.stop_camera(); join.selected_camera = devices.first().cloned();
                         }
+                        if let (Some(call), Some(device)) = (&state.native_call, join.selected_camera.as_ref()) {
+                            if !call.video.has_device() {
+                                call.video.set_device(Some(device.clone()));
+                            }
+                        }
                         join.devices = devices;
                     }
                     Err(error) => join.error = Some(error),
@@ -16633,7 +16638,14 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::SelectMeetingCamera(device) => {
             if let Some(join) = &mut state.prejoin {
-                if join.devices.contains(&device) { join.stop_camera(); join.selected_camera = Some(device); join.error = None; }
+                if join.devices.contains(&device) {
+                    join.stop_camera();
+                    join.selected_camera = Some(device.clone());
+                    join.error = None;
+                    if let Some(call) = &state.native_call {
+                        call.video.set_device(Some(device));
+                    }
+                }
             }
             Task::none()
         }
