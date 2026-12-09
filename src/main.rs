@@ -11402,34 +11402,8 @@ fn save_preview(
     Ok(())
 }
 
-fn write_with_wl_copy(program: &str, value: &str) -> Result<(), ()> {
-    let mut child = std::process::Command::new(program)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| ())?;
-    let mut stdin = child.stdin.take().ok_or(())?;
-    std::io::Write::write_all(&mut stdin, value.as_bytes()).map_err(|_| ())?;
-    drop(stdin);
-    child
-        .wait()
-        .ok()
-        .filter(|status| status.success())
-        .map(|_| ())
-        .ok_or(())
-}
-
-fn copy_plain_text(value: &str) -> Result<(), String> {
-    for program in ["/usr/bin/wl-copy", "wl-copy"] {
-        if write_with_wl_copy(program, value).is_ok() {
-            return Ok(());
-        }
-    }
-    arboard::Clipboard::new()
-        .map_err(|_| tr("Could not access the clipboard.").to_owned())?
-        .set_text(value)
-        .map_err(|_| tr("Could not copy the text.").to_owned())
+fn copy_plain_text_task(value: String) -> Task<AppMessage> {
+    iced::clipboard::write(value)
 }
 
 fn visible_texts_for_selection(state: &TeamsApp, selection_id: &str) -> Option<Vec<String>> {
@@ -13111,10 +13085,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if value.is_empty() {
                 return Task::none();
             }
-            Task::perform(
-                async move { copy_plain_text(&value) },
-                AppMessage::PlainTextCopied,
-            )
+            copy_plain_text_task(value)
         }
         AppMessage::CopyComposerSelection => {
             let Some(selected) = state.composer_content.selection().filter(|text| !text.is_empty()) else {
@@ -15855,8 +15826,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::MeetNowCopy => {
             let Some(link) = state.meet_now.meeting.as_ref().map(|meeting| meeting.join_url.clone()) else { return Task::none(); };
             let (epoch, sequence) = (state.session_epoch, state.meet_now.sequence);
-            Task::perform(background::run(move || copy_plain_text(&link)),
-                move |result| AppMessage::MeetNowCopied(epoch, sequence, result))
+            Task::batch([
+                copy_plain_text_task(link),
+                Task::done(AppMessage::MeetNowCopied(epoch, sequence, Ok(()))),
+            ])
         }
         AppMessage::MeetNowCopied(epoch, sequence, result) => {
             if epoch == state.session_epoch && sequence == state.meet_now.sequence {
@@ -16361,10 +16334,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(link) = link else {
                 return Task::none();
             };
-            Task::perform(
-                async move { copy_plain_text(&link) },
-                AppMessage::PlainTextCopied,
-            )
+            copy_plain_text_task(link)
         }
         AppMessage::MeetingChatRefresh => refresh_meeting_chat(state),
         AppMessage::MeetingChatLoaded(epoch, id, sequence, target, result) => {
@@ -18313,10 +18283,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(code) = state.device_code.as_ref().map(|info| info.user_code.clone()) else {
                 return Task::none();
             };
-            Task::perform(
-                background::run(move || copy_plain_text(&code)),
-                AppMessage::PlainTextCopied,
-            )
+            copy_plain_text_task(code)
         }
         AppMessage::AuthenticationComplete(Ok(session)) => {
             state.stop_trouter();
