@@ -217,10 +217,14 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "rand 0.9.4",
+ "raw-window-handle",
  "serde",
  "serde_repr",
  "tokio",
  "url",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "zbus",
 ]
 
