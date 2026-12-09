@@ -143,9 +143,9 @@ fn device_listing_from_dump(dump: &str, direction: DeviceDirection) -> Result<St
     let invalid = || "PipeWire retornou uma lista de dispositivos inválida.".to_owned();
     let document: Value = serde_json::from_str(dump).map_err(|_| invalid())?;
     let objects = document.as_array().ok_or_else(invalid)?;
-    let (media_class, kind, default_key) = match direction {
-        DeviceDirection::Source => ("Audio/Source", "audio/source", "default.audio.source"),
-        DeviceDirection::Sink => ("Audio/Sink", "audio/sink", "default.audio.sink"),
+    let (endpoint_marker, kind, default_key) = match direction {
+        DeviceDirection::Source => ("/Source", "audio/source", "default.audio.source"),
+        DeviceDirection::Sink => ("/Sink", "audio/sink", "default.audio.sink"),
     };
     let default_name = objects
         .iter()
@@ -163,7 +163,11 @@ fn device_listing_from_dump(dump: &str, direction: DeviceDirection) -> Result<St
             continue;
         }
         let Some(props) = object.pointer("/info/props") else { continue };
-        if props.get("media.class").and_then(Value::as_str) != Some(media_class) {
+        let is_endpoint = props
+            .get("media.class")
+            .and_then(Value::as_str)
+            .is_some_and(|class| class.contains("Audio") && class.contains(endpoint_marker));
+        if !is_endpoint || props.get("node.link-group").is_some() {
             continue;
         }
         let (Some(id), Some(name)) = (
@@ -475,7 +479,12 @@ pub(crate) struct HeadsetRestore {
 impl Drop for HeadsetRestore {
     fn drop(&mut self) {
         if safe_profile(&self.profile) {
-            let _ = set_card_profile(self.card, &self.profile);
+            if !set_card_profile(self.card, &self.profile) {
+                eprintln!(
+                    "Could not restore audio profile {} on card {}",
+                    self.profile, self.card
+                );
+            }
         }
     }
 }
@@ -682,6 +691,7 @@ fn set_card_profile(card: u32, profile: &str) -> bool {
     if !safe_profile(profile) { return false; }
     let Ok(dump) = command_output("pw-dump", &[]) else { return false; };
     let Some(index) = profile_index(&dump, card, profile) else { return false; };
+    let (card_id, wanted_index) = (card, index);
     let card = card.to_string();
     let index = index.to_string();
     let succeeded = |program: &str, args: &[&str]| {
@@ -689,8 +699,46 @@ fn set_card_profile(card: u32, profile: &str) -> bool {
             .map(|output| output.status.success())
             .unwrap_or(false)
     };
-    succeeded("wpctl", &["set-profile", &card, &index])
-        || succeeded("pw-cli", &["set-param", &card, "Profile", &format!("{{ index: {index} }}")])
+    if succeeded("wpctl", &["set-profile", &card, &index]) {
+        return true;
+    }
+    // pw-cli exits with status 0 even when the device is unknown, so the
+    // result is confirmed against the graph.
+    succeeded("pw-cli", &["set-param", &card, "Profile", &format!("{{ index: {index} }}")])
+        && profile_became_active(card_id, wanted_index)
+}
+
+fn active_profile_index(dump: &str, card: u32) -> Option<u32> {
+    let objects: Vec<Value> = serde_json::from_str(dump).ok()?;
+    objects
+        .iter()
+        .find(|o| {
+            o.get("id").and_then(Value::as_u64) == Some(card as u64)
+                && o.get("type").and_then(Value::as_str) == Some("PipeWire:Interface:Device")
+        })?
+        .pointer("/info/params/Profile")?
+        .as_array()?
+        .first()?
+        .get("index")?
+        .as_u64()
+        .and_then(|i| u32::try_from(i).ok())
+}
+
+fn profile_became_active(card: u32, index: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if command_output("pw-dump", &[])
+            .ok()
+            .and_then(|dump| active_profile_index(&dump, card))
+            == Some(index)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn safe_profile(name: &str) -> bool {
@@ -1362,6 +1410,30 @@ mod tests {
         assert!(!catalog.inputs[1].is_default);
         assert_eq!(catalog.outputs.len(), 1);
         assert!(catalog.outputs[0].is_default);
+    }
+
+    #[test]
+    fn device_listing_keeps_virtual_endpoints_and_skips_filter_nodes() {
+        let dump = r#"[
+            {"id":70,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"virt.mic","media.class":"Audio/Source/Virtual"}}},
+            {"id":71,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"internal","media.class":"Audio/Source","node.link-group":"filter-chain-1"}}},
+            {"id":40,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
+                {"key":"default.audio.source","value":{"name":"virt.mic"}}]}
+        ]"#;
+
+        let sources = device_listing_from_dump(dump, DeviceDirection::Source).unwrap();
+
+        assert_eq!(sources, "70\tvirt.mic\taudio/source\t*\n");
+    }
+
+    #[test]
+    fn active_profile_is_read_from_the_device_params() {
+        let dump = r#"[
+            {"id":50,"type":"PipeWire:Interface:Device","info":{"params":{"Profile":[{"index":3,"name":"a2dp-sink"}]}}}
+        ]"#;
+
+        assert_eq!(active_profile_index(dump, 50), Some(3));
+        assert_eq!(active_profile_index(dump, 51), None);
     }
 
     #[test]
