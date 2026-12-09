@@ -387,11 +387,29 @@ impl Session {
     pub fn share_mid(&self) -> Option<String> {
         self.engine.share_mid()
     }
+    pub fn share_can_send(&self) -> bool {
+        self.engine.share_can_send()
+    }
     pub fn sharing(&self) -> bool {
         self.engine.sharing()
     }
     pub fn start_share(&mut self, width: u32, height: u32) -> Result<(), ()> {
         self.engine.start_share(width, height).map_err(|_| ())
+    }
+    pub async fn prepare_share_reoffer(&mut self, width: u32, height: u32) -> Result<String, ()> {
+        self.engine
+            .prepare_share_reoffer(width, height)
+            .await
+            .map_err(|_| ())
+    }
+    pub async fn apply_share_reoffer_answer(&mut self, teams_sdp: &str) -> Result<(), ()> {
+        self.engine
+            .apply_share_reoffer_answer(teams_sdp)
+            .await
+            .map_err(|_| ())
+    }
+    pub async fn rollback_share_reoffer(&mut self) {
+        self.engine.rollback_share_reoffer().await;
     }
     pub fn push_share(&self, buffer: I420Buffer) -> bool {
         self.engine.push_share(buffer)

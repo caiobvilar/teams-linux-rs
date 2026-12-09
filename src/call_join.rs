@@ -684,6 +684,25 @@ pub(crate) fn camera_offer_payload(
     })
 }
 
+#[cfg(feature = "libwebrtc-av")]
+pub(crate) fn share_offer_payload(
+    sender: &LocalParticipant,
+    sdp: &str,
+    media_answer: &str,
+    rejection: &str,
+    control_video_streaming: &str,
+) -> Value {
+    json!({
+        "mediaNegotiation": {
+            "callModalities": ["Audio", "Video", "VideoBasedScreenSharing"],
+            "sender": sender,
+            "links": {"mediaAnswer": media_answer, "rejection": rejection},
+            "clientContentForMediaController": {"controlVideoStreaming": control_video_streaming},
+            "mediaContent": {"contentType": "application/sdp-ngc-1.0", "blob": sdp}
+        }
+    })
+}
+
 pub(crate) enum RenegotiationDecision {
     Send(RenegotiationRequest),
     Ignore,

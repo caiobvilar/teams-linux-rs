@@ -55,11 +55,14 @@ impl Drop for OwnedPeer {
 
 /// A cloned signaling handle; dropping it does not own or close the call.
 #[derive(Clone)]
-pub struct Negotiator(PeerConnection);
+pub struct Negotiator {
+    peer: PeerConnection,
+    plan: std::sync::Arc<std::sync::Mutex<sdp::OfferPlan>>,
+}
 impl Negotiator {
     #[cfg(feature = "test-support")]
     pub async fn add_candidate(&self, candidate: IceCandidate) -> Result<()> {
-        self.0
+        self.peer
             .add_ice_candidate(candidate)
             .await
             .map_err(|_| Error::Engine)
@@ -77,12 +80,12 @@ impl Negotiator {
         let remote = sdp::from_teams_offer(teams_offer)?;
         let offer = SessionDescription::parse(&remote.browser_sdp, SdpType::Offer)
             .map_err(|_| Error::Engine)?;
-        self.0
+        self.peer
             .set_remote_description(offer)
             .await
             .map_err(|_| Error::Engine)?;
         let answer = self
-            .0
+            .peer
             .create_answer(AnswerOptions::default())
             .await
             .map_err(|_| Error::Engine)?;
@@ -100,13 +103,22 @@ impl Negotiator {
         }
         let local = SessionDescription::parse(&browser_answer, SdpType::Answer)
             .map_err(|_| Error::Engine)?;
-        self.0
+        self.peer
             .set_local_description(local)
             .await
             .map_err(|_| Error::Engine)?;
+        *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
         let mut numbers = || rand::thread_rng().gen_range(1..=u32::MAX - 100);
         Ok(sdp::to_teams_answer(&browser_answer, &remote, &mut numbers)?.sdp)
     }
+}
+
+struct PendingShareReoffer {
+    offer: sdp::SignaledOffer,
+    browser_offer: String,
+    plan: sdp::OfferPlan,
+    prev_share: Option<RtpTransceiver>,
+    added_transceiver: bool,
 }
 
 #[derive(Debug, Default)]
@@ -170,6 +182,8 @@ pub struct Engine {
     send_limits: Option<Vec<crate::send_control::SendLimit>>,
     offer: sdp::SignaledOffer,
     browser_offer: String,
+    plan: std::sync::Arc<std::sync::Mutex<sdp::OfferPlan>>,
+    pending_share_reoffer: Option<PendingShareReoffer>,
     screen_mid: String,
     remote_plan: Option<ReceivePlan>,
     incoming: Option<mpsc::Receiver<IncomingTrack>>,
@@ -341,6 +355,8 @@ impl Engine {
             send_limits: None,
             offer,
             browser_offer,
+            plan: std::sync::Arc::new(std::sync::Mutex::new(plan)),
+            pending_share_reoffer: None,
             screen_mid,
             remote_plan: None,
             incoming: Some(incoming),
@@ -421,11 +437,20 @@ impl Engine {
             .find(|line| line.role == sdp::LineRole::MainVideo)
             .and_then(|line| line.browser_mids.first())
             .cloned();
+        // Prefer a non-folded ScreenShare line when present. Otherwise pick
+        // the carrier mid (.last()), never a synthetic folded sub-mid like "3-0":
+        // remote presentation stream ids and Teams signaling always use the carrier.
         let primary_share_mid = remote
             .lines
             .iter()
-            .find(|line| line.role == sdp::LineRole::ScreenShare)
-            .and_then(|line| line.browser_mids.first())
+            .find(|line| line.role == sdp::LineRole::ScreenShare && line.browser_mids.len() == 1)
+            .or_else(|| {
+                remote
+                    .lines
+                    .iter()
+                    .find(|line| line.role == sdp::LineRole::ScreenShare)
+            })
+            .and_then(|line| line.browser_mids.last())
             .cloned();
         let mut camera = None;
         let mut share = None;
@@ -566,6 +591,8 @@ impl Engine {
                 send_limits: None,
                 offer: signaled,
                 browser_offer: browser_answer,
+                plan: std::sync::Arc::new(std::sync::Mutex::new(remote_plan_meta)),
+                pending_share_reoffer: None,
                 screen_mid,
                 remote_plan: Some(receive_plan),
                 incoming: Some(incoming),
@@ -597,8 +624,190 @@ impl Engine {
         self.share.as_ref().and_then(RtpTransceiver::mid)
     }
 
+    /// True only when our outbound screen-share transceiver is non-folded and
+    /// already negotiated to send (`SendRecv` or `SendOnly`) in libwebrtc.
+    /// When false (e.g. an incoming call whose only `applicationsharing-video`
+    /// line arrived folded with `x-multi-stream` and had to be answered
+    /// `recvonly`), the caller must renegotiate SDP via `prepare_share_reoffer`
+    /// before libwebrtc will encode or emit any RTP packets.
+    pub fn share_can_send(&self) -> bool {
+        let Some(share) = &self.share else {
+            return false;
+        };
+        let Some(mid) = share.mid() else {
+            return false;
+        };
+        let plan = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+        if is_folded_mid(&plan, &mid) {
+            return false;
+        }
+        matches!(
+            share.current_direction(),
+            Some(RtpTransceiverDirection::SendRecv | RtpTransceiverDirection::SendOnly)
+        )
+    }
+
     pub fn sharing(&self) -> bool {
         self.share_source.is_some()
+    }
+
+    /// Prepare a client-initiated Teams SDP re-offer that creates or promotes a
+    /// non-folded `applicationsharing-video` `sendrecv` transceiver while
+    /// keeping any existing folded `x-multi-stream` lines `recvonly`.
+    pub async fn prepare_share_reoffer(&mut self, width: u32, height: u32) -> Result<String> {
+        if !(2..=1920).contains(&width)
+            || !(2..=1920).contains(&height)
+            || width % 2 != 0
+            || height % 2 != 0
+            || self.pending_share_reoffer.is_some()
+        {
+            return Err(Error::Engine);
+        }
+        let source = NativeVideoSource::new(VideoResolution { width, height }, false);
+        let track = self.factory.create_video_track("screen", source.clone());
+        let sending = h264(self.factory.get_rtp_sender_capabilities(MediaType::Video).codecs);
+        let existing_non_folded = {
+            let plan = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+            self.share.as_ref().and_then(|t| {
+                let mid = t.mid()?;
+                (!is_folded_mid(&plan, &mid)).then(|| t.clone())
+            })
+        };
+        let prev_share = self.share.clone();
+        let (target_share, added_transceiver) = if let Some(transceiver) = existing_non_folded {
+            if !sending.is_empty() {
+                let _ = transceiver.set_codec_preferences(sending);
+            }
+            transceiver
+                .set_direction(RtpTransceiverDirection::SendRecv)
+                .map_err(|_| Error::Engine)?;
+            transceiver
+                .sender()
+                .set_track(Some(MediaStreamTrack::Video(track)))
+                .map_err(|_| Error::Engine)?;
+            (transceiver, false)
+        } else {
+            let transceiver = add_video(
+                &self.peer.0,
+                RtpTransceiverDirection::SendRecv,
+                Some("screen"),
+                sending,
+                false,
+            )?;
+            transceiver
+                .sender()
+                .set_track(Some(MediaStreamTrack::Video(track)))
+                .map_err(|_| Error::Engine)?;
+            (transceiver, true)
+        };
+        let browser = match self
+            .peer
+            .0
+            .create_offer(OfferOptions {
+                offer_to_receive_audio: true,
+                offer_to_receive_video: true,
+                ..OfferOptions::default()
+            })
+            .await
+        {
+            Ok(offer) => offer,
+            Err(_) => {
+                let _ = target_share.sender().set_track(None);
+                return Err(Error::Engine);
+            }
+        };
+        let browser_offer = browser.to_string();
+        if self.peer.0.set_local_description(browser).await.is_err() {
+            let _ = target_share.sender().set_track(None);
+            return Err(Error::Engine);
+        }
+        let Some(new_mid) = target_share.mid() else {
+            let _ = target_share.sender().set_track(None);
+            if let Ok(rollback) = SessionDescription::parse("", SdpType::Rollback) {
+                let _ = self.peer.0.set_local_description(rollback).await;
+            }
+            return Err(Error::Engine);
+        };
+        let mut next_plan = self.plan.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !next_plan.screen_share_mids.iter().any(|m| m == &new_mid) {
+            next_plan.screen_share_mids.push(new_mid);
+        }
+        let mut numbers = || rand::thread_rng().gen_range(1..=u32::MAX - 100);
+        let offer = match sdp::to_teams_offer(&browser_offer, &next_plan, &mut numbers) {
+            Ok(offer) => offer,
+            Err(error) => {
+                let _ = target_share.sender().set_track(None);
+                if let Ok(rollback) = SessionDescription::parse("", SdpType::Rollback) {
+                    let _ = self.peer.0.set_local_description(rollback).await;
+                }
+                return Err(error);
+            }
+        };
+        let teams_sdp = offer.sdp.clone();
+        self.share = Some(target_share);
+        self.share_source = Some(source);
+        self.share_size = Some((width, height));
+        self.pending_share_reoffer = Some(PendingShareReoffer {
+            offer,
+            browser_offer,
+            plan: next_plan,
+            prev_share,
+            added_transceiver,
+        });
+        let _ = self.configure_share_sender(1.0, Some(15.0), Some(DEFAULT_SHARE_MAX_BITRATE));
+        Ok(teams_sdp)
+    }
+
+    /// Apply Teams' `MediaAnswer` to an in-flight `prepare_share_reoffer`.
+    pub async fn apply_share_reoffer_answer(&mut self, teams_sdp: &str) -> Result<()> {
+        if teams_sdp.len() > MAX_SDP_BYTES {
+            return Err(Error::Engine);
+        }
+        let pending = self.pending_share_reoffer.take().ok_or(Error::Engine)?;
+        let answer_sdp =
+            match sdp::to_browser_answer(teams_sdp, &pending.offer, &pending.browser_offer) {
+                Ok(sdp) => sdp,
+                Err(error) => {
+                    self.pending_share_reoffer = Some(pending);
+                    return Err(error);
+                }
+            };
+        let answer = match SessionDescription::parse(&answer_sdp, SdpType::Answer) {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.pending_share_reoffer = Some(pending);
+                return Err(Error::Engine);
+            }
+        };
+        if self.peer.0.set_remote_description(answer).await.is_err() {
+            self.pending_share_reoffer = Some(pending);
+            return Err(Error::Engine);
+        }
+        self.offer = pending.offer;
+        self.browser_offer = pending.browser_offer;
+        *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = pending.plan;
+        let _ = self.configure_share_sender(1.0, Some(15.0), Some(DEFAULT_SHARE_MAX_BITRATE));
+        Ok(())
+    }
+
+    /// Roll back an in-flight `prepare_share_reoffer` after rejection, timeout,
+    /// or user cancellation so the peer connection stays stable.
+    pub async fn rollback_share_reoffer(&mut self) {
+        let Some(pending) = self.pending_share_reoffer.take() else {
+            return;
+        };
+        if let Some(share) = &self.share {
+            let _ = share.sender().set_track(None);
+            if pending.added_transceiver {
+                let _ = share.set_direction(RtpTransceiverDirection::Inactive);
+            }
+        }
+        if let Ok(rollback) = SessionDescription::parse("", SdpType::Rollback) {
+            let _ = self.peer.0.set_local_description(rollback).await;
+        }
+        self.share = pending.prev_share;
+        self.share_source = None;
+        self.share_size = None;
     }
 
     /// Attach a raw screen source. The caller already scaled the frame to an even size.
@@ -689,7 +898,16 @@ impl Engine {
     pub fn stop_share(&mut self) -> Result<()> {
         if let Some(share) = &self.share {
             let _ = share.sender().set_track(None);
-            let _ = share.set_direction(RtpTransceiverDirection::RecvOnly);
+            // Keep non-folded share transceivers SendRecv (with no track
+            // attached) so a subsequent server renegotiation does not downgrade
+            // current_direction to RecvOnly before the next Share click.
+            let is_folded = share.mid().is_some_and(|mid| {
+                let plan = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+                is_folded_mid(&plan, &mid)
+            });
+            if is_folded {
+                let _ = share.set_direction(RtpTransceiverDirection::RecvOnly);
+            }
         }
         self.share_source = None;
         self.share_size = None;
@@ -699,7 +917,10 @@ impl Engine {
         self.camera.as_ref().map(RtpTransceiver::sender)
     }
     pub fn negotiator(&self) -> Negotiator {
-        Negotiator(self.peer.0.clone())
+        Negotiator {
+            peer: self.peer.0.clone(),
+            plan: self.plan.clone(),
+        }
     }
 
     /// Mixer-assigned receiving slot, derived from the actual answer.
@@ -1699,12 +1920,22 @@ mod tests {
         );
         callee.stop_share().unwrap();
 
-        // Folded x-multi-stream share lines must still be answered recvonly (avoid 301000).
+        // Folded x-multi-stream share lines must still be answered recvonly (avoid 301000),
+        // point screen_mid/share_mid to the carrier mid (not synthetic "X-0"), and report
+        // share_can_send() == false until a client re-offer opens a non-folded sendrecv line.
         let folded_offer = caller.signaled_offer().replace(
             "a=label:applicationsharing-video\r\n",
             "a=label:applicationsharing-video\r\na=x-multi-stream:2 1 1 1\r\n",
         );
-        let (_folded_callee, folded_answer) =
+        let carrier_mid = sdp::parse(&folded_offer)
+            .unwrap()
+            .media
+            .iter()
+            .find(|line| line.value("label") == Some("applicationsharing-video"))
+            .and_then(|line| line.mid())
+            .unwrap()
+            .to_owned();
+        let (mut folded_callee, folded_answer) =
             Engine::prepare_answer(Vec::new(), 48_000, &folded_offer, false)
                 .await
                 .unwrap();
@@ -1717,6 +1948,171 @@ mod tests {
                 .and_then(|line| line.direction()),
             Some("recvonly"),
             "folded x-multi-stream share line must answer recvonly"
+        );
+        assert_eq!(
+            folded_callee.screen_mid(),
+            carrier_mid,
+            "screen_mid must be the Teams carrier mid, not a synthetic folded sub-mid"
+        );
+        assert_eq!(
+            folded_callee.share_mid().as_deref(),
+            Some(carrier_mid.as_str()),
+            "share_mid must never expose a synthetic folded sub-mid"
+        );
+        assert!(
+            !folded_callee.share_can_send(),
+            "folded recvonly share line must require SDP re-offer before sending"
+        );
+
+        // Verify rollback leaves the callee cleanly able to retry.
+        let rolled_offer = folded_callee.prepare_share_reoffer(320, 240).await.unwrap();
+        assert!(rolled_offer.contains("a=x-multi-stream:2 1 1 1"));
+        folded_callee.rollback_share_reoffer().await;
+        assert!(!folded_callee.share_can_send());
+        assert_eq!(folded_callee.share_mid().as_deref(), Some(carrier_mid.as_str()));
+
+        relay.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn folded_incoming_share_reoffer_sends_real_h264_rtp_packets() {
+        // Reproduce an incoming Teams call whose only applicationsharing-video
+        // line arrives folded with x-multi-stream:2 (like real 1:1/group calls),
+        // then verify prepare_share_reoffer + apply_share_reoffer_answer opens
+        // a non-folded sendrecv share line and streams real H.264 RTP packets.
+        let mut caller = Engine::prepare_layout(Vec::new(), 48_000, 0).await.unwrap();
+        let caller_offer_with_folded_share = caller.signaled_offer().replace(
+            "a=label:applicationsharing-video\r\n",
+            "a=label:applicationsharing-video\r\na=x-multi-stream:2 1 1 1\r\n",
+        );
+        let carrier_mid = sdp::parse(&caller_offer_with_folded_share)
+            .unwrap()
+            .media
+            .iter()
+            .find(|line| line.value("label") == Some("applicationsharing-video"))
+            .and_then(|line| line.mid())
+            .unwrap()
+            .to_owned();
+
+        let (mut callee, teams_answer) = Engine::prepare_answer(
+            Vec::new(),
+            48_000,
+            &caller_offer_with_folded_share,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(callee.screen_mid(), carrier_mid);
+        assert!(!callee.share_can_send());
+
+        // Apply the Teams answer on the caller (same m-line count, with x-multi-stream
+        // stripped so caller's single non-folded transceiver accepts it).
+        let caller_answer = teams_answer.replace("a=x-multi-stream:2 1 1 1\r\n", "");
+        caller.apply_answer(&caller_answer).await.unwrap();
+
+        let mut caller_candidates = caller.take_candidates().unwrap();
+        let mut callee_candidates = callee.take_candidates().unwrap();
+        let caller_peer = caller.negotiator();
+        let callee_peer = callee.negotiator();
+        let relay = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(c) = caller_candidates.recv() => { let _ = callee_peer.add_candidate(c).await; }
+                    Some(c) = callee_candidates.recv() => { let _ = caller_peer.add_candidate(c).await; }
+                    else => break,
+                }
+            }
+        });
+        timeout(Duration::from_secs(10), async {
+            while caller.connection_state() != PeerConnectionState::Connected
+                || callee.connection_state() != PeerConnectionState::Connected
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("caller and callee connect");
+
+        // Callee initiates a screen-share re-offer to add a non-folded sendrecv share line.
+        let teams_reoffer = callee.prepare_share_reoffer(320, 240).await.unwrap();
+        let parsed_reoffer = sdp::parse(&teams_reoffer).unwrap();
+        let share_lines: Vec<_> = parsed_reoffer
+            .media
+            .iter()
+            .filter(|line| line.value("label") == Some("applicationsharing-video"))
+            .collect();
+        assert_eq!(share_lines.len(), 2, "re-offer must keep folded line + add non-folded share line");
+        assert!(
+            share_lines[0].has("x-multi-stream")
+                && share_lines[0].direction() == Some("recvonly")
+                && !share_lines[0].has("x-ssrc-range"),
+            "existing folded share line must stay recvonly x-multi-stream without x-ssrc-range"
+        );
+        assert!(
+            !share_lines[1].has("x-multi-stream")
+                && share_lines[1].direction() == Some("sendrecv")
+                && share_lines[1].has("x-ssrc-range"),
+            "new share line must be non-folded sendrecv with real x-ssrc-range"
+        );
+        let new_share_mid = share_lines[1].mid().unwrap().to_owned();
+        assert_ne!(new_share_mid, carrier_mid);
+        assert_eq!(callee.share_mid().as_deref(), Some(new_share_mid.as_str()));
+        assert_eq!(callee.screen_mid(), carrier_mid, "receive screen_mid stays on carrier");
+
+        // Remote peer answers the re-offer (as Teams MCU does when accepting sendrecv on the new mid).
+        let remote_reoffer_for_caller =
+            teams_reoffer.replace("a=x-multi-stream:2 1 1 1\r\n", "");
+        let remote_teams_answer = caller
+            .negotiator()
+            .answer_keeping(&remote_reoffer_for_caller, None)
+            .await
+            .unwrap();
+        callee
+            .apply_share_reoffer_answer(&remote_teams_answer)
+            .await
+            .unwrap();
+        assert!(
+            callee.share_can_send(),
+            "after applying MediaAnswer, callee share transceiver must be send-capable"
+        );
+        callee.nudge_share_keyframe().unwrap();
+
+        let mut tick = interval(Duration::from_millis(70));
+        let mut sent_packets = 0u64;
+        for step in 0..80u8 {
+            tick.tick().await;
+            let mut buffer = I420Buffer::new(320, 240);
+            let (y, u, v) = buffer.data_mut();
+            y.fill(100 + (step % 80));
+            u.fill(128);
+            v.fill(128);
+            assert!(callee.push_share(buffer));
+            sent_packets = callee
+                .share_sender()
+                .unwrap()
+                .get_stats()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|stat| match stat {
+                    libwebrtc::stats::RtcStats::OutboundRtp(stream) => Some(stream.sent.packets_sent),
+                    _ => None,
+                })
+                .sum::<u64>();
+            if sent_packets > 0 {
+                break;
+            }
+        }
+        assert!(
+            sent_packets > 0,
+            "callee must send real H.264 screen-share RTP packets after folded-share re-offer"
+        );
+
+        // Stopping share must keep the non-folded share transceiver ready for the next Share click.
+        callee.stop_share().unwrap();
+        assert!(
+            callee.share_can_send(),
+            "stop_share must keep non-folded share line ready for subsequent shares"
         );
 
         relay.abort();

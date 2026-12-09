@@ -671,7 +671,18 @@ fn signal_data_line(source: &Media, numbers: &mut impl NumberSource) -> Media {
         Attribute::flag("rtcp-mux"),
         Attribute::new("label", LineRole::Data.label()),
     ];
-    attributes.extend(source.attributes.iter().cloned());
+    attributes.extend(
+        source
+            .attributes
+            .iter()
+            .filter(|attribute| {
+                !matches!(
+                    attribute.name.as_str(),
+                    "candidate" | "end-of-candidates" | "rtcp-mux" | "sendrecv" | "recvonly" | "sendonly" | "inactive"
+                )
+            })
+            .cloned(),
+    );
     Media {
         kind: "x-data".to_owned(),
         port: SIGNALED_PORT.to_owned(),
