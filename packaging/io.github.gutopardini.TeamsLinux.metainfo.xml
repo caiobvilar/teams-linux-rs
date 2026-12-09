@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.gutopardini.TeamsLinux</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Teams Linux</name>
+  <summary>Native GPU-rendered Microsoft Teams client for Linux</summary>
+  <summary xml:lang="pt-BR">Cliente nativo do Microsoft Teams para Linux</summary>
+  <description>
+    <p>
+      Teams Linux is a native Rust/Iced/wgpu desktop client for Microsoft Teams on Linux,
+      supporting chats, channels, calendar, native WebRTC audio/video calls, screen sharing
+      over Wayland PipeWire portals, and hardware-accelerated background blur.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.gutopardini.TeamsLinux.desktop</launchable>
+  <url type="homepage">https://github.com/gutopardini/teams-linux-rs</url>
+  <url type="bugtracker">https://github.com/gutopardini/teams-linux-rs/issues</url>
+  <developer id="io.github.gutopardini">
+    <name>Luis Augusto Pardini</name>
+  </developer>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="social-audio">intense</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="0.1.0" date="2026-12-09"/>
+  </releases>
+</component>

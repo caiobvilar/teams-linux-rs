@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Teams Linux
+Comment=Native GPU-rendered Microsoft Teams client for Linux
+Comment[pt_BR]=Cliente nativo do Microsoft Teams para Linux com renderização em GPU
+Exec=teams-linux-rs
+Icon=io.github.gutopardini.TeamsLinux
+StartupWMClass=io.github.gutopardini.TeamsLinux
+Terminal=false
+Categories=Network;Chat;InstantMessaging;
+StartupNotify=true

@@ -1,0 +1,191 @@
+name: Release (AppImage & Flatpak)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  FLATPAK_RUNTIME_VERSION: '50'
+
+jobs:
+  build:
+    name: Build x86_64 binary (libwebrtc-av)
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract package version
+        id: meta
+        run: |
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies and Clang 21
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gnupg \
+            lsb-release \
+            software-properties-common \
+            pkg-config \
+            libssl-dev \
+            libpipewire-0.3-dev \
+            libglib2.0-dev \
+            libclang-dev \
+            unzip \
+            desktop-file-utils \
+            appstream
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+          clang++-21 --version
+
+      - name: Validate desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate packaging/io.github.gutopardini.TeamsLinux.desktop
+          appstreamcli validate --no-net packaging/io.github.gutopardini.TeamsLinux.metainfo.xml
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache prebuilt libwebrtc artifact
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/teams-linux/build-deps/libwebrtc-89d790b-x64
+          key: libwebrtc-89d790b-x64-v1
+
+      - name: Prepare libwebrtc and build release binary
+        run: |
+          LK_CUSTOM_WEBRTC="$(scripts/prepare-libwebrtc.sh)"
+          export LK_CUSTOM_WEBRTC
+          export CXX=clang++-21
+          export CC=clang-21
+          cargo build --release --features libwebrtc-av
+          strip target/release/teams-linux-rs
+          ls -lh target/release/teams-linux-rs
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: teams-linux-rs-bin-x86_64
+          path: target/release/teams-linux-rs
+          retention-days: 1
+
+  appimage:
+    name: Package AppImage (x86_64)
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled binary
+        uses: actions/download-artifact@v4
+        with:
+          name: teams-linux-rs-bin-x86_64
+          path: target/release
+
+      - name: Install appimagetool
+        run: |
+          chmod +x target/release/teams-linux-rs scripts/build-appimage.sh
+          curl -fsSL \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+
+      - name: Build AppImage
+        run: |
+          APPIMAGETOOL=/tmp/appimagetool scripts/build-appimage.sh \
+            target/release/teams-linux-rs \
+            dist/teams-linux-rs-x86_64.AppImage
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: teams-linux-rs-appimage
+          path: dist/teams-linux-rs-x86_64.AppImage
+          retention-days: 7
+
+  flatpak:
+    name: Package Flatpak (x86_64)
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled binary
+        uses: actions/download-artifact@v4
+        with:
+          name: teams-linux-rs-bin-x86_64
+          path: target/release
+
+      - name: Install Flatpak and GNOME ${{ env.FLATPAK_RUNTIME_VERSION }} runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive flathub \
+            "org.gnome.Platform//${FLATPAK_RUNTIME_VERSION}" \
+            "org.gnome.Sdk//${FLATPAK_RUNTIME_VERSION}"
+
+      - name: Build Flatpak bundle
+        run: |
+          chmod +x target/release/teams-linux-rs scripts/build-flatpak.sh
+          scripts/build-flatpak.sh \
+            target/release/teams-linux-rs \
+            dist/teams-linux-rs-x86_64.flatpak
+
+      - name: Upload Flatpak artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: teams-linux-rs-flatpak
+          path: dist/teams-linux-rs-x86_64.flatpak
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, appimage, flatpak]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: |
+          sha256sum teams-linux-rs-x86_64.AppImage teams-linux-rs-x86_64.flatpak > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.build.outputs.version }}
+          name: Teams Linux v${{ needs.build.outputs.version }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            dist/teams-linux-rs-x86_64.AppImage
+            dist/teams-linux-rs-x86_64.flatpak
+            dist/SHA256SUMS.txt

@@ -1,0 +1,38 @@
+id: io.github.gutopardini.TeamsLinux
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+command: teams-linux-rs
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=all
+  - --filesystem=xdg-run/pipewire-0
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --talk-name=org.gnome.ScreenSaver
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --env=TEAMS_LINUX_WEBRTC_AV=1
+modules:
+  - name: teams-linux-rs
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 teams-linux-rs /app/bin/teams-linux-rs
+      - install -Dm644 io.github.gutopardini.TeamsLinux.desktop /app/share/applications/io.github.gutopardini.TeamsLinux.desktop
+      - install -Dm644 io.github.gutopardini.TeamsLinux.metainfo.xml /app/share/metainfo/io.github.gutopardini.TeamsLinux.metainfo.xml
+      - install -Dm644 teams-linux-rs.svg /app/share/icons/hicolor/scalable/apps/io.github.gutopardini.TeamsLinux.svg
+      - install -Dm644 teams-linux-rs.png /app/share/icons/hicolor/256x256/apps/io.github.gutopardini.TeamsLinux.png
+    sources:
+      - type: file
+        path: teams-linux-rs
+      - type: file
+        path: io.github.gutopardini.TeamsLinux.desktop
+      - type: file
+        path: io.github.gutopardini.TeamsLinux.metainfo.xml
+      - type: file
+        path: teams-linux-rs.svg
+      - type: file
+        path: teams-linux-rs.png
