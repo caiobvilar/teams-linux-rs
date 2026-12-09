@@ -16,6 +16,7 @@ if [[ ! -x "${BINARY}" ]]; then
 fi
 
 STAGE="$(mktemp -d)"
+chmod 0755 "${STAGE}"
 trap 'rm -rf -- "${STAGE}"' EXIT
 
 cp "${MANIFEST}" "${STAGE}/${APP_ID}.yml"

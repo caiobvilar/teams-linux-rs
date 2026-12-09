@@ -141,7 +141,12 @@ jobs:
       - name: Install Flatpak and GNOME ${{ env.FLATPAK_RUNTIME_VERSION }} runtime
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          sudo apt-get install -y \
+            flatpak \
+            flatpak-builder \
+            appstream-compose \
+            librsvg2-common \
+            shared-mime-info
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive flathub \
             "org.gnome.Platform//${FLATPAK_RUNTIME_VERSION}" \
