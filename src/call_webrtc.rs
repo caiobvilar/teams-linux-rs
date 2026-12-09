@@ -348,7 +348,10 @@ impl Session {
         if self.camera_task.is_some() || !self.control.enabled() || !self.control.has_device() {
             return Err(());
         }
-        let source = self.engine.start_camera(640, 480).map_err(|_| ())?;
+        let source = self
+            .engine
+            .start_camera(crate::video::WIDTH, crate::video::HEIGHT)
+            .map_err(|_| ())?;
         self.control.network_enabled(true);
         let control = self.control.clone();
         self.camera_task = Some(tokio::spawn(async move {
@@ -435,6 +438,7 @@ impl Drop for Session {
 async fn send_frames(control: Control, source: NativeVideoSource) {
     let mut tick = tokio::time::interval(Duration::from_millis(33));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let started = std::time::Instant::now();
     loop {
         tick.tick().await;
         if let Some(iced::widget::image::Handle::Rgba {
@@ -445,7 +449,11 @@ async fn send_frames(control: Control, source: NativeVideoSource) {
         }) = control.take_network_frame()
         {
             if let Some(buffer) = rgba_to_i420(width, height, pixels.as_ref()) {
-                source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
+                let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+                // Provide monotonic capture timestamps so OpenH264's rate
+                // control measures real input FPS instead of 0.0 fps.
+                frame.timestamp_us = started.elapsed().as_micros() as i64 + 1;
+                source.capture_frame(&frame);
             }
         }
     }
@@ -505,7 +513,15 @@ impl Drop for ScreenPump {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // Wait briefly for the portal/PipeWire thread to unwind cleanly,
+            // but never park call teardown forever if the desktop portal stalls.
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            while !thread.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -562,15 +578,29 @@ fn linux_portal_capture(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sender: std::sync::mpsc::SyncSender<ScreenFrame>,
 ) -> bool {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+    let Some(runtime) = crate::external_browser::portal_runtime() else {
         return true;
     };
     runtime.block_on(async move {
         use ashpd::desktop::screencast::Screencast;
-        let Ok(proxy) = Screencast::new().await else { return true };
-        let Ok(session) = proxy.create_session().await else { return true };
-        // Leave drops this thread and joins it. A portal reply or the capture
-        // thread must not keep that join parked, or the call stays on "Leaving".
+        // Leave drops this thread and joins it. Keep every portal step inside
+        // select! against portal_stopped so cancellation never stalls Leave.
+        let proxy = tokio::select! {
+            biased;
+            _ = portal_stopped(&stop) => return true,
+            result = tokio::time::timeout(Duration::from_secs(10), Screencast::new()) => match result {
+                Ok(Ok(proxy)) => proxy,
+                _ => return true,
+            },
+        };
+        let session = tokio::select! {
+            biased;
+            _ = portal_stopped(&stop) => return true,
+            result = tokio::time::timeout(Duration::from_secs(10), proxy.create_session()) => match result {
+                Ok(Ok(session)) => session,
+                _ => return true,
+            },
+        };
         let failed = tokio::select! {
             biased;
             _ = portal_stopped(&stop) => true,
@@ -598,25 +628,31 @@ async fn cast_selected_source(
     if stop.load(Ordering::SeqCst) {
         return true;
     }
-    let Ok(selected) = proxy
-        .select_sources(
-            session,
-            CursorMode::Embedded,
-            SourceType::Monitor | SourceType::Window,
-            false,
-            None,
-            PersistMode::DoNot,
-        )
-        .await
-    else {
-        return true;
+    let selected = tokio::select! {
+        biased;
+        _ = portal_stopped(stop) => return true,
+        result = tokio::time::timeout(
+            Duration::from_secs(10),
+            proxy.select_sources(
+                session,
+                CursorMode::Embedded,
+                SourceType::Monitor | SourceType::Window,
+                false,
+                None,
+                PersistMode::DoNot,
+            ),
+        ) => match result {
+            Ok(Ok(selected)) => selected,
+            _ => return true,
+        },
     };
     if selected.response().is_err() || stop.load(Ordering::SeqCst) {
         return true;
     }
     let started = tokio::select! {
-        result = proxy.start(session, None) => result,
+        biased;
         _ = portal_stopped(stop) => return true,
+        result = proxy.start(session, None) => result,
     };
     let Ok(started) = started else { return true };
     let Ok(streams) = started.response() else { return true };
@@ -625,7 +661,14 @@ async fn cast_selected_source(
     if stop.load(Ordering::SeqCst) {
         return true;
     }
-    let Ok(remote) = proxy.open_pipe_wire_remote(session).await else { return true };
+    let remote = tokio::select! {
+        biased;
+        _ = portal_stopped(stop) => return true,
+        result = tokio::time::timeout(Duration::from_secs(10), proxy.open_pipe_wire_remote(session)) => match result {
+            Ok(Ok(remote)) => remote,
+            _ => return true,
+        },
+    };
     let state = std::sync::Arc::new(ShareCapture {
         sender,
         last: std::sync::Mutex::new(std::time::Instant::now() - Duration::from_millis(66)),
@@ -757,31 +800,23 @@ fn rgba_to_i420(width: u32, height: u32, pixels: &[u8]) -> Option<I420Buffer> {
     {
         return None;
     }
+    let stride = width.checked_mul(4)?;
     let mut buffer = I420Buffer::new(width, height);
     let (sy, su, sv) = buffer.strides();
     let (y_plane, u_plane, v_plane) = buffer.data_mut();
-    for row in (0..height as usize).step_by(2) {
-        for col in (0..width as usize).step_by(2) {
-            let mut u = 0i32;
-            let mut v = 0i32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let i = ((row + dy) * width as usize + col + dx) * 4;
-                    let (r, g, b) = (
-                        i32::from(pixels[i]),
-                        i32::from(pixels[i + 1]),
-                        i32::from(pixels[i + 2]),
-                    );
-                    y_plane[(row + dy) * sy as usize + col + dx] =
-                        (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
-                    u += ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                    v += ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                }
-            }
-            u_plane[(row / 2) * su as usize + col / 2] = (u / 4).clamp(0, 255) as u8;
-            v_plane[(row / 2) * sv as usize + col / 2] = (v / 4).clamp(0, 255) as u8;
-        }
-    }
+    // libyuv's ABGR is [R, G, B, A] in little-endian memory (RGBA).
+    teams_av::rtc::native::yuv_helper::abgr_to_i420(
+        pixels,
+        stride,
+        y_plane,
+        sy,
+        u_plane,
+        su,
+        v_plane,
+        sv,
+        width as i32,
+        height as i32,
+    );
     Some(buffer)
 }
 fn video_handle(

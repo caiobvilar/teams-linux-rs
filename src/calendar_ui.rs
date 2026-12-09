@@ -43,12 +43,19 @@ struct Model {
     calendar_loading: bool,
     calendar_events: std::sync::Arc<Vec<CalendarEvent>>,
     selected_calendar_event: Option<String>,
+    calendar_removing_event_id: Option<String>,
+    calendar_remove_error: Option<String>,
     calendar_next_link: Option<String>,
     calendar_new_menu_open: bool,
     meet_now: crate::MeetNowState,
     known_chats: Vec<String>,
     now: chrono::DateTime<Local>,
     schedule_open: bool,
+    schedule_editing_id: Option<String>,
+    schedule_editing_series: bool,
+    schedule_edit_loading: bool,
+    schedule_edit_load_failed: bool,
+    schedule_all_day: bool,
     schedule_subject: String,
     schedule_date: String,
     schedule_start: String,
@@ -78,12 +85,30 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
         calendar_loading: state.calendar_loading,
         calendar_events: std::sync::Arc::new(state.calendar_events.clone()),
         selected_calendar_event: state.selected_calendar_event.clone(),
+        calendar_removing_event_id: state.calendar_removing_event_id.clone(),
+        calendar_remove_error: state.calendar_remove_error.clone(),
         calendar_next_link: state.calendar_next_link.clone(),
         calendar_new_menu_open: state.calendar_new_menu_open,
         meet_now: state.meet_now.clone(),
         known_chats:if state.native_call.is_none()&&state.prejoin.is_none(){state.chats.iter().filter(|c|c.hidden!=Some(true)).map(|c|c.id.clone()).collect()}else{Vec::new()},
         now:if state.demo_mode&&std::env::args().any(|a|a=="--calendar-reference-demo"){Local::now().date_naive().and_hms_opt(16,2,0).and_then(|v|Local.from_local_datetime(&v).earliest()).unwrap_or_else(Local::now)}else{Local::now()},
         schedule_open: state.schedule_open,
+        schedule_editing_id: state
+            .schedule_editing
+            .as_ref()
+            .map(|edit| edit.local_event_id.clone()),
+        schedule_editing_series: state
+            .schedule_editing
+            .as_ref()
+            .is_some_and(|edit| edit.editing_series),
+        schedule_edit_loading: state
+            .schedule_editing
+            .as_ref()
+            .is_some_and(|edit| edit.loading),
+        schedule_edit_load_failed: state.schedule_editing.as_ref().is_some_and(|edit| {
+            !state.demo_mode && !edit.loading && edit.fetched.is_none()
+        }),
+        schedule_all_day: state.schedule_all_day,
         schedule_subject: state.schedule_subject.clone(),
         schedule_date: state.schedule_date.clone(),
         schedule_start: state.schedule_start.clone(),
@@ -292,9 +317,10 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
                 let day=event.date_key().and_then(|key|chrono::NaiveDate::parse_from_str(&key,"%Y-%m-%d").ok()).map(|date|(date-first).num_days());
                 let at=details_position(size,if show_sidebar{CALENDAR_PANE_WIDTH+1.0}else{0.0},if content_width>=760.0{day}else{None},state.calendar_mode.days(),iced::Size::new(card_width,card_height));
                 let can_chat=event.join_url.as_deref().and_then(calendar::join_thread_id).is_some_and(|thread|state.known_chats.contains(&thread));
+                let removing = state.calendar_removing_event_id.as_deref() == Some(event.id.as_str());
                 stack![
                     mouse_area(container(space::horizontal()).width(Fill).height(Fill)).on_press(AppMessage::CloseCalendarEvent),
-                    container(iced::widget::opaque(details(event,state.now,can_chat,card_width,card_height)))
+                    container(iced::widget::opaque(details(event,state.now,can_chat,removing,state.calendar_remove_error.as_deref(),card_width,card_height)))
                         .padding(iced::Padding{top:at.y,left:at.x,..Default::default()}).width(Fill).height(Fill),
                 ].width(Fill).height(Fill).into()
             }).unwrap_or_else(||space::vertical().into())
@@ -792,7 +818,7 @@ fn detail_when(event:&CalendarEvent)->String {
     });
     [date,event.time_range()].into_iter().flatten().collect::<Vec<_>>().join("  ")
 }
-fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,width:f32,height:f32)->iced::widget::Container<'static,AppMessage> {
+fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removing:bool,remove_error:Option<&str>,width:f32,height:f32)->iced::widget::Container<'static,AppMessage> {
     let when=detail_when(event);
     let mut heading=column![row![text(event.subject.clone()).size(24).font(semibold()).width(Fill),
         hint(button(icon_tone(Icon::Dismiss,Tone::Secondary,18.0)).padding(3).on_press(AppMessage::CloseCalendarEvent)
@@ -800,11 +826,93 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,width:
     if let Some(label)=event.temporal_label(now){heading=heading.push(row![icon_tone(Icon::Clock,if event.cancelled{Tone::Danger}else{Tone::Accent},12.),text(label).size(14).style(ui_text(if event.cancelled{Tone::Danger}else{Tone::Accent}))].spacing(5).align_y(Alignment::Center));}
     let mut actions=row![].spacing(8).align_y(Alignment::Center);
     if let Some(link)=event.join_url.as_ref().filter(|link|!event.cancelled&&calendar::valid_teams_join_url(link)) {
-        actions=actions.push(button(row![icon_tone(Icon::Camera,Tone::CalendarButtonText,18.),text(tr("Join meeting")).size(16).font(semibold())].spacing(7).align_y(Alignment::Center))
-            .padding([8,14]).on_press(AppMessage::OpenCalendarMeeting(link.clone())).style(ui_button(Tone::CalendarAccent,Tone::SelectedHover,Tone::CalendarButtonText,4.0)));
+        actions=actions.push(button(row![icon_tone(Icon::Camera,Tone::CalendarButtonText,16.),text(tr("Join meeting")).size(14).font(semibold())].spacing(6).align_y(Alignment::Center))
+            .padding([8,12]).on_press(AppMessage::OpenCalendarMeeting(link.clone())).style(ui_button(Tone::CalendarAccent,Tone::SelectedHover,Tone::CalendarButtonText,4.0)));
     }
-    if can_chat && !event.cancelled {actions=actions.push(button(row![icon_tone(Icon::Chat,Tone::Text,18.),text("Chat").size(16).font(semibold())].spacing(7).align_y(Alignment::Center)).padding([8,16]).on_press(AppMessage::OpenCalendarEventChat(event.id.clone())).style(|theme,status|{let mut style=ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)(theme,status);style.border=iced::Border::default().rounded(4).width(1).color(crate::appearance::tone(theme,Tone::MenuBorder));style}));}
-    heading=heading.push(actions);
+    let secondary_outline = |theme: &iced::Theme, status| {
+        let mut style = ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)(theme, status);
+        style.border = iced::Border::default()
+            .rounded(4)
+            .width(1)
+            .color(crate::appearance::tone(theme, Tone::MenuBorder));
+        style
+    };
+    if event.cancelled {
+        actions = actions.push(
+            button(
+                text(if removing {
+                    tr("Removing…")
+                } else {
+                    tr("Remove event")
+                })
+                .size(14)
+                .font(semibold()),
+            )
+            .padding([8, 14])
+            .on_press_maybe((!removing).then_some(AppMessage::RemoveCalendarEvent(event.id.clone())))
+            .style(secondary_outline),
+        );
+    }
+    if can_chat && !event.cancelled {
+        actions=actions.push(button(row![icon_tone(Icon::Chat,Tone::Text,16.),text("Chat").size(14).font(semibold())].spacing(6).align_y(Alignment::Center)).padding([8,12]).on_press(AppMessage::OpenCalendarEventChat(event.id.clone())).style(secondary_outline));
+    }
+    if event.can_edit() {
+        if event.editable_series_id().is_some() {
+            actions = actions.push(
+                button(
+                    row![
+                        icon_tone(Icon::Edit, Tone::Text, 16.),
+                        text(tr("Edit occurrence")).size(14).font(semibold())
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 10])
+                .on_press(AppMessage::OpenEditCalendarEvent {
+                    event_id: event.id.clone(),
+                    series: false,
+                })
+                .style(secondary_outline),
+            );
+            actions = actions.push(
+                button(
+                    row![
+                        icon_tone(Icon::Edit, Tone::Text, 16.),
+                        text(tr("Edit series")).size(14).font(semibold())
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 10])
+                .on_press(AppMessage::OpenEditCalendarEvent {
+                    event_id: event.id.clone(),
+                    series: true,
+                })
+                .style(secondary_outline),
+            );
+        } else {
+            actions = actions.push(
+                button(
+                    row![
+                        icon_tone(Icon::Edit, Tone::Text, 16.),
+                        text(tr("Edit")).size(14).font(semibold())
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 12])
+                .on_press(AppMessage::OpenEditCalendarEvent {
+                    event_id: event.id.clone(),
+                    series: false,
+                })
+                .style(secondary_outline),
+            );
+        }
+    }
+    heading=heading.push(actions.wrap());
+    if let Some(error) = remove_error {
+        heading = heading.push(text(error.to_owned()).size(13).style(ui_text(Tone::Danger)));
+    }
     let section=|icon,value:String|row![container(icon_tone(icon,Tone::Secondary,20.)).width(24),text(value).size(16).style(ui_text(Tone::Text)).width(Fill)].spacing(10).align_y(Alignment::Start);
     let mut body=column![heading,crate::divider()].spacing(20);
     if !when.is_empty(){body=body.push(section(Icon::Clock,when));}
@@ -812,6 +920,36 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,width:
     else if event.is_online{body=body.push(section(Icon::Location,tr("Microsoft Teams meeting").into()));}
     if let Some(organizer)=event.organizer.as_ref().filter(|v|!v.trim().is_empty()) {
         body=body.push(crate::divider()).push(section(Icon::GroupMembers,crate::i18n::format("Organizer · {name}", &[("name", organizer)])));
+    }
+    if !event.attendees.is_empty() {
+        let names = event
+            .attendees
+            .iter()
+            .take(8)
+            .map(|person| {
+                if person.required {
+                    person.name.clone()
+                } else {
+                    format!("{} ({})", person.name, tr("Optional"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if event.attendees.len() > 8 {
+            format!(" +{}", event.attendees.len() - 8)
+        } else {
+            String::new()
+        };
+        body = body.push(section(
+            Icon::GroupMembers,
+            crate::i18n::format(
+                "Attendees ({count}) · {names}",
+                &[
+                    ("count", &event.attendees.len()),
+                    ("names", &format!("{names}{suffix}")),
+                ],
+            ),
+        ));
     }
     if let Some(preview)=event.preview.as_ref().filter(|v|!v.trim().is_empty()) {
         body=body.push(crate::divider()).push(section(Icon::Description,crate::preview_line(preview,480)));
@@ -858,7 +996,7 @@ fn period_label(first: chrono::NaiveDate, last: chrono::NaiveDate) -> String {
     }
 }
 fn draft_block(state: &Model, date: chrono::NaiveDate) -> Option<(u16, u16, String)> {
-    if !state.schedule_open {
+    if !state.schedule_open || state.schedule_all_day {
         return None;
     }
     let parsed = calendar::parse_schedule_date(&state.schedule_date).ok()?;
@@ -878,81 +1016,99 @@ fn draft_block(state: &Model, date: chrono::NaiveDate) -> Option<(u16, u16, Stri
     Some((start, end, label))
 }
 
-fn schedule_line<'a>(content: impl Into<Element<'a, AppMessage>>) -> Element<'a, AppMessage> {
-    column![
-        content.into(),
-        container(space::horizontal())
-            .height(1)
-            .width(Fill)
-            .style(|theme: &iced::Theme| {
-                let mut style = container::Style::default();
-                style.background =
-                    Some(theme.extended_palette().background.weak.color.into());
-                style
-            }),
+fn attendee_initials(name: &str, email: &str) -> String {
+    let source = if name.trim().is_empty() { email } else { name };
+    let parts: Vec<&str> = source
+        .split(|c: char| c.is_whitespace() || matches!(c, '.' | '_' | '-' | '@'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut out = String::new();
+    if let Some(first) = parts.first().and_then(|p| p.chars().next()) {
+        out.extend(first.to_uppercase());
+    }
+    if parts.len() > 1 {
+        if let Some(last) = parts.last().and_then(|p| p.chars().next()) {
+            out.extend(last.to_uppercase());
+        }
+    } else if let Some(second) = parts.first().and_then(|p| p.chars().nth(1)) {
+        out.extend(second.to_uppercase());
+    }
+    if out.is_empty() { "?".into() } else { out }
+}
+
+fn attendee_avatar_badge(name: &str, email: &str, size: f32) -> Element<'static, AppMessage> {
+    const PALETTE: [u32; 8] = [
+        0x4f6bed, 0x008272, 0x8764b8, 0xc239b3, 0xca5010, 0x038387, 0x498205, 0x7a7574,
+    ];
+    let hash = email
+        .bytes()
+        .chain(name.bytes())
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(usize::from(b)));
+    let color = crate::appearance::rgb(PALETTE[hash % PALETTE.len()]);
+    let initials = attendee_initials(name, email);
+    let font_size = (size * 0.42).round().max(10.0);
+    container(text(initials).size(font_size).font(semibold()).color(iced::Color::WHITE))
+        .width(size)
+        .height(size)
+        .center_x(size)
+        .center_y(size)
+        .style(move |_| container::Style {
+            background: Some(color.into()),
+            border: iced::Border::default().rounded(size / 2.0),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn schedule_field_row<'a>(
+    icon: Icon,
+    content: impl Into<Element<'a, AppMessage>>,
+) -> Element<'a, AppMessage> {
+    row![
+        container(icon_tone(icon, Tone::Secondary, 18.0))
+            .width(24)
+            .padding(iced::Padding { top: 8.0, ..Default::default() }),
+        container(content).width(Fill),
     ]
+    .spacing(10)
+    .align_y(Alignment::Start)
     .width(Fill)
     .into()
 }
 
 fn schedule_dialog(state: &Model) -> Element<'static, AppMessage> {
-    let when = format!(
-        "{}    {} – {}",
-        calendar::schedule_day_label(&state.schedule_date),
-        state.schedule_start,
-        state.schedule_end
-    );
-    let mut people = column![].spacing(4);
-    for (index, person) in state.schedule_attendees.iter().enumerate() {
-        people = people.push(
-            row![
-                text(person.name.clone()).size(13).width(Fill),
-                button(text(if person.required { tr("Required") } else { tr("Optional") }).size(12))
-                    .padding([2, 8])
-                    .on_press(AppMessage::ScheduleAttendeeRequired(index, !person.required))
-                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Secondary, 4.0)),
-                button(text("×").size(14))
-                    .padding([2, 6])
-                    .on_press(AppMessage::ScheduleRemoveAttendee(index))
-                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
-            ]
-            .align_y(Alignment::Center),
-        );
-    }
-    if state.schedule_people_loading {
-        people = people.push(text(tr("Finding people…")).size(12).style(ui_text(Tone::Muted)));
-    }
-    for person in &state.schedule_people_results {
-        people = people.push(
-            button(
-                column![
-                    text(person.name.clone()).size(13),
-                    text(person.email.clone()).size(11).style(ui_text(Tone::Muted)),
-                ]
-                .spacing(1),
-            )
-            .width(Fill)
-            .padding([4, 2])
-            .on_press(AppMessage::SchedulePickPerson(
-                person.name.clone(),
-                person.email.clone(),
-            ))
-            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
-        );
-    }
+    let editing = state.schedule_editing_id.is_some();
+    let locked = state.schedule_busy || state.schedule_edit_loading || state.schedule_edit_load_failed;
+    let dialog_title = if editing {
+        if state.schedule_editing_series {
+            tr("Edit series")
+        } else {
+            tr("Edit event")
+        }
+    } else {
+        tr("New event")
+    };
     let mut tools = row![
         container(text(tr("Event")).size(13).style(ui_text(Tone::Text)))
             .padding([6, 10])
             .style(ui_surface(Tone::Hover, false, 4.0)),
-        pick_list(
-            calendar::ScheduleRepeat::ALL,
-            Some(state.schedule_repeat),
-            AppMessage::ScheduleRepeatChanged,
-        )
-        .text_size(13)
-        .padding([4, 8])
-        .width(130)
-        .style(crate::appearance::ui_pick_list()),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if !editing {
+        tools = tools.push(
+            pick_list(
+                calendar::ScheduleRepeat::ALL,
+                Some(state.schedule_repeat),
+                AppMessage::ScheduleRepeatChanged,
+            )
+            .text_size(13)
+            .padding([4, 8])
+            .width(130)
+            .style(crate::appearance::ui_pick_list()),
+        );
+    }
+    tools = tools.push(
         pick_list(
             calendar::ScheduleShowAs::ALL,
             Some(state.schedule_show_as),
@@ -962,31 +1118,33 @@ fn schedule_dialog(state: &Model) -> Element<'static, AppMessage> {
         .padding([4, 8])
         .width(150)
         .style(crate::appearance::ui_pick_list()),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    if state.schedule_repeat != calendar::ScheduleRepeat::Once {
-        tools = tools.push(
-            text_input(tr("Until"), &state.schedule_repeat_until)
-                .on_input(AppMessage::ScheduleRepeatUntilChanged)
-                .padding([4, 8])
-                .size(13)
-                .width(110),
-        );
+    );
+    if !editing && state.schedule_repeat != calendar::ScheduleRepeat::Once {
+        let mut until_input = text_input(tr("Until"), &state.schedule_repeat_until)
+            .padding([4, 8])
+            .size(13)
+            .width(110)
+            .style(crate::appearance::ui_input(true));
+        if !locked {
+            until_input = until_input.on_input(AppMessage::ScheduleRepeatUntilChanged);
+        }
+        tools = tools.push(until_input);
+    }
+    let mut body_input = text_input(tr("Add a description"), &state.schedule_body)
+        .padding([8, 10])
+        .size(14)
+        .width(Fill)
+        .style(|theme, status| {
+            let mut style = crate::appearance::ui_input(false)(theme, status);
+            style.border.width = 0.0;
+            style
+        });
+    if !locked {
+        body_input = body_input.on_input(AppMessage::ScheduleBodyChanged);
     }
     let description = container(
         column![
-            text_input(tr("Add a description"), &state.schedule_body)
-                .on_input(AppMessage::ScheduleBodyChanged)
-                .padding([8, 10])
-                .size(14)
-                .width(Fill)
-                .style(|theme, status| {
-                    let mut style = iced::widget::text_input::default(theme, status);
-                    style.background = iced::Color::TRANSPARENT.into();
-                    style.border.width = 0.0;
-                    style
-                }),
+            body_input,
             space::vertical(),
             container(
                 text("B   I   U   S   •   ≡")
@@ -997,113 +1155,401 @@ fn schedule_dialog(state: &Model) -> Element<'static, AppMessage> {
             .padding([6, 10])
             .style(ui_surface(Tone::Canvas, false, 0.0)),
         ]
-        .height(168),
+        .height(148),
     )
     .width(Fill)
-    .height(168)
-    .style(ui_surface(Tone::Canvas, true, 4.0));
-    let mut form = column![
-        tools,
-        schedule_line(
-            text_input(tr("Add a title"), &state.schedule_subject)
-                .id("schedule-subject")
-                .on_input(AppMessage::ScheduleSubjectChanged)
-                .padding([10, 2])
-                .size(16)
-                .width(Fill)
-                .style(plain_input),
-        ),
-        schedule_line(
-            text_input(
-                tr("Invite required attendees"),
-                &state.schedule_people_query,
-            )
-            .on_input(AppMessage::SchedulePeopleQuery)
-            .on_submit(AppMessage::ScheduleCommitPerson)
-            .padding([8, 2])
-            .size(14)
-            .width(Fill)
-            .style(plain_input),
-        ),
-        people,
-        schedule_line(
-            row![
-                text(when).size(14).style(ui_text(Tone::Text)).width(Fill),
-                text(tr("Scheduling assistant")).size(13).style(ui_text(Tone::Muted)),
+    .height(148)
+    .style(ui_surface(Tone::Canvas, true, 6.0));
+    let mut subject_input = text_input(tr("Add a title"), &state.schedule_subject)
+        .id("schedule-subject")
+        .padding([8, 10])
+        .size(16)
+        .width(Fill)
+        .style(crate::appearance::ui_input(true));
+    if !locked {
+        subject_input = subject_input.on_input(AppMessage::ScheduleSubjectChanged);
+    }
+
+    // Attendees section: added attendees as compact rounded pills clearly
+    // separated from the search input and elevated suggestions dropdown.
+    let mut attendees_section = column![].spacing(8).width(Fill);
+    if !state.schedule_attendees.is_empty() {
+        let mut chips = row![].spacing(6).align_y(Alignment::Center);
+        for (index, person) in state.schedule_attendees.iter().enumerate() {
+            let display_name = crate::preview_line(&person.name, 26);
+            let role_hint = if person.required {
+                tr("Required (click to make optional)")
+            } else {
+                tr("Optional (click to make required)")
+            };
+            let pill_row = row![
+                attendee_avatar_badge(&person.name, &person.email, 22.0),
+                hint(
+                    button(
+                        row![
+                            text(display_name)
+                                .size(12)
+                                .style(ui_text(Tone::Text)),
+                            text(if person.required {
+                                ""
+                            } else {
+                                " · opt"
+                            })
+                            .size(11)
+                            .style(ui_text(Tone::Muted)),
+                        ]
+                        .spacing(0)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([2, 4])
+                    .on_press_maybe(
+                        (!locked)
+                            .then_some(AppMessage::ScheduleAttendeeRequired(index, !person.required))
+                    )
+                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+                    role_hint,
+                ),
+                hint(
+                    button(text("×").size(14))
+                        .padding([0, 5])
+                        .on_press_maybe((!locked).then_some(AppMessage::ScheduleRemoveAttendee(index)))
+                        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Secondary, 10.0)),
+                    tr("Remove attendee"),
+                ),
             ]
-            .align_y(Alignment::Center)
-            .padding([8, 2]),
-        ),
-        schedule_line(
-            text_input(tr("Add a room or location"), &state.schedule_location)
-                .on_input(AppMessage::ScheduleLocationChanged)
-                .padding([8, 2])
-                .size(14)
-                .width(Fill)
-                .style(plain_input),
-        ),
-        row![
-            checkbox(state.schedule_online)
-                .size(16)
-                .on_toggle(AppMessage::ScheduleOnlineChanged),
-            text(tr("Microsoft Teams meeting"))
-                .size(14)
-                .style(ui_text(Tone::Text)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .padding([6, 0]),
-        description,
-        button(
-            row![text(tr("Add an agenda")).size(14)]
-                .width(Fill)
-                .padding([8, 4]),
+            .spacing(4)
+            .align_y(Alignment::Center);
+            let chip = container(pill_row)
+                .padding([3, 6])
+                .style(|theme: &iced::Theme| {
+                    let mut style = ui_surface(Tone::Surface, true, 14.0)(theme);
+                    style.border.color = crate::appearance::tone(theme, Tone::MenuBorder);
+                    style
+                });
+            chips = chips.push(chip);
+        }
+        let header_label = crate::i18n::format(
+            "Attendees ({count})",
+            &[("count", &state.schedule_attendees.len())],
+        );
+        let chips_box = container(
+            scrollable(
+                container(chips.wrap().vertical_spacing(6))
+                    .padding(iced::Padding {
+                        top: 2.0,
+                        right: 10.0,
+                        bottom: 2.0,
+                        left: 2.0,
+                    })
+                    .width(Fill),
+            )
+            .height(iced::Length::Shrink)
+            .style(ui_scroll),
         )
         .width(Fill)
-        .on_press(AppMessage::ScheduleAddAgenda)
-        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Secondary, 4.0)),
+        .max_height(132.0)
+        .padding(8)
+        .style(ui_surface(Tone::Canvas, true, 6.0));
+        attendees_section = attendees_section
+            .push(
+                text(header_label)
+                    .size(12)
+                    .font(semibold())
+                    .style(ui_text(Tone::Secondary)),
+            )
+            .push(chips_box);
+    }
+
+    let mut invite_input = text_input(
+        tr("Invite required attendees"),
+        &state.schedule_people_query,
+    )
+    .padding([8, 10])
+    .size(14)
+    .width(Fill)
+    .style(crate::appearance::ui_input(true));
+    if !locked {
+        invite_input = invite_input
+            .on_input(AppMessage::SchedulePeopleQuery)
+            .on_submit(AppMessage::ScheduleCommitPerson);
+    }
+    let can_commit_person = !locked && !state.schedule_people_query.trim().is_empty();
+    let invite_row = row![
+        invite_input,
+        button(text(tr("Add")).size(12).font(semibold()))
+            .padding([7, 12])
+            .on_press_maybe(can_commit_person.then_some(AppMessage::ScheduleCommitPerson))
+            .style(ui_button(Tone::Hover, Tone::SelectedHover, Tone::Text, 6.0)),
     ]
-    .spacing(10)
-    .width(Fill);
+    .spacing(8)
+    .align_y(Alignment::Center);
+    attendees_section = attendees_section.push(invite_row);
+
+    let filtered_results: Vec<&calendar::ScheduleAttendee> = state
+        .schedule_people_results
+        .iter()
+        .filter(|candidate| {
+            !state
+                .schedule_attendees
+                .iter()
+                .any(|added| added.email.eq_ignore_ascii_case(&candidate.email))
+        })
+        .collect();
+    if state.schedule_people_loading || !filtered_results.is_empty() {
+        let mut dropdown = column![].spacing(4).width(Fill);
+        dropdown = dropdown.push(
+            container(
+                text(if state.schedule_people_loading {
+                    tr("Finding people…")
+                } else {
+                    tr("Suggested people")
+                })
+                .size(11)
+                .font(semibold())
+                .style(ui_text(Tone::Muted)),
+            )
+            .padding([2, 6]),
+        );
+        for person in filtered_results {
+            dropdown = dropdown.push(
+                button(
+                    row![
+                        attendee_avatar_badge(&person.name, &person.email, 28.0),
+                        column![
+                            text(person.name.clone())
+                                .size(13)
+                                .font(semibold())
+                                .style(ui_text(Tone::Text)),
+                            text(person.email.clone())
+                                .size(11)
+                                .style(ui_text(Tone::Muted)),
+                        ]
+                        .spacing(1)
+                        .width(Fill),
+                        container(
+                            text(format!("+ {}", tr("Add")))
+                                .size(11)
+                                .font(semibold())
+                                .style(ui_text(Tone::Accent)),
+                        )
+                        .padding([3, 8])
+                        .style(ui_surface(Tone::Hover, false, 4.0)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .width(Fill),
+                )
+                .width(Fill)
+                .padding([6, 8])
+                .on_press_maybe((!locked).then_some(AppMessage::SchedulePickPerson(
+                    person.name.clone(),
+                    person.email.clone(),
+                )))
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 5.0)),
+            );
+        }
+        let dropdown_card = container(
+            scrollable(dropdown.padding(iced::Padding {
+                right: 6.0,
+                ..Default::default()
+            }))
+            .height(iced::Length::Shrink)
+            .style(ui_scroll),
+        )
+        .width(Fill)
+        .max_height(210.0)
+        .padding(6)
+        .style(|theme: &iced::Theme| {
+            let mut style = ui_surface(Tone::Card, true, 6.0)(theme);
+            style.border.color = crate::appearance::tone(theme, Tone::MenuBorder);
+            style.shadow = iced::Shadow {
+                color: iced::Color::BLACK.scale_alpha(0.32),
+                offset: iced::Vector::new(0.0, 4.0),
+                blur_radius: 12.0,
+            };
+            style
+        });
+        attendees_section = attendees_section.push(dropdown_card);
+    }
+
+    let mut date_input = text_input("YYYY-MM-DD", &state.schedule_date)
+        .padding([6, 8])
+        .size(13)
+        .width(108)
+        .style(crate::appearance::ui_input(true));
+    if !locked {
+        date_input = date_input.on_input(AppMessage::ScheduleDateChanged);
+    }
+    let mut when_row = row![
+        hint(
+            button(icon_tone(Icon::ChevronLeft, Tone::Secondary, 14.0))
+                .padding(5)
+                .on_press_maybe((!locked).then_some(AppMessage::ScheduleDateStep(-1)))
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+            tr("Previous day"),
+        ),
+        date_input,
+        hint(
+            button(icon_tone(Icon::ChevronRight, Tone::Secondary, 14.0))
+                .padding(5)
+                .on_press_maybe((!locked).then_some(AppMessage::ScheduleDateStep(1)))
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+            tr("Next day"),
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    if state.schedule_all_day {
+        when_row = when_row.push(
+            container(text(tr("All day")).size(12).style(ui_text(Tone::Secondary)))
+                .padding([4, 8])
+                .style(ui_surface(Tone::Hover, false, 4.0)),
+        );
+    } else {
+        let mut start_input = text_input("HH:MM", &state.schedule_start)
+            .padding([6, 8])
+            .size(13)
+            .width(66)
+            .style(crate::appearance::ui_input(true));
+        let mut end_input = text_input("HH:MM", &state.schedule_end)
+            .padding([6, 8])
+            .size(13)
+            .width(66)
+            .style(crate::appearance::ui_input(true));
+        if !locked {
+            start_input = start_input.on_input(AppMessage::ScheduleStartChanged);
+            end_input = end_input.on_input(AppMessage::ScheduleEndChanged);
+        }
+        when_row = when_row
+            .push(start_input)
+            .push(text("–").size(13).style(ui_text(Tone::Muted)))
+            .push(end_input);
+    }
+    when_row = when_row.push(
+        text(calendar::schedule_day_label(&state.schedule_date))
+            .size(12)
+            .style(ui_text(Tone::Muted))
+            .width(Fill),
+    );
+    let mut location_input = text_input(tr("Add a room or location"), &state.schedule_location)
+        .padding([8, 10])
+        .size(14)
+        .width(Fill)
+        .style(crate::appearance::ui_input(true));
+    if !locked {
+        location_input = location_input.on_input(AppMessage::ScheduleLocationChanged);
+    }
+    let mut online_toggle = checkbox(state.schedule_online).size(16);
+    if !locked {
+        online_toggle = online_toggle.on_toggle(AppMessage::ScheduleOnlineChanged);
+    }
+    let mut form = column![tools].spacing(12).width(Fill);
+    if state.schedule_editing_series {
+        form = form.push(
+            container(
+                text(tr("You are editing the series."))
+                    .size(13)
+                    .style(ui_text(Tone::Secondary)),
+            )
+            .width(Fill)
+            .padding([8, 12])
+            .style(ui_surface(Tone::Canvas, true, 6.0)),
+        );
+    }
+    form = form
+        .push(schedule_field_row(Icon::Edit, subject_input))
+        .push(schedule_field_row(Icon::GroupMembers, attendees_section))
+        .push(schedule_field_row(Icon::Clock, when_row.padding([2, 0])))
+        .push(schedule_field_row(Icon::Location, location_input))
+        .push(schedule_field_row(
+            Icon::Camera,
+            row![
+                online_toggle,
+                text(tr("Microsoft Teams meeting"))
+                    .size(14)
+                    .style(ui_text(Tone::Text)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .padding([6, 0]),
+        ))
+        .push(schedule_field_row(Icon::Description, description))
+        .push(
+            button(
+                row![text(tr("Add an agenda")).size(14)]
+                    .width(Fill)
+                    .padding([8, 4]),
+            )
+            .width(Fill)
+            .on_press_maybe((!locked).then_some(AppMessage::ScheduleAddAgenda))
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Secondary, 4.0)),
+        );
+    if state.schedule_edit_loading {
+        form = form.push(
+            text(tr("Loading event details…"))
+                .size(13)
+                .style(ui_text(Tone::Secondary)),
+        );
+    }
     if let Some(error) = &state.schedule_error {
-        form = form.push(text(error.clone()).size(13).style(ui_text(Tone::Danger)));
+        let mut err_row = row![text(error.clone()).size(13).style(ui_text(Tone::Danger)).width(Fill)]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        if state.schedule_edit_load_failed {
+            err_row = err_row.push(
+                button(text(tr("Try again")).size(13))
+                    .padding([4, 10])
+                    .on_press(AppMessage::RetryLoadEditCalendarEvent)
+                    .style(ui_button(Tone::Hover, Tone::SelectedHover, Tone::Text, 4.0)),
+            );
+        }
+        form = form.push(err_row);
     }
     let card = column![
         row![
-            text(tr("New event")).size(18).font(semibold()).width(Fill),
+            text(dialog_title).size(18).font(semibold()).width(Fill),
             button(text("×").size(18))
                 .padding(4)
                 .on_press_maybe((!state.schedule_busy).then_some(AppMessage::CloseSchedule))
                 .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
         ]
         .align_y(Alignment::Center),
+        crate::divider(),
         row![
-            scrollable(form).height(540).width(Fill),
+            scrollable(
+                container(form)
+                    .padding(iced::Padding {
+                        right: 14.0,
+                        ..Default::default()
+                    })
+                    .width(Fill),
+            )
+            .height(540)
+            .width(Fill)
+            .style(ui_scroll),
             schedule_day_preview(state),
         ]
-        .spacing(18)
+        .spacing(16)
         .align_y(Alignment::Start),
     ]
-    .spacing(14)
-    .width(920);
+    .spacing(12)
+    .width(940);
     container(card)
         .padding(18)
-        .width(960)
+        .width(980)
         .style(ui_surface(Tone::Surface, true, 8.0))
         .into()
 }
 
-fn plain_input(theme: &iced::Theme, status: iced::widget::text_input::Status) -> iced::widget::text_input::Style {
-    let mut style = iced::widget::text_input::default(theme, status);
-    style.background = iced::Color::TRANSPARENT.into();
-    style.border.width = 0.0;
-    style
-}
-
 fn schedule_day_preview(state: &Model) -> Element<'static, AppMessage> {
+    let locked = state.schedule_busy || state.schedule_edit_loading || state.schedule_edit_load_failed;
     let date = calendar::parse_schedule_date(&state.schedule_date).ok();
-    let start = calendar::clock_minutes(&state.schedule_start);
-    let end = calendar::clock_minutes(&state.schedule_end);
+    let start = (!state.schedule_all_day)
+        .then(|| calendar::clock_minutes(&state.schedule_start))
+        .flatten();
+    let end = (!state.schedule_all_day)
+        .then(|| calendar::clock_minutes(&state.schedule_end))
+        .flatten();
     let range = match (start, end) {
         (Some(start), Some(end)) => {
             let end = if end <= start {
@@ -1119,6 +1565,7 @@ fn schedule_day_preview(state: &Model) -> Element<'static, AppMessage> {
     let events: Vec<(u16, u16, String)> = state
         .calendar_events
         .iter()
+        .filter(|event| state.schedule_editing_id.as_deref() != Some(event.id.as_str()))
         .filter(|event| date_key.as_deref() == event.date_key().as_deref())
         .filter_map(|event| {
             let (start, end) = event.local_span()?;
@@ -1155,7 +1602,7 @@ fn schedule_day_preview(state: &Model) -> Element<'static, AppMessage> {
                     .width(Fill)
                     .height(SCHEDULE_HALF)
                     .padding([2, 8])
-                    .on_press_maybe(date.map(|date| AppMessage::ScheduleAt(date, minute)))
+                    .on_press_maybe((!locked).then_some(date).flatten().map(|date| AppMessage::ScheduleAt(date, minute)))
                     .style(move |theme, status| {
                         let mut style = ui_button(
                             if selected {
@@ -1186,19 +1633,33 @@ fn schedule_day_preview(state: &Model) -> Element<'static, AppMessage> {
             );
         }
     }
+    let save_label = if state.schedule_busy {
+        tr("Saving…")
+    } else if state.schedule_editing_id.is_some() {
+        tr("Save changes")
+    } else {
+        tr("Save")
+    };
     column![
         row![
             text(calendar::schedule_preview_heading(&state.schedule_date))
                 .size(13)
                 .style(ui_text(Tone::Text))
                 .width(Fill),
-            button(text(if state.schedule_busy { tr("Saving…") } else { tr("Save") }).size(13))
+            button(text(save_label).size(13))
                 .padding([6, 14])
-                .on_press_maybe((!state.schedule_busy).then_some(AppMessage::SubmitSchedule))
+                .on_press_maybe((!locked).then_some(AppMessage::SubmitSchedule))
                 .style(ui_button(Tone::Primary, Tone::Primary, Tone::OnPrimary, 4.0)),
         ]
         .align_y(Alignment::Center),
-        scrollable(hours)
+        scrollable(
+            container(hours)
+                .padding(iced::Padding {
+                    right: 10.0,
+                    ..Default::default()
+                })
+                .width(Fill),
+        )
             .id("schedule-hours")
             .height(500)
             .width(220)

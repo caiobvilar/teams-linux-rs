@@ -12,9 +12,71 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-pub const WIDTH: u32 = 640;
-pub const HEIGHT: u32 = 480;
+pub const WIDTH: u32 = 1280;
+pub const HEIGHT: u32 = 720;
 const FRAME_BYTES: usize = WIDTH as usize * HEIGHT as usize * 4;
+
+/// Probe whether a Linux V4L2 camera advertises MJPEG at `WIDTH x HEIGHT`
+/// (typically 30 fps vs 5 fps uncompressed YUYV on UVC HD webcams).
+fn supports_hd_mjpeg(path: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // Linux UAPI `VIDIOC_ENUM_FRAMESIZES` = _IOWR('V', 74, struct v4l2_frmsizeenum)
+        const VIDIOC_ENUM_FRAMESIZES: libc::Ioctl = 0xc02c_564a_u32 as libc::Ioctl;
+        const V4L2_PIX_FMT_MJPEG: u32 = u32::from_le_bytes(*b"MJPG");
+        const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
+        const V4L2_FRMSIZE_TYPE_CONTINUOUS: u32 = 2;
+        const V4L2_FRMSIZE_TYPE_STEPWISE: u32 = 3;
+
+        #[repr(C)]
+        struct V4l2FrmsizeEnum {
+            index: u32,
+            pixel_format: u32,
+            kind: u32,
+            data: [u32; 6],
+            reserved: [u32; 2],
+        }
+
+        let Ok(file) = std::fs::OpenOptions::new().read(true).open(path) else {
+            return false;
+        };
+        let fd = file.as_raw_fd();
+        for index in 0..64u32 {
+            let mut size = V4l2FrmsizeEnum {
+                index,
+                pixel_format: V4L2_PIX_FMT_MJPEG,
+                kind: 0,
+                data: [0; 6],
+                reserved: [0; 2],
+            };
+            let rc = unsafe { libc::ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &mut size) };
+            if rc != 0 {
+                break;
+            }
+            match size.kind {
+                V4L2_FRMSIZE_TYPE_DISCRETE if size.data[0] == WIDTH && size.data[1] == HEIGHT => {
+                    return true;
+                }
+                V4L2_FRMSIZE_TYPE_CONTINUOUS | V4L2_FRMSIZE_TYPE_STEPWISE
+                    if size.data[0] <= WIDTH
+                        && WIDTH <= size.data[1]
+                        && size.data[3] <= HEIGHT
+                        && HEIGHT <= size.data[4] =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
@@ -119,6 +181,7 @@ impl Preview {
         {
             return Err("A câmera selecionada não está disponível.".into());
         }
+        let hd_mjpeg = supports_hd_mjpeg(&device.path);
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-hide_banner",
@@ -127,14 +190,21 @@ impl Preview {
             "-nostdin",
             "-f",
             "v4l2",
-            "-framerate",
-            "30",
-            "-video_size",
-            "640x480",
-            "-i",
-            &device.path,
         ]);
-        Self::spawn(cmd, cancellation, true, blur)
+        if hd_mjpeg {
+            cmd.args([
+                "-input_format",
+                "mjpeg",
+                "-framerate",
+                "30",
+                "-video_size",
+                "1280x720",
+            ]);
+        } else {
+            cmd.args(["-framerate", "30", "-video_size", "640x480"]);
+        }
+        cmd.args(["-i", &device.path]);
+        Self::spawn(cmd, cancellation, true, !hd_mjpeg, blur)
     }
     /// Latest camera frame for the in-call self-view. No output frame rate:
     /// pacing the decoded H.264 made motion lag the camera.
@@ -160,6 +230,7 @@ impl Preview {
         {
             return Err("A câmera selecionada não está disponível.".into());
         }
+        let hd_mjpeg = supports_hd_mjpeg(&device.path);
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-hide_banner",
@@ -180,16 +251,21 @@ impl Preview {
             "v4l2",
             "-timestamps",
             "abs",
-            "-framerate",
-            "30",
-            "-video_size",
-            "640x480",
-            "-thread_queue_size",
-            "1",
-            "-i",
-            &device.path,
         ]);
-        Self::spawn(cmd, cancellation, false, blur)
+        if hd_mjpeg {
+            cmd.args([
+                "-input_format",
+                "mjpeg",
+                "-framerate",
+                "30",
+                "-video_size",
+                "1280x720",
+            ]);
+        } else {
+            cmd.args(["-framerate", "30", "-video_size", "640x480"]);
+        }
+        cmd.args(["-thread_queue_size", "1", "-i", &device.path]);
+        Self::spawn(cmd, cancellation, false, !hd_mjpeg, blur)
     }
     /// Offline fixture source: no device, account or remote transport.
     pub(crate) fn synthetic() -> Result<Self, String> {
@@ -203,12 +279,13 @@ impl Preview {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=640x480:rate=15",
+            &format!("testsrc2=size={WIDTH}x{HEIGHT}:rate=15"),
         ]);
         Self::spawn(
             command,
             Cancellation::default(),
             true,
+            false,
             crate::background_blur::BlurControl::default(),
         )
     }
@@ -216,15 +293,23 @@ impl Preview {
         mut command: Command,
         cancellation: Cancellation,
         paced: bool,
+        scale_to_hd: bool,
         blur: crate::background_blur::BlurControl,
     ) -> Result<Self, String> {
         if cancellation.is_cancelled() {
             return Err("Captura cancelada.".into());
         }
+        let filter = if scale_to_hd {
+            format!(
+                "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},format=rgba"
+            )
+        } else {
+            "format=rgba".to_owned()
+        };
         command.args([
             "-an",
             "-vf",
-            "format=rgba",
+            &filter,
             "-threads",
             "1",
             "-filter_threads",
@@ -373,6 +458,7 @@ mod tests {
             Command::new("must-not-execute-any-process"),
             cancellation,
             true,
+            false,
             crate::background_blur::BlurControl::default(),
         );
         assert!(matches!(result,Err(ref error) if error == "Captura cancelada."));

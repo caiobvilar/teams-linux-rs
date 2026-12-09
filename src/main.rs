@@ -690,6 +690,8 @@ enum AppMessage {
     CalendarModeChanged(calendar::CalendarView),
     SelectCalendarEvent(String),
     CloseCalendarEvent,
+    RemoveCalendarEvent(String),
+    CalendarEventRemoved(u64, String, Result<TeamsSession, String>),
     RefreshCalendar,
     LoadMoreCalendar,
     ToggleCalendarNewMenu,
@@ -703,10 +705,24 @@ enum AppMessage {
     MeetNowCopied(u64, u64, Result<(), String>),
     MeetNowNew,
     OpenSchedule,
+    OpenEditCalendarEvent {
+        event_id: String,
+        series: bool,
+    },
+    RetryLoadEditCalendarEvent,
+    ScheduleEditLoaded(
+        u64,
+        u64,
+        Result<(TeamsSession, calendar::EditableCalendarEvent), String>,
+    ),
     ScheduleAt(chrono::NaiveDate, u16),
     SchedulePositionHours(f32),
     CloseSchedule,
     ScheduleSubjectChanged(String),
+    ScheduleDateChanged(String),
+    ScheduleDateStep(i64),
+    ScheduleStartChanged(String),
+    ScheduleEndChanged(String),
     ScheduleOnlineChanged(bool),
     SchedulePeopleQuery(String),
     SchedulePeopleLoaded(
@@ -728,6 +744,13 @@ enum AppMessage {
     SubmitSchedule,
     ScheduleCreated(
         u64,
+        Result<(TeamsSession, calendar::CalendarEvent), String>,
+    ),
+    ScheduleUpdated(
+        u64,
+        u64,
+        String,
+        bool,
         Result<(TeamsSession, calendar::CalendarEvent), String>,
     ),
     CalendarLoaded(
@@ -1992,6 +2015,15 @@ struct MeetNowState {
     error: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct ScheduleEditState {
+    local_event_id: String,
+    target_event_id: String,
+    editing_series: bool,
+    loading: bool,
+    fetched: Option<calendar::EditableCalendarEvent>,
+}
+
 struct TeamsApp {
     resizing_sidebar: bool,
     chat_render_revision: u64,
@@ -2153,6 +2185,8 @@ struct TeamsApp {
     calendar_visible: bool,
     calendar_mode: calendar::CalendarView,
     selected_calendar_event: Option<String>,
+    calendar_removing_event_id: Option<String>,
+    calendar_remove_error: Option<String>,
     calendar_events: Vec<calendar::CalendarEvent>,
     calendar_next_link: Option<String>,
     calendar_loaded: bool,
@@ -2162,6 +2196,9 @@ struct TeamsApp {
     calendar_new_menu_open: bool,
     meet_now: MeetNowState,
     schedule_open: bool,
+    schedule_editing: Option<ScheduleEditState>,
+    schedule_edit_sequence: u64,
+    schedule_all_day: bool,
     schedule_subject: String,
     schedule_date: String,
     schedule_start: String,
@@ -5279,6 +5316,8 @@ impl TeamsApp {
             calendar_visible: true,
             calendar_mode,
             selected_calendar_event: None,
+            calendar_removing_event_id: None,
+            calendar_remove_error: None,
             calendar_events: Vec::new(),
             calendar_next_link: None,
             calendar_loaded: false,
@@ -5288,6 +5327,9 @@ impl TeamsApp {
             calendar_new_menu_open: false,
             meet_now: MeetNowState::default(),
             schedule_open: false,
+            schedule_editing: None,
+            schedule_edit_sequence: 0,
+            schedule_all_day: false,
             schedule_subject: String::new(),
             schedule_date: String::new(),
             schedule_start: String::new(),
@@ -9952,7 +9994,7 @@ fn send_meeting_chat(state: &mut TeamsApp) -> Task<AppMessage> {
     let Some(target) = snapshot.chat_target.clone() else { return Task::none(); };
     let previous_attempt = state.retry_sends.get(&target.draft_key()).cloned();
     let Some(join) = state.prejoin.as_mut().filter(|join| join.call_panel == Some(meeting::CallPanel::Chat) && join.chat.target.as_ref() == Some(&target)) else { return Task::none(); };
-    if join.chat.sending || !join.chat.loaded || join.chat.draft.trim().is_empty() { return Task::none(); }
+    if join.chat.sending || join.chat.draft.trim().is_empty() { return Task::none(); }
     let content = join.chat.draft.trim().to_owned();
     if state.demo_mode {
         join.chat.messages.push(GraphMessage { id: format!("demo:{}", join.chat.messages.len()), body: content,
@@ -10070,6 +10112,9 @@ fn reset_schedule_composer(state: &mut TeamsApp) {
     if let Some(cancel) = state.schedule_people_cancel.take() {
         let _ = cancel.send(());
     }
+    state.schedule_editing = None;
+    state.schedule_edit_sequence = state.schedule_edit_sequence.wrapping_add(1);
+    state.schedule_all_day = false;
     state.schedule_subject.clear();
     state.schedule_attendees.clear();
     state.schedule_people_query.clear();
@@ -10081,6 +10126,145 @@ fn reset_schedule_composer(state: &mut TeamsApp) {
     state.schedule_repeat = calendar::ScheduleRepeat::Once;
     state.schedule_repeat_until.clear();
     state.schedule_error = None;
+}
+
+fn schedule_inputs_locked(state: &TeamsApp) -> bool {
+    state.schedule_busy
+        || state
+            .schedule_editing
+            .as_ref()
+            .is_some_and(|edit| edit.loading || (!state.demo_mode && edit.fetched.is_none()))
+}
+
+fn populate_schedule_from_event(state: &mut TeamsApp, event: &calendar::CalendarEvent) {
+    state.schedule_subject = event.subject.clone();
+    state.schedule_all_day = event.all_day;
+    if let Some((date, start, end)) = event.edit_date_and_times() {
+        state.schedule_date = date;
+        state.schedule_start = start;
+        state.schedule_end = end;
+    } else {
+        let (date, start, end) =
+            calendar::default_schedule_fields(state.calendar_anchor, chrono::Local::now());
+        state.schedule_date = date;
+        state.schedule_start = start;
+        state.schedule_end = end;
+    }
+    state.schedule_online = event.is_online;
+    state.schedule_attendees = event.attendees.clone();
+    state.schedule_location = event
+        .location
+        .as_deref()
+        .filter(|loc| !(event.is_online && loc.eq_ignore_ascii_case("Microsoft Teams")))
+        .unwrap_or_default()
+        .to_owned();
+    state.schedule_body = event.preview.clone().unwrap_or_default();
+    state.schedule_show_as = event.show_as.unwrap_or(calendar::ScheduleShowAs::Busy);
+    state.schedule_repeat = calendar::ScheduleRepeat::Once;
+    state.schedule_repeat_until.clear();
+}
+
+fn open_edit_calendar_event(
+    state: &mut TeamsApp,
+    event_id: String,
+    series: bool,
+) -> Task<AppMessage> {
+    if state.schedule_busy {
+        return Task::none();
+    }
+    let Some(event) = state
+        .calendar_events
+        .iter()
+        .find(|item| item.id == event_id)
+        .cloned()
+    else {
+        return Task::none();
+    };
+    if !event.can_edit() {
+        return Task::none();
+    }
+    let target_event_id = if series {
+        let Some(master) = event.editable_series_id() else {
+            return Task::none();
+        };
+        master.to_owned()
+    } else {
+        event.remote_event_id().to_owned()
+    };
+    state.calendar_new_menu_open = false;
+    state.meet_now.open = false;
+    state.meet_now.start_after_create = false;
+    state.selected_calendar_event = None;
+    reset_schedule_composer(state);
+    populate_schedule_from_event(state, &event);
+    let minutes = calendar::clock_minutes(&state.schedule_start).unwrap_or(8 * 60);
+    state.schedule_open = true;
+    if state.demo_mode {
+        state.schedule_editing = Some(ScheduleEditState {
+            local_event_id: event.id,
+            target_event_id,
+            editing_series: series,
+            loading: false,
+            fetched: None,
+        });
+        return Task::batch([
+            iced::widget::operation::focus("schedule-subject"),
+            position_schedule_hours(minutes),
+        ]);
+    }
+    let Some(session) = state.session.clone() else {
+        state.schedule_editing = Some(ScheduleEditState {
+            local_event_id: event.id,
+            target_event_id,
+            editing_series: series,
+            loading: false,
+            fetched: None,
+        });
+        state.schedule_error = Some(tr("Sign in to edit the event.").into());
+        return Task::none();
+    };
+    let sequence = state.schedule_edit_sequence;
+    let epoch = state.session_epoch;
+    state.schedule_editing = Some(ScheduleEditState {
+        local_event_id: event.id,
+        target_event_id: target_event_id.clone(),
+        editing_series: series,
+        loading: true,
+        fetched: None,
+    });
+    Task::batch([
+        position_schedule_hours(minutes),
+        Task::perform(
+            background::run(move || calendar_transport::load_event(session, target_event_id)),
+            move |result| AppMessage::ScheduleEditLoaded(epoch, sequence, result),
+        ),
+    ])
+}
+
+fn retry_load_edit_calendar_event(state: &mut TeamsApp) -> Task<AppMessage> {
+    if state.schedule_busy || state.demo_mode {
+        return Task::none();
+    }
+    let Some(edit) = state.schedule_editing.as_mut() else {
+        return Task::none();
+    };
+    if edit.loading || edit.fetched.is_some() {
+        return Task::none();
+    }
+    let Some(session) = state.session.clone() else {
+        state.schedule_error = Some(tr("Sign in to edit the event.").into());
+        return Task::none();
+    };
+    state.schedule_edit_sequence = state.schedule_edit_sequence.wrapping_add(1);
+    let sequence = state.schedule_edit_sequence;
+    let epoch = state.session_epoch;
+    let target_event_id = edit.target_event_id.clone();
+    edit.loading = true;
+    state.schedule_error = None;
+    Task::perform(
+        background::run(move || calendar_transport::load_event(session, target_event_id)),
+        move |result| AppMessage::ScheduleEditLoaded(epoch, sequence, result),
+    )
 }
 
 fn add_schedule_attendee(state: &mut TeamsApp, person: calendar::ScheduleAttendee) {
@@ -10099,7 +10283,7 @@ fn add_schedule_attendee(state: &mut TeamsApp, person: calendar::ScheduleAttende
 }
 
 fn schedule_people_query(state: &mut TeamsApp, value: String) -> Task<AppMessage> {
-    if state.schedule_busy {
+    if schedule_inputs_locked(state) {
         return Task::none();
     }
     let next: String = value.chars().filter(|c| !c.is_control()).take(80).collect();
@@ -10143,7 +10327,7 @@ fn schedule_people_query(state: &mut TeamsApp, value: String) -> Task<AppMessage
 }
 
 fn submit_schedule(state: &mut TeamsApp) -> Task<AppMessage> {
-    if state.schedule_busy {
+    if schedule_inputs_locked(state) {
         return Task::none();
     }
     let date = match calendar::parse_schedule_date(&state.schedule_date) {
@@ -10153,20 +10337,37 @@ fn submit_schedule(state: &mut TeamsApp) -> Task<AppMessage> {
             return Task::none();
         }
     };
-    let mut request = match calendar::prepare_schedule(
-        &state.schedule_subject,
-        date,
-        &state.schedule_start,
-        &state.schedule_end,
-        state.schedule_online,
-    ) {
-        Ok(request) => request,
-        Err(error) => {
-            state.schedule_error = Some(error);
-            return Task::none();
+    let all_day = state.schedule_all_day;
+    let mut request = if all_day {
+        match calendar::prepare_all_day_schedule(&state.schedule_subject, date, state.schedule_online)
+        {
+            Ok(request) => request,
+            Err(error) => {
+                state.schedule_error = Some(error);
+                return Task::none();
+            }
+        }
+    } else {
+        match calendar::prepare_schedule(
+            &state.schedule_subject,
+            date,
+            &state.schedule_start,
+            &state.schedule_end,
+            state.schedule_online,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                state.schedule_error = Some(error);
+                return Task::none();
+            }
         }
     };
-    let repeat_until = if state.schedule_repeat == calendar::ScheduleRepeat::Once {
+    let repeat = if state.schedule_editing.is_some() {
+        calendar::ScheduleRepeat::Once
+    } else {
+        state.schedule_repeat
+    };
+    let repeat_until = if repeat == calendar::ScheduleRepeat::Once {
         None
     } else {
         match calendar::parse_schedule_date(&state.schedule_repeat_until) {
@@ -10183,11 +10384,60 @@ fn submit_schedule(state: &mut TeamsApp) -> Task<AppMessage> {
         &state.schedule_location,
         &state.schedule_body,
         state.schedule_show_as,
-        state.schedule_repeat,
+        repeat,
         repeat_until,
     ) {
         state.schedule_error = Some(error);
         return Task::none();
+    }
+    if let Some(edit) = state.schedule_editing.clone() {
+        if state.demo_mode {
+            if let Some(existing) = state
+                .calendar_events
+                .iter_mut()
+                .find(|item| item.id == edit.local_event_id)
+            {
+                *existing = calendar::apply_edit_to_event(existing, &request, all_day);
+            }
+            state.schedule_open = false;
+            reset_schedule_composer(state);
+            return Task::none();
+        }
+        let Some(editable) = edit.fetched else {
+            state.schedule_error = Some(tr("Reload the event details before saving.").into());
+            return Task::none();
+        };
+        if !editable.event.can_edit() {
+            state.schedule_error = Some(tr("Only the organizer can edit this event.").into());
+            return Task::none();
+        }
+        let Some(session) = state.session.clone() else {
+            state.schedule_error = Some(tr("Sign in to edit the event.").into());
+            return Task::none();
+        };
+        state.schedule_busy = true;
+        state.schedule_error = None;
+        let epoch = state.session_epoch;
+        let sequence = state.schedule_edit_sequence;
+        let local_event_id = edit.local_event_id;
+        let editing_series = edit.editing_series;
+        let fallback_email = state.user_email.clone();
+        let fallback_name = state.user_name.clone();
+        return Task::perform(
+            background::run(move || {
+                calendar_transport::update_event(
+                    session,
+                    editable,
+                    request,
+                    all_day,
+                    fallback_email,
+                    fallback_name,
+                )
+            }),
+            move |result| {
+                AppMessage::ScheduleUpdated(epoch, sequence, local_event_id, editing_series, result)
+            },
+        );
     }
     if state.demo_mode {
         let id = format!("demo-{}", state.calendar_events.len());
@@ -10610,7 +10860,7 @@ fn camera_ticks() -> impl iced::futures::Stream<Item = AppMessage> {
 
 fn meeting_chat_ticks() -> impl iced::futures::Stream<Item = AppMessage> {
     iced::futures::stream::unfold((), |()| async {
-        futures_timer::Delay::new(Duration::from_secs(10)).await;
+        futures_timer::Delay::new(Duration::from_secs(4)).await;
         Some((AppMessage::MeetingChatRefresh, ()))
     })
 }
@@ -13434,10 +13684,36 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 .unwrap_or_else(|| notice.caller_name.clone());
 
             if notice.signal.has_direct_signaling() {
+                let mut signal = notice.signal;
+                if signal.thread_id.is_none() && !signal.is_multiparty {
+                    if let Some(caller_id) = notice.caller_id.as_deref() {
+                        signal.thread_id = state
+                            .chats
+                            .iter()
+                            .find(|chat| {
+                                !chat.is_group
+                                    && avatars::direct_peer(&chat.id, &state.user_id)
+                                        .is_some_and(|peer| peer.eq_ignore_ascii_case(caller_id))
+                            })
+                            .map(|chat| chat.id.clone())
+                            .or_else(|| graph::direct_thread_id(&state.user_id, caller_id).ok());
+                    }
+                }
+                let direct_link = if !signal.is_multiparty {
+                    signal
+                        .thread_id
+                        .as_deref()
+                        .and_then(|thread| {
+                            meeting::JoinLink::chat(thread, notice.caller_id.as_deref()).ok()
+                        })
+                } else {
+                    None
+                };
                 let open_task = open_meeting_entry(state, String::new(), subject);
                 let Some(join) = state.prejoin.as_mut() else {
                     return open_task;
                 };
+                join.chat_target = direct_link;
                 join.editing_link = false;
                 join.microphone_muted = false;
                 join.chat.end_session();
@@ -13455,7 +13731,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     session,
                     state.call_hub.clone(),
                     key,
-                    notice.signal,
+                    signal,
                     with_video,
                     camera,
                     &state.user_id,
@@ -15378,7 +15654,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::batch([reload_calendar_range(state), state.save_preferences()])
         }
         AppMessage::SelectCalendarEvent(id) => {
-            if state.calendar_events.iter().any(|event| event.id == id) { state.selected_calendar_event = Some(id); }
+            if state.calendar_events.iter().any(|event| event.id == id) {
+                state.selected_calendar_event = Some(id);
+                state.calendar_remove_error = None;
+            }
             Task::none()
         }
         AppMessage::OpenCalendarEventChat(id)=>{
@@ -15389,7 +15668,67 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.selected_calendar_event=None;state.settings_open=false;state.section=Section::Chats;
             update_inner(state,AppMessage::SelectConversation(thread))
         }
-        AppMessage::CloseCalendarEvent => { state.selected_calendar_event = None; Task::none() }
+        AppMessage::CloseCalendarEvent => {
+            state.selected_calendar_event = None;
+            state.calendar_remove_error = None;
+            Task::none()
+        }
+        AppMessage::RemoveCalendarEvent(id) => {
+            if state.calendar_removing_event_id.is_some() {
+                return Task::none();
+            }
+            let Some(event) = state
+                .calendar_events
+                .iter()
+                .find(|event| event.id == id && event.cancelled)
+                .cloned()
+            else {
+                return Task::none();
+            };
+            state.calendar_remove_error = None;
+            if state.demo_mode {
+                state.calendar_events.retain(|item| item.id != id);
+                if state.selected_calendar_event.as_deref() == Some(id.as_str()) {
+                    state.selected_calendar_event = None;
+                }
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                state.calendar_remove_error =
+                    Some(tr("Your Teams session expired. Sign in again to remove the event.").into());
+                return Task::none();
+            };
+            state.calendar_removing_event_id = Some(id.clone());
+            let remote_id = event.remote_event_id().to_owned();
+            let epoch = state.session_epoch;
+            Task::perform(
+                background::run(move || calendar_transport::delete_event(session, remote_id)),
+                move |result| AppMessage::CalendarEventRemoved(epoch, id.clone(), result),
+            )
+        }
+        AppMessage::CalendarEventRemoved(epoch, id, result) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            if state.calendar_removing_event_id.as_deref() == Some(id.as_str()) {
+                state.calendar_removing_event_id = None;
+            }
+            match result {
+                Ok(session) => {
+                    state.session = Some(session);
+                    state.calendar_remove_error = None;
+                    state.calendar_events.retain(|event| event.id != id);
+                    if state.selected_calendar_event.as_deref() == Some(id.as_str()) {
+                        state.selected_calendar_event = None;
+                    }
+                    load_calendar_page_task(state, false)
+                }
+                Err(error) => {
+                    state.calendar_remove_error = Some(error);
+                    Task::none()
+                }
+            }
+        }
         AppMessage::RefreshCalendar => load_calendar_page_task(state, false),
         AppMessage::LoadMoreCalendar => load_calendar_page_task(state, true),
         AppMessage::CalendarLoaded(epoch, sequence, append, result) => {
@@ -15531,6 +15870,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.calendar_new_menu_open = false;
             state.meet_now.open = false;
             state.meet_now.start_after_create = false;
+            if state.schedule_editing.is_some() {
+                reset_schedule_composer(state);
+                state.schedule_date.clear();
+            }
             if state.schedule_date.is_empty() {
                 let (date, start, end) = calendar::default_schedule_fields(
                     state.calendar_anchor,
@@ -15551,20 +15894,73 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 focus
             }
         }
+        AppMessage::OpenEditCalendarEvent { event_id, series } => {
+            open_edit_calendar_event(state, event_id, series)
+        }
+        AppMessage::RetryLoadEditCalendarEvent => retry_load_edit_calendar_event(state),
+        AppMessage::ScheduleEditLoaded(epoch, sequence, result) => {
+            if epoch != state.session_epoch
+                || sequence != state.schedule_edit_sequence
+                || !state.schedule_open
+            {
+                return Task::none();
+            }
+            match result {
+                Ok((session, editable)) => {
+                    state.session = Some(session);
+                    populate_schedule_from_event(state, &editable.event);
+                    state.schedule_body = editable.original_body_text.clone();
+                    let can_edit = editable.event.can_edit();
+                    if let Some(edit) = state.schedule_editing.as_mut() {
+                        edit.loading = false;
+                        edit.fetched = Some(editable);
+                    }
+                    state.schedule_error = if can_edit {
+                        None
+                    } else {
+                        Some(tr("Only the organizer can edit this event.").into())
+                    };
+                    let minutes = calendar::clock_minutes(&state.schedule_start).unwrap_or(8 * 60);
+                    Task::batch([
+                        iced::widget::operation::focus("schedule-subject"),
+                        position_schedule_hours(minutes),
+                    ])
+                }
+                Err(error) => {
+                    if let Some(edit) = state.schedule_editing.as_mut() {
+                        edit.loading = false;
+                    }
+                    state.schedule_error = Some(error);
+                    Task::none()
+                }
+            }
+        }
         AppMessage::ScheduleAt(date, minutes) => {
-            if state.schedule_busy {
+            if schedule_inputs_locked(state) {
                 return Task::none();
             }
             state.calendar_new_menu_open = false;
             state.meet_now.open = false;
             state.meet_now.start_after_create = false;
-            let Ok((day, start, end)) = calendar::schedule_slot(date, minutes) else {
+            let opening = !state.schedule_open;
+            if opening && state.schedule_editing.is_some() {
+                reset_schedule_composer(state);
+            }
+            let duration = if !opening && !state.schedule_all_day {
+                calendar::schedule_duration_minutes(&state.schedule_start, &state.schedule_end)
+                    .unwrap_or(30)
+            } else {
+                30
+            };
+            let Ok((day, start, end)) =
+                calendar::schedule_slot_with_duration(date, minutes, duration)
+            else {
                 return Task::none();
             };
-            let opening = !state.schedule_open;
             state.schedule_date = day;
             state.schedule_start = start;
             state.schedule_end = end;
+            state.schedule_all_day = false;
             state.schedule_open = true;
             state.schedule_error = None;
             state.selected_calendar_event = None;
@@ -15592,13 +15988,57 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::ScheduleSubjectChanged(value) => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) {
                 state.schedule_subject = value.chars().filter(|c| !c.is_control()).take(120).collect();
             }
             Task::none()
         }
+        AppMessage::ScheduleDateChanged(value) => {
+            if !schedule_inputs_locked(state) {
+                state.schedule_date = value
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || *c == '-')
+                    .take(10)
+                    .collect();
+                state.schedule_error = None;
+            }
+            Task::none()
+        }
+        AppMessage::ScheduleDateStep(days) => {
+            if !schedule_inputs_locked(state) {
+                if let Some(next) = calendar::shift_schedule_date(&state.schedule_date, days) {
+                    state.schedule_date = next;
+                    state.schedule_error = None;
+                }
+            }
+            Task::none()
+        }
+        AppMessage::ScheduleStartChanged(value) => {
+            if !schedule_inputs_locked(state) {
+                state.schedule_start = value
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || *c == ':')
+                    .take(5)
+                    .collect();
+                state.schedule_all_day = false;
+                state.schedule_error = None;
+            }
+            Task::none()
+        }
+        AppMessage::ScheduleEndChanged(value) => {
+            if !schedule_inputs_locked(state) {
+                state.schedule_end = value
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || *c == ':')
+                    .take(5)
+                    .collect();
+                state.schedule_all_day = false;
+                state.schedule_error = None;
+            }
+            Task::none()
+        }
         AppMessage::ScheduleOnlineChanged(online) => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) {
                 state.schedule_online = online;
             }
             Task::none()
@@ -15628,7 +16068,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::ScheduleCommitPerson => {
-            if state.schedule_busy {
+            if schedule_inputs_locked(state) {
                 return Task::none();
             }
             if let Ok(person) = calendar::attendee_from_query(&state.schedule_people_query) {
@@ -15641,7 +16081,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::SchedulePickPerson(name, email) => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) {
                 match calendar::attendee_from_person(&name, &email) {
                     Ok(person) => add_schedule_attendee(state, person),
                     Err(error) => state.schedule_error = Some(error),
@@ -15650,13 +16090,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::ScheduleRemoveAttendee(index) => {
-            if !state.schedule_busy && index < state.schedule_attendees.len() {
+            if !schedule_inputs_locked(state) && index < state.schedule_attendees.len() {
                 state.schedule_attendees.remove(index);
             }
             Task::none()
         }
         AppMessage::ScheduleAttendeeRequired(index, required) => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) {
                 if let Some(person) = state.schedule_attendees.get_mut(index) {
                     person.required = required;
                 }
@@ -15664,13 +16104,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::ScheduleLocationChanged(value) => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) {
                 state.schedule_location = value.chars().filter(|c| !c.is_control()).take(200).collect();
             }
             Task::none()
         }
         AppMessage::ScheduleBodyChanged(value) => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) {
                 state.schedule_body = value
                     .chars()
                     .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
@@ -15680,13 +16120,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::ScheduleShowAsChanged(show_as) => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) {
                 state.schedule_show_as = show_as;
             }
             Task::none()
         }
         AppMessage::ScheduleRepeatChanged(repeat) => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) && state.schedule_editing.is_none() {
                 state.schedule_repeat = repeat;
                 if repeat == calendar::ScheduleRepeat::Once {
                     state.schedule_repeat_until.clear();
@@ -15701,7 +16141,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::ScheduleRepeatUntilChanged(value) => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) && state.schedule_editing.is_none() {
                 state.schedule_repeat_until = value
                     .chars()
                     .filter(|c| c.is_ascii_digit() || *c == '-')
@@ -15711,7 +16151,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::ScheduleAddAgenda => {
-            if !state.schedule_busy {
+            if !schedule_inputs_locked(state) {
                 state.schedule_body = calendar::insert_agenda(&state.schedule_body);
             }
             Task::none()
@@ -15727,6 +16167,33 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     state.session = Some(session);
                     if !state.calendar_events.iter().any(|existing| existing.id == event.id) {
                         state.calendar_events.push(event);
+                    }
+                    state.schedule_open = false;
+                    reset_schedule_composer(state);
+                    load_calendar_page_task(state, false)
+                }
+                Err(error) => {
+                    state.schedule_error = Some(error);
+                    Task::none()
+                }
+            }
+        }
+        AppMessage::ScheduleUpdated(epoch, sequence, local_event_id, editing_series, result) => {
+            if epoch != state.session_epoch || sequence != state.schedule_edit_sequence {
+                return Task::none();
+            }
+            state.schedule_busy = false;
+            match result {
+                Ok((session, updated)) => {
+                    state.session = Some(session);
+                    if !editing_series {
+                        if let Some(existing) = state.calendar_events.iter_mut().find(|item| {
+                            item.id == local_event_id || item.remote_event_id() == updated.id
+                        }) {
+                            let keep_id = existing.id.clone();
+                            *existing = updated;
+                            existing.id = keep_id;
+                        }
                     }
                     state.schedule_open = false;
                     reset_schedule_composer(state);
@@ -15824,7 +16291,20 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 meeting::CallPanel::Audio => refresh_audio_devices(state),
                 meeting::CallPanel::Participants => iced::widget::operation::focus("call-participant-search"),
                 meeting::CallPanel::Camera => Task::none(),
-                meeting::CallPanel::Chat => refresh_meeting_chat(state),
+                meeting::CallPanel::Chat => {
+                    if let Some((generation, target)) = state.prejoin.as_ref().zip(
+                        state
+                            .native_call_snapshot
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.chat_target.clone()),
+                    ).map(|(join, target)| (join.id, target)) {
+                        sync_meeting_chat_target(state, generation, target);
+                    }
+                    Task::batch([
+                        refresh_meeting_chat(state),
+                        iced::widget::operation::focus("meeting-chat-input"),
+                    ])
+                }
             }
         }
         AppMessage::CloseCallPanel => {
@@ -16071,7 +16551,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.native_call_snapshot.as_ref().is_some_and(|snapshot| snapshot.phase == native_call::Phase::Connected) {
                 let enabled = !state.native_call_snapshot.as_ref().is_some_and(|snapshot| snapshot.screen_sharing);
                 if let Some(client) = &state.native_call { client.set_screen_sharing(enabled); }
-                if let Some(snapshot) = &mut state.native_call_snapshot { snapshot.screen_sharing = enabled; }
+                if !enabled {
+                    if let Some(snapshot) = &mut state.native_call_snapshot { snapshot.screen_sharing = false; }
+                }
             }
             Task::none()
         }
@@ -17035,6 +17517,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             if state.person_card.take().is_some() {
                 return Task::none();
+            }
+            if state.schedule_open {
+                return update_inner(state, AppMessage::CloseSchedule);
             }
             if state.section==Section::Calendar && state.selected_calendar_event.is_some() && !state.schedule_open && !state.settings_open && !state.new_conversation_open {
                 state.selected_calendar_event=None;return Task::none();
@@ -21189,15 +21674,29 @@ fn call_window_banner(state: &TeamsApp) -> Element<'_, AppMessage> {
         );
     }
     if state.native_call.is_some() {
-        let label = if direct { tr("Hang up") } else { tr("Leave") };
+        let ending = state
+            .native_call_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.phase == native_call::Phase::Ending);
+        let label = if ending {
+            tr("Leaving…")
+        } else if direct {
+            tr("Hang up")
+        } else {
+            tr("Leave")
+        };
         actions = actions.push(
             button(text(label).size(13).font(semibold())).padding([6, 12])
-                .on_press(AppMessage::LeaveNativeMeeting)
-                .style(|_, status| {
-                    let bg = match status {
-                        button::Status::Hovered => rgb(0xa8283e),
-                        button::Status::Pressed => rgb(0x8e2033),
-                        _ => rgb(0xc4314b),
+                .on_press_maybe((!ending).then_some(AppMessage::LeaveNativeMeeting))
+                .style(move |_, status| {
+                    let bg = if ending {
+                        rgb(0x4b4f6e)
+                    } else {
+                        match status {
+                            button::Status::Hovered => rgb(0xa8283e),
+                            button::Status::Pressed => rgb(0x8e2033),
+                            _ => rgb(0xc4314b),
+                        }
                     };
                     button::Style {
                         background: Some(Background::Color(bg)),
@@ -23140,6 +23639,124 @@ mod tests {
         state.schedule_busy = true;
         let _ = update_inner(&mut state, AppMessage::ScheduleAt(date, 9 * 60));
         assert_eq!(state.schedule_start, "14:30");
+    }
+
+    #[test]
+    fn demo_edit_adds_removes_people_and_reschedules_created_event() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.calendar_events = calendar::demo_events();
+        let original_id = state.calendar_events[0].id.clone();
+        assert!(state.calendar_events[0].can_edit());
+        assert_eq!(state.calendar_events[0].attendees.len(), 2);
+
+        let _ = update_inner(
+            &mut state,
+            AppMessage::OpenEditCalendarEvent {
+                event_id: original_id.clone(),
+                series: false,
+            },
+        );
+        assert!(state.schedule_open);
+        assert!(state.schedule_editing.is_some());
+        assert_eq!(state.schedule_subject, "Alinhamento do projeto");
+        assert_eq!(state.schedule_attendees.len(), 2);
+
+        // Remove first attendee, add a new attendee, reschedule date & time
+        let _ = update_inner(&mut state, AppMessage::ScheduleRemoveAttendee(0));
+        assert_eq!(state.schedule_attendees.len(), 1);
+        let _ = update_inner(
+            &mut state,
+            AppMessage::SchedulePeopleQuery("Carla <carla@contoso.com>".into()),
+        );
+        let _ = update_inner(&mut state, AppMessage::ScheduleCommitPerson);
+        assert_eq!(state.schedule_attendees.len(), 2);
+        assert_eq!(state.schedule_attendees[1].email, "carla@contoso.com");
+
+        let _ = update_inner(&mut state, AppMessage::ScheduleDateChanged("2026-12-15".into()));
+        let _ = update_inner(&mut state, AppMessage::ScheduleDateStep(1));
+        assert_eq!(state.schedule_date, "2026-12-16");
+        let _ = update_inner(&mut state, AppMessage::ScheduleStartChanged("14:00".into()));
+        let _ = update_inner(&mut state, AppMessage::ScheduleEndChanged("15:30".into()));
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ScheduleSubjectChanged("Alinhamento reagendado".into()),
+        );
+        let _ = update_inner(&mut state, AppMessage::SubmitSchedule);
+
+        assert!(!state.schedule_open);
+        assert!(state.schedule_editing.is_none());
+        assert!(state.schedule_error.is_none());
+        let updated = state
+            .calendar_events
+            .iter()
+            .find(|event| event.id == original_id)
+            .unwrap();
+        assert_eq!(updated.subject, "Alinhamento reagendado");
+        assert_eq!(updated.date_key().as_deref(), Some("2026-12-16"));
+        assert_eq!(updated.time_range().as_deref(), Some("14:00 – 15:30"));
+        assert_eq!(updated.attendees.len(), 2);
+        assert_eq!(updated.attendees[0].email, "lucas@contoso.com");
+        assert_eq!(updated.attendees[1].email, "carla@contoso.com");
+    }
+
+    #[test]
+    fn edit_ignores_non_organizer_or_cancelled_events_and_stale_responses() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.calendar_events = calendar::demo_events();
+        // demo-calendar-2 is organized by someone else; demo-calendar-cancelled is cancelled.
+        let _ = update_inner(
+            &mut state,
+            AppMessage::OpenEditCalendarEvent {
+                event_id: "demo-calendar-2".into(),
+                series: false,
+            },
+        );
+        assert!(!state.schedule_open);
+        let _ = update_inner(
+            &mut state,
+            AppMessage::OpenEditCalendarEvent {
+                event_id: "demo-calendar-cancelled".into(),
+                series: false,
+            },
+        );
+        assert!(!state.schedule_open);
+
+        // Stale ScheduleEditLoaded with mismatched sequence must be ignored.
+        state.schedule_open = true;
+        state.schedule_edit_sequence = 5;
+        let epoch = state.session_epoch;
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ScheduleEditLoaded(epoch, 4, Err("stale".into())),
+        );
+        assert!(state.schedule_error.is_none());
+    }
+
+    #[test]
+    fn editing_slot_click_preserves_meeting_duration_and_escape_closes_dialog() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.calendar_events = calendar::demo_events();
+        let _ = update_inner(
+            &mut state,
+            AppMessage::OpenEditCalendarEvent {
+                event_id: "demo-calendar-1".into(),
+                series: false,
+            },
+        );
+        let _ = update_inner(&mut state, AppMessage::ScheduleStartChanged("10:00".into()));
+        let _ = update_inner(&mut state, AppMessage::ScheduleEndChanged("11:30".into()));
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let _ = update_inner(&mut state, AppMessage::ScheduleAt(date, 15 * 60));
+        assert_eq!(state.schedule_date, "2026-12-18");
+        assert_eq!(state.schedule_start, "15:00");
+        assert_eq!(state.schedule_end, "16:30");
+
+        let _ = update_inner(&mut state, AppMessage::CloseSchedule);
+        assert!(!state.schedule_open);
+        assert!(state.schedule_editing.is_none());
     }
 
     #[test]

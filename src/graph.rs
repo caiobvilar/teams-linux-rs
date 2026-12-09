@@ -543,7 +543,7 @@ fn map_message_search_page(from: usize, page: ost::api::SearchPage) -> MessageSe
     page
 }
 
-fn direct_thread_id(owner: &str, peer: &str) -> Result<String, String> {
+pub(crate) fn direct_thread_id(owner: &str, peer: &str) -> Result<String, String> {
     let owner = crate::avatars::person_id(owner)
         .ok_or("A identidade da conta atual é inválida.")?;
     let peer = crate::avatars::person_id(peer).ok_or("A identidade da pessoa é inválida.")?;

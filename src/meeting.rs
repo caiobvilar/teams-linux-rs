@@ -27,6 +27,15 @@ pub(crate) struct MeetingCoordinates {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChatTarget(String);
 impl ChatTarget {
+    pub(crate) fn from_thread_id(thread: &str) -> Option<Self> {
+        let valid = thread.len() <= 2048
+            && thread.starts_with("19:")
+            && (thread.ends_with("@thread.v2") || thread.ends_with("@unq.gbl.spaces"))
+            && !thread
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'));
+        valid.then(|| Self(thread.to_owned()))
+    }
     pub(crate) fn as_str(&self) -> &str { &self.0 }
     pub(crate) fn draft_key(&self) -> String { format!("meeting:{}", self.0) }
 }
@@ -835,6 +844,16 @@ mod tests {
         assert!(coordinates.reply_chain_message_id.is_none());
         assert!(super::JoinLink::chat("19:warroom_fixture@thread.v2", None).unwrap().browser_url().is_empty());
         assert!(super::JoinLink::group_meetup("19:peer@unq.gbl.spaces").is_err());
+    }
+    #[test]
+    fn chat_target_from_thread_id_accepts_direct_and_group_threads() {
+        let direct = super::ChatTarget::from_thread_id("19:aaa_bbb@unq.gbl.spaces").unwrap();
+        assert_eq!(direct.as_str(), "19:aaa_bbb@unq.gbl.spaces");
+        let group = super::ChatTarget::from_thread_id("19:meeting_abc@thread.v2").unwrap();
+        assert_eq!(group.as_str(), "19:meeting_abc@thread.v2");
+        assert!(super::ChatTarget::from_thread_id("https://evil.example").is_none());
+        assert!(super::ChatTarget::from_thread_id("19:bad/path@thread.v2").is_none());
+        assert!(super::ChatTarget::from_thread_id("19:other@unknown").is_none());
     }
     #[test]
     fn chat_calls_require_one_valid_peer_and_do_not_become_browser_urls() {
@@ -1974,19 +1993,46 @@ fn participants_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a 
 
 fn meeting_chat_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a crate::native_call::Snapshot, width: f32) -> Element<'a, AppMessage> {
     let chat = &join.chat;
-    let mut history = column![].spacing(12);
+    let direct = is_direct_call(join);
+    let mut history = column![].spacing(12).width(Fill);
     for message in &chat.messages {
-        let body = if message.is_deleted { tr("Deleted message").to_owned() }
-            else if message.body.trim().is_empty() && !message.images.is_empty() { tr("Image").to_owned() }
-            else if message.body.trim().is_empty() && !message.files.is_empty() { tr("File attached").to_owned() }
-            else { message.body.clone() };
+        let mut parts = Vec::new();
+        if message.is_deleted {
+            parts.push(tr("Deleted message").to_owned());
+        } else {
+            if !message.body.trim().is_empty() {
+                parts.push(message.body.clone());
+            }
+            if !message.images.is_empty() {
+                parts.push(if message.images.len() == 1 {
+                    format!("[{}]", tr("Image"))
+                } else {
+                    format!("[{} ({})]", tr("Image"), message.images.len())
+                });
+            }
+            for file in &message.files {
+                let label = if file.name.trim().is_empty() {
+                    tr("File attached").to_owned()
+                } else {
+                    file.name.clone()
+                };
+                parts.push(format!("[{label}]"));
+            }
+            if parts.is_empty() {
+                parts.push(tr("Message").to_owned());
+            }
+        }
+        let body = parts.join("\n");
         let mut line = column![
             text(if message.is_mine { tr("You") } else if message.author.trim().is_empty() { tr("Participant") } else { message.author.as_str() })
                 .size(12).font(semibold()).style(ui_text(Tone::Secondary)),
-            text(body).size(14).style(ui_text(Tone::Text)),
+            text(body)
+                .size(14)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .style(ui_text(Tone::Text)),
         ].spacing(4);
         if !message.time.is_empty() { line = line.push(text(message.time.as_str()).size(11).style(ui_text(Tone::Muted))); }
-        let bubble = container(line).padding(10).max_width(280)
+        let bubble = container(line).padding(10).max_width((width - 48.0).max(180.0))
             .style(ui_surface(if message.is_mine { Tone::Outgoing } else { Tone::Incoming },false,6.0));
         history = history.push(container(bubble).width(Fill).align_x(if message.is_mine { Alignment::End } else { Alignment::Start }));
     }
@@ -1998,19 +2044,39 @@ fn meeting_chat_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a 
         && snapshot.phase == crate::native_call::Phase::Connected
         && snapshot.chat_target.as_ref() == chat.target.as_ref() && chat.target.is_some();
     let can_send = can_edit
-        && chat.loaded && !chat.sending && !chat.draft.trim().is_empty();
-    let mut feedback = column![].spacing(3);
-    if let Some(error) = &chat.load_error { feedback = feedback.push(text(error.as_str()).size(12).style(ui_text(Tone::Danger))); }
+        && !chat.sending && !chat.draft.trim().is_empty();
+    let mut feedback = column![].spacing(4);
+    if let Some(error) = &chat.load_error {
+        feedback = feedback.push(
+            row![
+                text(error.as_str()).size(12).style(ui_text(Tone::Danger)).width(Fill),
+                button(text(tr("Try again")).size(12))
+                    .padding([4, 8])
+                    .on_press(AppMessage::MeetingChatRefresh)
+                    .style(ui_button(Tone::Surface, Tone::Hover, Tone::Accent, 4.0)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
     if let Some(error) = &chat.send_error { feedback = feedback.push(text(error.as_str()).size(12).style(ui_text(Tone::Danger))); }
-    let header = row![text(tr("Meeting chat")).size(17).font(semibold()).style(ui_text(Tone::Text)).width(Fill),
+    let header = row![
+        text(if direct { tr("Call chat") } else { tr("Meeting chat") })
+            .size(17).font(semibold()).style(ui_text(Tone::Text)).width(Fill),
         crate::hint(button(text("×").size(22)).padding([3,8]).on_press(AppMessage::CloseCallPanel)
-            .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Secondary,4.0)), tr("Close chat"))].align_y(Alignment::Center);
+            .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Secondary,4.0)), tr("Close chat"))
+    ].align_y(Alignment::Center);
     container(column![
         container(header).padding([12,16]),crate::divider(),
-        container(iced::widget::scrollable(history).anchor_bottom().height(Fill)).height(Fill).padding(14),
+        container(iced::widget::scrollable(history).anchor_bottom().width(Fill).height(Fill)).width(Fill).height(Fill).padding(14),
+        crate::divider(),
         container(column![feedback,
-            text_input(tr("Type a message"), &chat.draft).on_input_maybe(can_edit.then_some(AppMessage::MeetingChatDraftChanged))
-                .on_submit_maybe(can_send.then_some(AppMessage::MeetingChatSend)).padding(10).size(14),
+            text_input(tr("Type a message"), &chat.draft)
+                .id("meeting-chat-input")
+                .on_input_maybe(can_edit.then_some(AppMessage::MeetingChatDraftChanged))
+                .on_submit_maybe(can_send.then_some(AppMessage::MeetingChatSend))
+                .style(crate::appearance::ui_input(true))
+                .padding(10).size(14),
             row![space::horizontal().width(Fill),
                 button(text(if chat.sending { tr("Sending…") } else { tr("Send") }).size(13)).padding([8,14])
                     .on_press_maybe(can_send.then_some(AppMessage::MeetingChatSend))
@@ -2068,10 +2134,11 @@ fn native_view_at<'a>(
         in_call_count(&snapshot.roster),
         compact,
     );
+    let chat_available = connected && snapshot.chat_target.is_some();
     let chat = call_control(crate::icon_tone(crate::Icon::Chat,
-            if join.call_panel == Some(CallPanel::Chat) { Tone::Accent } else { Tone::Secondary }, 22.0),
+            if join.call_panel == Some(CallPanel::Chat) { Tone::Accent } else if chat_available { Tone::Secondary } else { Tone::Muted }, 22.0),
         "Chat", if snapshot.chat_target.is_none() { tr("Chat unavailable for this invitation") } else if direct { tr("Open call chat") } else { tr("Open meeting chat") },
-        (connected && snapshot.chat_target.is_some()).then_some(AppMessage::ToggleCallPanel(CallPanel::Chat)),
+        chat_available.then_some(AppMessage::ToggleCallPanel(CallPanel::Chat)),
         compact);
     let (leave_label, leave_hint, leave_message) = leave_action(snapshot.phase, direct);
     let call_ended = matches!(

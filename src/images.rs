@@ -1215,10 +1215,8 @@ fn stage_image_bytes(bytes: Vec<u8>) -> Result<StagedImage, String> {
 /// as OneDrive/SharePoint chat attachments.
 pub fn choose_attachment_path() -> Result<Option<std::path::PathBuf>, String> {
     let portal: Result<Option<std::path::PathBuf>, String> =
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| "Não foi possível iniciar o seletor de arquivos.".to_owned())?
+        crate::external_browser::portal_runtime()
+            .ok_or_else(|| "Não foi possível iniciar o seletor de arquivos.".to_owned())?
             .block_on(async {
                 use ashpd::desktop::{ResponseError, file_chooser::SelectedFiles};
 

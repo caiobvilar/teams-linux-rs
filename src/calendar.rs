@@ -84,6 +84,12 @@ pub struct CalendarEvent {
     pub start: Option<CalendarDateTime>,
     pub end: Option<CalendarDateTime>,
     pub organizer: Option<String>,
+    pub organizer_address: Option<String>,
+    pub is_organizer: bool,
+    pub attendees: Vec<ScheduleAttendee>,
+    pub show_as: Option<ScheduleShowAs>,
+    pub event_type: Option<String>,
+    pub series_master_id: Option<String>,
     pub is_online: bool,
     pub join_url: Option<String>,
     pub all_day: bool,
@@ -172,6 +178,61 @@ impl CalendarEvent {
             None => start_text,
         })
     }
+
+    pub fn can_edit(&self) -> bool {
+        !self.cancelled && self.is_organizer && !self.id.is_empty()
+    }
+
+    pub fn is_recurring_occurrence(&self) -> bool {
+        matches!(self.event_type.as_deref(), Some("Occurrence" | "Exception"))
+    }
+
+    pub fn editable_series_id(&self) -> Option<&str> {
+        self.is_recurring_occurrence()
+            .then_some(self.series_master_id.as_deref())
+            .flatten()
+            .filter(|id| !id.is_empty())
+    }
+
+    pub fn remote_event_id(&self) -> &str {
+        self.id.strip_prefix("scheduled:").unwrap_or(&self.id)
+    }
+
+    /// Local `(YYYY-MM-DD, HH:MM, HH:MM)` fields for pre-filling the edit dialog.
+    pub fn edit_date_and_times(&self) -> Option<(String, String, String)> {
+        if self.all_day {
+            return Some((self.date_key()?, "00:00".into(), "00:00".into()));
+        }
+        let start = self.start.as_ref()?;
+        if let Some(local_start) = local_datetime(start) {
+            let local_end = self
+                .end
+                .as_ref()
+                .and_then(local_datetime)
+                .filter(|end| *end > local_start)
+                .unwrap_or(local_start + chrono::Duration::minutes(30));
+            return Some((
+                local_start.format("%Y-%m-%d").to_string(),
+                local_start.format("%H:%M").to_string(),
+                local_end.format("%H:%M").to_string(),
+            ));
+        }
+        let date = self.date_key()?;
+        let start_hm = start.value.split_once('T')?.1.get(..5)?;
+        clock_minutes(start_hm)?;
+        let end_hm = self
+            .end
+            .as_ref()
+            .and_then(|end| end.value.split_once('T'))
+            .and_then(|(_, time)| time.get(..5))
+            .filter(|hm| clock_minutes(hm).is_some())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let end = (u32::from(clock_minutes(start_hm).unwrap_or(9 * 60)) + 30) % (24 * 60);
+                format!("{:02}:{:02}", end / 60, end % 60)
+            });
+        Some((date, start_hm.to_owned(), end_hm))
+    }
 }
 
 fn date_prefix(value: &str) -> Option<&str> {
@@ -235,7 +296,24 @@ pub fn demo_events() -> Vec<CalendarEvent> {
                 value: (first + chrono::Duration::minutes(30)).to_rfc3339(),
                 time_zone: Some(tr("Local time").into()),
             }),
-            organizer: Some("Mariana Costa".into()),
+            organizer: Some("Alex Silva".into()),
+            organizer_address: Some("alex@contoso.com".into()),
+            is_organizer: true,
+            attendees: vec![
+                ScheduleAttendee {
+                    name: "Mariana Costa".into(),
+                    email: "mariana@contoso.com".into(),
+                    required: true,
+                },
+                ScheduleAttendee {
+                    name: "Lucas Pereira".into(),
+                    email: "lucas@contoso.com".into(),
+                    required: false,
+                },
+            ],
+            show_as: Some(ScheduleShowAs::Busy),
+            event_type: Some("Single".into()),
+            series_master_id: None,
             is_online: true,
             join_url: Some("https://teams.microsoft.com/l/meetup-join/demo".into()),
             all_day: false,
@@ -256,6 +334,12 @@ pub fn demo_events() -> Vec<CalendarEvent> {
                 time_zone: Some(tr("Local time").into()),
             }),
             organizer: Some(tr("Product team").into()),
+            organizer_address: Some("product@contoso.com".into()),
+            is_organizer: false,
+            attendees: Vec::new(),
+            show_as: Some(ScheduleShowAs::Busy),
+            event_type: Some("Occurrence".into()),
+            series_master_id: Some("demo-calendar-2-master".into()),
             is_online: true,
             join_url: None,
             all_day: false,
@@ -268,6 +352,10 @@ pub fn demo_events() -> Vec<CalendarEvent> {
     let mut overlap = events[0].clone();
     overlap.id = "demo-calendar-overlap".into();
     overlap.subject = tr("Interface review").into();
+    overlap.organizer = Some("Mariana Costa".into());
+    overlap.organizer_address = Some("mariana@contoso.com".into());
+    overlap.is_organizer = false;
+    overlap.attendees.clear();
     overlap.start = Some(CalendarDateTime {
         value: (first + chrono::Duration::minutes(15)).to_rfc3339(),
         time_zone: Some(tr("Local time").into()),
@@ -512,12 +600,28 @@ pub(crate) fn parse_native_event(item: &serde_json::Value) -> Result<CalendarEve
             }
         })
         .map(|body| body.chars().take(4000).collect());
+    let organizer_address = field(item, "organizerAddress", 254);
+    let is_organizer = item
+        .get("isOrganizer")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| {
+            field(item, "myResponseType", 64)
+                .is_some_and(|status| status.eq_ignore_ascii_case("Organizer"))
+        });
+    let attendees = parse_native_attendees(item, organizer_address.as_deref());
+    let show_as = field(item, "showAs", 64).and_then(|value| ScheduleShowAs::parse_wire(&value));
     Ok(CalendarEvent {
         id,
         subject: field(item, "subject", 512).unwrap_or_else(|| tr("Untitled").into()),
         start: date_time("startTime"),
         end: date_time("endTime"),
         organizer: field(item, "organizerName", 256),
+        organizer_address,
+        is_organizer,
+        attendees,
+        show_as,
+        event_type: field(item, "eventType", 64),
+        series_master_id: field(item, "seriesMasterId", 4096),
         location: field(item, "location", 512),
         is_online: item
             .get("isOnlineMeeting")
@@ -532,6 +636,56 @@ pub(crate) fn parse_native_event(item: &serde_json::Value) -> Result<CalendarEve
         preview: body,
         provisional: false,
     })
+}
+
+fn parse_native_attendees(
+    item: &serde_json::Value,
+    organizer_address: Option<&str>,
+) -> Vec<ScheduleAttendee> {
+    let Some(entries) = item.get("attendees").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for entry in entries {
+        if result.len() >= 100 {
+            break;
+        }
+        let kind = entry
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if kind.eq_ignore_ascii_case("Organizer")
+            || kind.eq_ignore_ascii_case("Resource")
+            || kind.eq_ignore_ascii_case("Room")
+        {
+            continue;
+        }
+        let Some(email) = entry
+            .get("address")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|email| valid_email(email))
+        else {
+            continue;
+        };
+        if organizer_address.is_some_and(|org| org.eq_ignore_ascii_case(email)) {
+            continue;
+        }
+        if !seen.insert(email.to_ascii_lowercase()) {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(email);
+        if let Ok(mut person) = attendee_from_person(name, email) {
+            person.required = !kind.eq_ignore_ascii_case("Optional");
+            result.push(person);
+        }
+    }
+    result
 }
 
 /// A calendar meeting that is happening now and whose join link is this chat.
@@ -705,6 +859,27 @@ impl ScheduleShowAs {
             Self::Busy => "busy",
             Self::Oof => "oof",
             Self::Elsewhere => "workingElsewhere",
+        }
+    }
+
+    pub fn as_middle_tier(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Tentative => "Tentative",
+            Self::Busy => "Busy",
+            Self::Oof => "Oof",
+            Self::Elsewhere => "WorkingElsewhere",
+        }
+    }
+
+    pub fn parse_wire(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "free" => Some(Self::Free),
+            "tentative" => Some(Self::Tentative),
+            "busy" => Some(Self::Busy),
+            "oof" => Some(Self::Oof),
+            "workingelsewhere" => Some(Self::Elsewhere),
+            _ => None,
         }
     }
 }
@@ -947,18 +1122,44 @@ pub fn schedule_preview_heading(value: &str) -> String {
 }
 
 /// Thirty-minute cell on the day grid. `start_minute` is 0, 30, 60, and so on.
+#[cfg(test)]
 pub fn schedule_slot(date: NaiveDate, start_minute: u16) -> Result<(String, String, String), String> {
+    schedule_slot_with_duration(date, start_minute, 30)
+}
+
+/// Thirty-minute cell on the day grid, preserving a chosen meeting duration (30..=720 min).
+pub fn schedule_slot_with_duration(
+    date: NaiveDate,
+    start_minute: u16,
+    duration_minutes: u16,
+) -> Result<(String, String, String), String> {
     if start_minute % 30 != 0 || start_minute >= 24 * 60 {
         return Err(tr("The time is outside the grid.").into());
     }
-    let end_minute = u32::from(start_minute) + 30;
+    let duration = u32::from(duration_minutes.clamp(30, 12 * 60));
+    let end_minute = (u32::from(start_minute) + duration) % (24 * 60);
     let start = format!("{:02}:{:02}", start_minute / 60, start_minute % 60);
-    let end = if end_minute >= 24 * 60 {
-        "00:00".to_owned()
-    } else {
-        format!("{:02}:{:02}", end_minute / 60, end_minute % 60)
-    };
+    let end = format!("{:02}:{:02}", end_minute / 60, end_minute % 60);
     Ok((date.format("%Y-%m-%d").to_string(), start, end))
+}
+
+/// Duration in minutes between two `HH:MM` clock strings (supporting midnight rollover up to 12h).
+pub fn schedule_duration_minutes(start_hm: &str, end_hm: &str) -> Option<u16> {
+    let start = clock_minutes(start_hm)?;
+    let end = clock_minutes(end_hm)?;
+    let minutes = if end > start {
+        end - start
+    } else {
+        (24 * 60 - start) + end
+    };
+    (minutes > 0 && minutes <= 12 * 60).then_some(minutes)
+}
+
+/// Shift a `YYYY-MM-DD` date string by `days` days.
+pub fn shift_schedule_date(value: &str, days: i64) -> Option<String> {
+    let date = parse_schedule_date(value).ok()?;
+    let shifted = date.checked_add_signed(chrono::Duration::days(days))?;
+    Some(shifted.format("%Y-%m-%d").to_string())
 }
 
 /// Next half-hour on the selected day, kept on that day. Another day starts at 09:00.
@@ -1021,6 +1222,41 @@ pub fn prepare_schedule(
         .with_timezone(&Utc)
         .format("%Y-%m-%dT%H:%M:%S")
         .to_string();
+    ost::api::validate_schedule(subject, &start, &end, "UTC")
+        .map_err(|_| tr("Check the meeting title and time.").to_owned())?;
+    Ok(ScheduleRequest {
+        subject: subject.to_owned(),
+        start,
+        end,
+        time_zone: "UTC",
+        online,
+        attendees: Vec::new(),
+        location: String::new(),
+        body: String::new(),
+        show_as: ScheduleShowAs::Busy,
+        repeat: ScheduleRepeat::Once,
+        repeat_on: date,
+        repeat_until: None,
+    })
+}
+
+pub fn prepare_all_day_schedule(
+    subject: &str,
+    date: NaiveDate,
+    online: bool,
+) -> Result<ScheduleRequest, String> {
+    let subject = subject.trim();
+    if subject.is_empty() {
+        return Err(tr("Enter a meeting title.").into());
+    }
+    if subject.chars().count() > 120 || subject.chars().any(|c| c.is_control()) {
+        return Err(tr("The title can contain up to 120 characters.").into());
+    }
+    let next = date
+        .succ_opt()
+        .ok_or_else(|| "Data fora do intervalo.".to_owned())?;
+    let start = format!("{}T00:00:00", date.format("%Y-%m-%d"));
+    let end = format!("{}T00:00:00", next.format("%Y-%m-%d"));
     ost::api::validate_schedule(subject, &start, &end, "UTC")
         .map_err(|_| tr("Check the meeting title and time.").to_owned())?;
     Ok(ScheduleRequest {
@@ -1197,6 +1433,16 @@ pub fn scheduled_event(
             time_zone: Some(request.time_zone.into()),
         }),
         organizer: None,
+        organizer_address: None,
+        is_organizer: true,
+        attendees: request.attendees.clone(),
+        show_as: Some(request.show_as),
+        event_type: Some(if request.repeat == ScheduleRepeat::Once {
+            "Single".into()
+        } else {
+            "RecurringMaster".into()
+        }),
+        series_master_id: None,
         is_online: request.online,
         join_url,
         all_day: false,
@@ -1209,6 +1455,365 @@ pub fn scheduled_event(
         preview: (!request.body.is_empty()).then(|| request.body.chars().take(280).collect()),
         provisional: true,
     })
+}
+
+/// Full MiddleTier V2 event payload kept while editing so untouched server fields
+/// (online meeting coordinates, rooms, recurrence, HTML footer) are preserved.
+#[derive(Clone)]
+pub struct EditableCalendarEvent {
+    pub event: CalendarEvent,
+    pub raw: serde_json::Value,
+    pub original_body_text: String,
+}
+
+impl std::fmt::Debug for EditableCalendarEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EditableCalendarEvent")
+            .field("is_organizer", &self.event.is_organizer)
+            .field("all_day", &self.event.all_day)
+            .field("attendees", &self.event.attendees.len())
+            .finish()
+    }
+}
+
+pub(crate) fn validate_native_event_id(event_id: &str) -> Result<&str, String> {
+    let id = event_id.trim();
+    if id.is_empty()
+        || id.len() > 4096
+        || id == "."
+        || id == ".."
+        || id.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#')
+        })
+    {
+        return Err(tr("The calendar event has no ID.").into());
+    }
+    Ok(id)
+}
+
+/// MiddleTier V2 `GET v2.0/me/calendars/events/{eventId}?shouldDecryptData=false`.
+pub fn native_event_url(root: &str, event_id: &str) -> Result<String, String> {
+    let id = validate_native_event_id(event_id)?;
+    let mut url = native_base(root)?
+        .join("v2.0/me/calendars/events/")
+        .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+        segments.pop_if_empty();
+        segments.push(id);
+    }
+    url.query_pairs_mut()
+        .append_pair("shouldDecryptData", "false");
+    Ok(url.into())
+}
+
+/// MiddleTier V2 `PUT v2.0/me/calendars/events/{eventId}?isOnlineMeeting={bool}`.
+pub fn native_update_event_url(
+    root: &str,
+    event_id: &str,
+    is_online: bool,
+) -> Result<String, String> {
+    let id = validate_native_event_id(event_id)?;
+    let mut url = native_base(root)?
+        .join("v2.0/me/calendars/events/")
+        .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+        segments.pop_if_empty();
+        segments.push(id);
+    }
+    url.query_pairs_mut().append_pair(
+        "isOnlineMeeting",
+        if is_online { "true" } else { "false" },
+    );
+    Ok(url.into())
+}
+
+/// MiddleTier V2 `DELETE v2.0/me/calendars/events/{eventId}`.
+pub fn native_delete_event_url(root: &str, event_id: &str) -> Result<String, String> {
+    let id = validate_native_event_id(event_id)?;
+    let mut url = native_base(root)?
+        .join("v2.0/me/calendars/events/")
+        .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+        segments.pop_if_empty();
+        segments.push(id);
+    }
+    Ok(url.into())
+}
+
+pub fn parse_editable_event(value: serde_json::Value) -> Result<EditableCalendarEvent, String> {
+    if !value.is_object() {
+        return Err(tr("The calendar returned an invalid response.").into());
+    }
+    let event = parse_native_event(&value)?;
+    let original_body_text = event.preview.clone().unwrap_or_default();
+    Ok(EditableCalendarEvent {
+        event,
+        raw: value,
+        original_body_text,
+    })
+}
+
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("<br/>"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn extract_teams_html_footer(html: &str) -> Option<&str> {
+    // Teams/Outlook meeting invites embed a separator + join footer block.
+    // Preserve that footer if the user edits the plain-text description above it.
+    let marker = html
+        .find("________________________________________________________________________________")
+        .or_else(|| html.find("class=\"me-email-text\""))
+        .or_else(|| html.find("teams.microsoft.com/l/meetup-join"));
+    let pos = marker?;
+    let block_start = html[..pos].rfind("<div").unwrap_or(pos);
+    Some(&html[block_start..])
+}
+
+/// Build the official MiddleTier V2 `PUT` payload `{ "updatedCalendarEvent": ... }`.
+/// Merges edited fields onto the fetched server event, strips client-only/null keys,
+/// guarantees a non-empty `attendees` array with the organizer entry, and preserves
+/// rooms/resources, meeting join coordinates, and untouched HTML descriptions.
+pub fn build_native_update_body(
+    editable: &EditableCalendarEvent,
+    request: &ScheduleRequest,
+    all_day: bool,
+    fallback_organizer_email: &str,
+    fallback_organizer_name: &str,
+) -> Result<serde_json::Value, String> {
+    let Some(mut updated) = editable.raw.as_object().cloned() else {
+        return Err(tr("The calendar returned an invalid response.").into());
+    };
+    if !editable.event.can_edit() {
+        return Err(tr("Only the organizer can edit this event.").into());
+    }
+    for transient in [
+        "skypeTeamsDataObj",
+        "meetingAgendaObj",
+        "isGroupCopilotInclusionAllowed",
+        "isGroupCopilotIncluded",
+        "copilotMode",
+    ] {
+        updated.remove(transient);
+    }
+    let existing_attendees = updated
+        .get("attendees")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let organizer_email = updated
+        .get("organizerAddress")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| valid_email(value))
+        .or_else(|| {
+            let trimmed = fallback_organizer_email.trim();
+            valid_email(trimmed).then_some(trimmed)
+        })
+        .map(str::to_owned);
+    let organizer_name = updated
+        .get("organizerName")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let trimmed = fallback_organizer_name.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .map(str::to_owned);
+
+    let mut merged_attendees: Vec<serde_json::Value> = Vec::new();
+    let existing_organizer = existing_attendees.iter().find(|entry| {
+        let kind = entry
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        kind.eq_ignore_ascii_case("Organizer")
+            || organizer_email.as_deref().is_some_and(|org| {
+                entry
+                    .get("address")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|addr| addr.trim().eq_ignore_ascii_case(org))
+            })
+    });
+    if let Some(org_entry) = existing_organizer {
+        let mut obj = org_entry.clone();
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("type".into(), serde_json::json!("Organizer"));
+            map.entry("role").or_insert_with(|| serde_json::json!("Admin"));
+        }
+        merged_attendees.push(obj);
+    } else if let Some(email) = organizer_email.as_deref() {
+        merged_attendees.push(serde_json::json!({
+            "address": email,
+            "name": organizer_name.as_deref().unwrap_or(email),
+            "role": "Admin",
+            "type": "Organizer",
+        }));
+    }
+
+    for person in &request.attendees {
+        if organizer_email
+            .as_deref()
+            .is_some_and(|org| org.eq_ignore_ascii_case(&person.email))
+        {
+            continue;
+        }
+        let kind = if person.required {
+            "Required"
+        } else {
+            "Optional"
+        };
+        if let Some(existing) = existing_attendees.iter().find(|entry| {
+            entry
+                .get("address")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|addr| addr.trim().eq_ignore_ascii_case(&person.email))
+        }) {
+            let mut obj = existing.clone();
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("address".into(), serde_json::json!(person.email));
+                map.insert("name".into(), serde_json::json!(person.name));
+                map.insert("type".into(), serde_json::json!(kind));
+                let keep_guest = map
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|role| role.eq_ignore_ascii_case("Guest"));
+                if !keep_guest {
+                    map.insert("role".into(), serde_json::json!("Admin"));
+                }
+            }
+            merged_attendees.push(obj);
+        } else {
+            merged_attendees.push(serde_json::json!({
+                "address": person.email,
+                "name": person.name,
+                "type": kind,
+                "role": "Admin",
+            }));
+        }
+    }
+
+    for entry in &existing_attendees {
+        let kind = entry
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if kind.eq_ignore_ascii_case("Resource") || kind.eq_ignore_ascii_case("Room") {
+            merged_attendees.push(entry.clone());
+        }
+    }
+
+    if merged_attendees.is_empty() {
+        return Err(tr("At least one attendee or organizer is required to save this event.").into());
+    }
+
+    updated.insert("objectId".into(), serde_json::json!(editable.event.remote_event_id()));
+    updated.insert("subject".into(), serde_json::json!(request.subject));
+    updated.insert("startTime".into(), serde_json::json!(format!("{}Z", request.start)));
+    updated.insert("endTime".into(), serde_json::json!(format!("{}Z", request.end)));
+    updated.insert("isAllDayEvent".into(), serde_json::json!(all_day));
+    updated.insert("location".into(), serde_json::json!(request.location));
+    updated.insert(
+        "showAs".into(),
+        serde_json::json!(request.show_as.as_middle_tier()),
+    );
+    updated.insert("isOnlineMeeting".into(), serde_json::json!(request.online));
+    updated.insert("isOrganizer".into(), serde_json::json!(true));
+    updated.insert("attendees".into(), serde_json::Value::Array(merged_attendees));
+    let has_zone = updated
+        .get("eventTimeZone")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|zone| !zone.trim().is_empty());
+    if !has_zone {
+        updated.insert("eventTimeZone".into(), serde_json::json!("UTC"));
+    }
+
+    if request.body.trim() != editable.original_body_text.trim() {
+        let was_html = updated
+            .get("bodyContentType")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("html"));
+        if was_html {
+            let footer = updated
+                .get("bodyContent")
+                .and_then(serde_json::Value::as_str)
+                .and_then(extract_teams_html_footer)
+                .map(str::to_owned);
+            let mut html = if request.body.trim().is_empty() {
+                String::new()
+            } else {
+                format!("<p>{}</p>", escape_html_text(&request.body))
+            };
+            if let Some(footer) = footer {
+                html.push_str(&footer);
+            }
+            updated.insert("bodyContent".into(), serde_json::json!(html));
+            updated.insert("bodyContentType".into(), serde_json::json!("html"));
+        } else {
+            updated.insert("bodyContent".into(), serde_json::json!(request.body));
+            updated.insert("bodyContentType".into(), serde_json::json!("text"));
+        }
+    }
+
+    updated.retain(|_, value| !value.is_null());
+    Ok(serde_json::json!({ "updatedCalendarEvent": updated }))
+}
+
+pub fn apply_edit_to_event(
+    existing: &CalendarEvent,
+    request: &ScheduleRequest,
+    all_day: bool,
+) -> CalendarEvent {
+    let mut updated = existing.clone();
+    updated.subject = request.subject.clone();
+    updated.all_day = all_day;
+    updated.start = Some(CalendarDateTime {
+        value: if all_day {
+            request.start.clone()
+        } else {
+            format!("{}Z", request.start)
+        },
+        time_zone: Some("UTC".into()),
+    });
+    updated.end = Some(CalendarDateTime {
+        value: if all_day {
+            request.end.clone()
+        } else {
+            format!("{}Z", request.end)
+        },
+        time_zone: Some("UTC".into()),
+    });
+    updated.is_online = request.online;
+    updated.location = if request.location.is_empty() {
+        request.online.then(|| "Microsoft Teams".into())
+    } else {
+        Some(request.location.clone())
+    };
+    updated.attendees = request.attendees.clone();
+    updated.show_as = Some(request.show_as);
+    updated.preview = (!request.body.is_empty()).then(|| request.body.chars().take(4000).collect());
+    updated.provisional = false;
+    updated
 }
 
 pub fn same_slot(left: &CalendarEvent, right: &CalendarEvent) -> bool {
@@ -1717,6 +2322,207 @@ mod tests {
         assert_eq!(event.temporal_label(now+chrono::Duration::hours(1)),Some("Encerrada"));
         event.cancelled=true;assert_eq!(event.temporal_label(now),Some("Cancelada"));
         event.cancelled=false;event.end=None;assert_eq!(event.temporal_label(now),None);
+    }
+
+    #[test]
+    fn native_calendar_parses_organizer_attendees_and_recurrence_metadata() {
+        let (start, end) = window();
+        let page = parse_native_page(
+            &serde_json::json!({"value":[{
+                "objectId": "AAMkEditableEvent1",
+                "subject": "Daily",
+                "startTime": "2026-10-28T12:00:00Z",
+                "endTime": "2026-10-28T13:00:00Z",
+                "eventTimeZone": "UTC",
+                "organizerName": "Alex Silva",
+                "organizerAddress": "alex@contoso.com",
+                "isOrganizer": true,
+                "eventType": "Occurrence",
+                "seriesMasterId": "AAMkSeriesMaster1",
+                "showAs": "Tentative",
+                "attendees": [
+                    {"address": "alex@contoso.com", "name": "Alex Silva", "type": "Organizer", "role": "Admin"},
+                    {"address": "ana@contoso.com", "name": "Ana Lima", "type": "Required", "role": "Admin"},
+                    {"address": "bruno@contoso.com", "name": "Bruno Dias", "type": "Optional", "role": "Admin"},
+                    {"address": "sala-1@contoso.com", "name": "Sala 1", "type": "Resource", "role": "Admin"}
+                ]
+            }, {
+                "objectId": "AAMkOtherEvent",
+                "subject": "Convidado",
+                "startTime": "2026-10-28T14:00:00Z",
+                "endTime": "2026-10-28T14:30:00Z",
+                "isOrganizer": false,
+                "organizerAddress": "outra@contoso.com"
+            }]}).to_string(),
+            ROOT,
+            start,
+            end,
+            0,
+        )
+        .unwrap();
+        let mine = &page.events[0];
+        assert!(mine.can_edit());
+        assert!(mine.is_recurring_occurrence());
+        assert_eq!(mine.editable_series_id(), Some("AAMkSeriesMaster1"));
+        assert_eq!(mine.show_as, Some(ScheduleShowAs::Tentative));
+        assert_eq!(mine.attendees.len(), 2);
+        assert_eq!(mine.attendees[0].email, "ana@contoso.com");
+        assert!(mine.attendees[0].required);
+        assert_eq!(mine.attendees[1].email, "bruno@contoso.com");
+        assert!(!mine.attendees[1].required);
+        assert!(!page.events[1].can_edit());
+    }
+
+    #[test]
+    fn native_event_urls_validate_id_and_origin() {
+        let get_url = native_event_url(ROOT, "AAMkAGI2TG93AAA=").unwrap();
+        let delete_url = native_delete_event_url(ROOT, "AAMkAGI2TG93AAA=").unwrap();
+        assert_eq!(
+            delete_url,
+            "https://teams.microsoft.com/api/mt/amer/v2.0/me/calendars/events/AAMkAGI2TG93AAA="
+        );
+        assert_eq!(
+            get_url,
+            "https://teams.microsoft.com/api/mt/amer/v2.0/me/calendars/events/AAMkAGI2TG93AAA=?shouldDecryptData=false"
+        );
+        let put_url = native_update_event_url(ROOT, "AAMkAGI2TG93AAA=", true).unwrap();
+        assert_eq!(
+            put_url,
+            "https://teams.microsoft.com/api/mt/amer/v2.0/me/calendars/events/AAMkAGI2TG93AAA=?isOnlineMeeting=true"
+        );
+        for bad in ["", "..", "a/b", "a?b=1", "a#frag", "a b"] {
+            assert!(native_event_url(ROOT, bad).is_err());
+            assert!(native_update_event_url(ROOT, bad, false).is_err());
+        }
+        assert!(native_event_url("https://evil.test/api/mt/amer/", "AAMk1").is_err());
+    }
+
+    #[test]
+    fn native_update_body_adds_removes_attendees_preserves_rooms_and_html_footer() {
+        let footer = "<div class=\"me-email-text\">________________________________________________________________________________<a href=\"https://teams.microsoft.com/l/meetup-join/demo\">Join</a></div>";
+        let raw = serde_json::json!({
+            "objectId": "AAMkEdit1",
+            "subject": "Original",
+            "startTime": "2026-11-06T12:00:00Z",
+            "endTime": "2026-11-06T12:30:00Z",
+            "eventTimeZone": "E. South America Standard Time",
+            "isOrganizer": true,
+            "organizerName": "Alex Silva",
+            "organizerAddress": "alex@contoso.com",
+            "isOnlineMeeting": true,
+            "skypeTeamsMeetingUrl": "https://teams.microsoft.com/l/meetup-join/demo",
+            "skypeTeamsData": "{\"cid\":\"19:meeting@thread.v2\"}",
+            "skypeTeamsDataObj": {"cid": "19:meeting@thread.v2"},
+            "nullableField": null,
+            "bodyContentType": "html",
+            "bodyContent": format!("<p>Pauta inicial</p>{footer}"),
+            "attendees": [
+                {"address": "alex@contoso.com", "name": "Alex Silva", "type": "Organizer", "role": "Admin"},
+                {"address": "ana@contoso.com", "name": "Ana Lima", "type": "Required", "role": "Admin", "mri": "8:orgid:ana"},
+                {"address": "remover@contoso.com", "name": "Remover", "type": "Required", "role": "Admin"},
+                {"address": "sala-3@contoso.com", "name": "Sala 3", "type": "Resource", "role": "Admin"}
+            ]
+        });
+        let editable = parse_editable_event(raw).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+        let mut req = prepare_schedule("Reagendada", date, "14:00", "15:00", true).unwrap();
+        // Keep Ana (now optional), remove "remover@contoso.com", add Carla (required)
+        let mut ana = attendee_from_person("Ana Lima", "ana@contoso.com").unwrap();
+        ana.required = false;
+        let carla = attendee_from_person("Carla Souza", "carla@contoso.com").unwrap();
+        attach_details(
+            &mut req,
+            vec![ana, carla],
+            "Sala 3",
+            &editable.original_body_text,
+            ScheduleShowAs::Tentative,
+            ScheduleRepeat::Once,
+            None,
+        )
+        .unwrap();
+
+        let body = build_native_update_body(&editable, &req, false, "alex@contoso.com", "Alex Silva")
+            .unwrap();
+        let ev = &body["updatedCalendarEvent"];
+        assert_eq!(ev["subject"], "Reagendada");
+        assert_eq!(ev["showAs"], "Tentative");
+        assert_eq!(ev["eventTimeZone"], "E. South America Standard Time");
+        assert_eq!(ev["skypeTeamsMeetingUrl"], "https://teams.microsoft.com/l/meetup-join/demo");
+        assert!(ev.get("skypeTeamsDataObj").is_none());
+        assert!(ev.get("nullableField").is_none());
+        // Untouched description preserves original HTML byte-for-byte
+        assert_eq!(ev["bodyContent"], format!("<p>Pauta inicial</p>{footer}"));
+        let attendees = ev["attendees"].as_array().unwrap();
+        assert_eq!(attendees.len(), 4); // Organizer + Ana + Carla + Sala 3
+        assert_eq!(attendees[0]["type"], "Organizer");
+        assert_eq!(attendees[1]["address"], "ana@contoso.com");
+        assert_eq!(attendees[1]["type"], "Optional");
+        assert_eq!(attendees[1]["mri"], "8:orgid:ana");
+        assert_eq!(attendees[2]["address"], "carla@contoso.com");
+        assert_eq!(attendees[2]["type"], "Required");
+        assert_eq!(attendees[3]["type"], "Resource");
+
+        // Now modify the description: HTML Teams footer must still be preserved!
+        req.body = "Nova pauta\nItem 2".into();
+        let edited_body =
+            build_native_update_body(&editable, &req, false, "alex@contoso.com", "Alex Silva")
+                .unwrap();
+        let html = edited_body["updatedCalendarEvent"]["bodyContent"].as_str().unwrap();
+        assert!(html.contains("<p>Nova pauta<br/>Item 2</p>"));
+        assert!(html.contains("teams.microsoft.com/l/meetup-join/demo"));
+    }
+
+    #[test]
+    fn native_update_body_keeps_organizer_when_all_attendees_removed_and_rejects_non_organizer() {
+        let mine = parse_editable_event(serde_json::json!({
+            "objectId": "AAMkSolo1",
+            "subject": "Com pessoas",
+            "startTime": "2026-11-06T12:00:00Z",
+            "endTime": "2026-11-06T12:30:00Z",
+            "isOrganizer": true,
+            "organizerAddress": "alex@contoso.com",
+            "organizerName": "Alex Silva",
+            "attendees": [
+                {"address": "ana@contoso.com", "name": "Ana", "type": "Required"}
+            ]
+        }))
+        .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        let req = prepare_schedule("Sem convidados", date, "10:00", "10:30", false).unwrap();
+        let body = build_native_update_body(&mine, &req, false, "alex@contoso.com", "Alex Silva")
+            .unwrap();
+        let attendees = body["updatedCalendarEvent"]["attendees"].as_array().unwrap();
+        assert_eq!(attendees.len(), 1);
+        assert_eq!(attendees[0]["type"], "Organizer");
+        assert_eq!(attendees[0]["address"], "alex@contoso.com");
+
+        let not_mine = parse_editable_event(serde_json::json!({
+            "objectId": "AAMkOther1",
+            "subject": "De outra pessoa",
+            "startTime": "2026-11-06T12:00:00Z",
+            "endTime": "2026-11-06T12:30:00Z",
+            "isOrganizer": false
+        }))
+        .unwrap();
+        assert!(
+            build_native_update_body(&not_mine, &req, false, "alex@contoso.com", "Alex Silva")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reschedule_helpers_shift_date_and_preserve_duration() {
+        let date = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        assert_eq!(shift_schedule_date("2026-11-06", 1).as_deref(), Some("2026-11-07"));
+        assert_eq!(shift_schedule_date("2026-11-06", -1).as_deref(), Some("2026-11-05"));
+        assert_eq!(schedule_duration_minutes("09:00", "10:30"), Some(90));
+        assert_eq!(
+            schedule_slot_with_duration(date, 14 * 60, 90).unwrap(),
+            ("2026-11-06".into(), "14:00".into(), "15:30".into())
+        );
+        let all_day = prepare_all_day_schedule("Feriado", date, false).unwrap();
+        assert_eq!(all_day.start, "2026-11-06T00:00:00");
+        assert_eq!(all_day.end, "2026-11-07T00:00:00");
     }
 
 }

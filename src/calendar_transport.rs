@@ -5,6 +5,7 @@
 use crate::{
     auth::{CalendarCredentials, TeamsSession},
     calendar,
+    i18n::tr,
 };
 use chrono::{DateTime, Utc};
 use std::{sync::OnceLock, time::Duration};
@@ -289,6 +290,186 @@ pub fn create(
     Ok((session, event))
 }
 
+fn fetch_event_with_credentials(
+    credentials: &CalendarCredentials,
+    target: &str,
+) -> Result<calendar::EditableCalendarEvent, String> {
+    let started = std::time::Instant::now();
+    let bytes = crate::graph::runtime()?.block_on(fetch_bytes(target, credentials))?;
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map_err(|_| tr("Could not read the event details.").to_owned())?;
+    let editable = calendar::parse_editable_event(value)?;
+    crate::live_trace::record(
+        "calendar_event_get",
+        started.elapsed().as_micros() as u64,
+        editable.event.attendees.len(),
+        bytes.len(),
+    );
+    Ok(editable)
+}
+
+/// Fetch the full MiddleTier V2 event before editing so rooms, online meeting
+/// coordinates, recurrence metadata, and untouched HTML descriptions are preserved.
+pub fn load_event(
+    session: TeamsSession,
+    event_id: String,
+) -> Result<(TeamsSession, calendar::EditableCalendarEvent), String> {
+    let credentials = session.calendar_credentials()?;
+    let target = calendar::native_event_url(&credentials.root, &event_id)?;
+    let editable = fetch_event_with_credentials(&credentials, &target)?;
+    Ok((session, editable))
+}
+
+async fn put_event(
+    target: &str,
+    credentials: &CalendarCredentials,
+    body: &serde_json::Value,
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let response = client()?
+        .put(target)
+        .timeout(Duration::from_secs(30))
+        .bearer_auth(&credentials.aad)
+        .header("X-Skypetoken", &credentials.skype)
+        .header("x-ms-client-type", "desktop")
+        .header("x-ms-client-version", env!("CARGO_PKG_VERSION"))
+        .header("X-Client-UI-Language", "pt-BR")
+        .header("Origin", "https://teams.microsoft.com")
+        .header("Accept", "application/json")
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| {
+            tr("Could not save changes to the event. Check your connection and try again.")
+                .to_owned()
+        })?;
+    let status = response.status();
+    crate::live_trace::record(
+        "calendar_update",
+        started.elapsed().as_micros() as u64,
+        usize::from(status.as_u16()),
+        0,
+    );
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            401 => tr("Your Teams session expired. Sign in again to edit the event."),
+            403 => tr("Teams did not allow editing this event."),
+            404 => tr("This event was not found on the server. Refresh the calendar and try again."),
+            409 | 412 => tr("This event was modified elsewhere. Reopen it to load the latest changes."),
+            429 => tr("The calendar received too many requests. Wait a moment and try again."),
+            300..=399 => tr("Teams returned an unexpected redirect while saving the event."),
+            _ => tr("Could not save changes to the event. Try again in a moment."),
+        }
+        .to_owned());
+    }
+    Ok(())
+}
+
+fn update_event_with_credentials(
+    credentials: &CalendarCredentials,
+    target: &str,
+    editable: &calendar::EditableCalendarEvent,
+    request: &calendar::ScheduleRequest,
+    all_day: bool,
+    fallback_email: &str,
+    fallback_name: &str,
+) -> Result<calendar::CalendarEvent, String> {
+    ost::api::validate_schedule(
+        &request.subject,
+        &request.start,
+        &request.end,
+        request.time_zone,
+    )
+    .map_err(|_| tr("Check the meeting title and time.").to_owned())?;
+    let body = calendar::build_native_update_body(
+        editable,
+        request,
+        all_day,
+        fallback_email,
+        fallback_name,
+    )?;
+    crate::graph::runtime()?.block_on(put_event(target, credentials, &body))?;
+    Ok(calendar::apply_edit_to_event(&editable.event, request, all_day))
+}
+
+pub fn update_event(
+    session: TeamsSession,
+    editable: calendar::EditableCalendarEvent,
+    request: calendar::ScheduleRequest,
+    all_day: bool,
+    fallback_email: String,
+    fallback_name: String,
+) -> Result<(TeamsSession, calendar::CalendarEvent), String> {
+    let credentials = session.calendar_credentials()?;
+    let target = calendar::native_update_event_url(
+        &credentials.root,
+        editable.event.remote_event_id(),
+        request.online,
+    )?;
+    let updated = update_event_with_credentials(
+        &credentials,
+        &target,
+        &editable,
+        &request,
+        all_day,
+        &fallback_email,
+        &fallback_name,
+    )?;
+    Ok((session, updated))
+}
+
+async fn delete_event_http(target: &str, credentials: &CalendarCredentials) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let response = client()?
+        .delete(target)
+        .timeout(Duration::from_secs(30))
+        .bearer_auth(&credentials.aad)
+        .header("X-Skypetoken", &credentials.skype)
+        .header("x-ms-client-type", "desktop")
+        .header("x-ms-client-version", env!("CARGO_PKG_VERSION"))
+        .header("X-Client-UI-Language", "pt-BR")
+        .header("Origin", "https://teams.microsoft.com")
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|_| {
+            tr("Could not remove the event. Check your connection and try again.").to_owned()
+        })?;
+    let status = response.status();
+    crate::live_trace::record(
+        "calendar_delete",
+        started.elapsed().as_micros() as u64,
+        usize::from(status.as_u16()),
+        0,
+    );
+    if !status.is_success() && status.as_u16() != 404 {
+        return Err(match status.as_u16() {
+            401 => tr("Your Teams session expired. Sign in again to remove the event."),
+            403 => tr("Teams did not allow removing this event."),
+            429 => tr("The calendar received too many requests. Wait a moment and try again."),
+            300..=399 => tr("Teams returned an unexpected redirect while removing the event."),
+            _ => tr("Could not remove the event. Try again in a moment."),
+        }
+        .to_owned());
+    }
+    Ok(())
+}
+
+fn delete_event_with_credentials(
+    credentials: &CalendarCredentials,
+    target: &str,
+) -> Result<(), String> {
+    crate::graph::runtime()?.block_on(delete_event_http(target, credentials))
+}
+
+/// Remove a calendar event via MiddleTier V2 `DELETE v2.0/me/calendars/events/{eventId}`.
+pub fn delete_event(session: TeamsSession, event_id: String) -> Result<TeamsSession, String> {
+    let credentials = session.calendar_credentials()?;
+    let target = calendar::native_delete_event_url(&credentials.root, &event_id)?;
+    delete_event_with_credentials(&credentials, &target)?;
+    Ok(session)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +480,29 @@ mod tests {
             skype: "fixture-skype".into(),
         }
     }
+    #[test]
+    fn delete_event_sends_native_v2_delete_and_accepts_no_content() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_string();
+        let worker = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            assert_eq!(request.method(), &tiny_http::Method::Delete);
+            assert_eq!(request.url(), "/api/mt/amer/v2.0/me/calendars/events/evt-cancelled-1");
+            assert!(request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer fixture-aad"));
+            assert!(request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("X-Skypetoken") && h.value.as_str() == "fixture-skype"));
+            request.respond(tiny_http::Response::empty(204)).unwrap();
+        });
+        let target = format!("http://{address}/api/mt/amer/v2.0/me/calendars/events/evt-cancelled-1");
+        delete_event_with_credentials(&credentials(), &target).unwrap();
+        worker.join().unwrap();
+    }
+
     #[test]
     fn instant_meeting_posts_native_contract_and_uses_returned_join_link() {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -483,6 +687,129 @@ mod tests {
             Some("https://teams.microsoft.com/l/meetup-join/fixture/0")
         );
         assert!(event.provisional);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn load_and_update_event_use_middle_tier_v2_and_hide_error_bodies() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let worker = std::thread::spawn(move || {
+            // 1. GET full event
+            let req = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            assert_eq!(req.method(), &tiny_http::Method::Get);
+            assert_eq!(
+                req.url(),
+                "/api/mt/amer/v2.0/me/calendars/events/AAMkEdit99?shouldDecryptData=false"
+            );
+            assert!(req.headers().iter().any(|h| {
+                h.field.equiv("Authorization") && h.value.as_str() == "Bearer fixture-aad"
+            }));
+            assert!(req.headers().iter().any(|h| {
+                h.field.equiv("X-Skypetoken") && h.value.as_str() == "fixture-skype"
+            }));
+            let raw = serde_json::json!({
+                "objectId": "AAMkEdit99",
+                "subject": "Sprint",
+                "startTime": "2026-11-06T12:00:00Z",
+                "endTime": "2026-11-06T12:30:00Z",
+                "eventTimeZone": "UTC",
+                "isOrganizer": true,
+                "organizerName": "Alex Silva",
+                "organizerAddress": "alex@contoso.com",
+                "isOnlineMeeting": true,
+                "skypeTeamsMeetingUrl": "https://teams.microsoft.com/l/meetup-join/19%3Ameeting_edit%40thread.v2/0",
+                "attendees": [
+                    {"address": "alex@contoso.com", "name": "Alex Silva", "type": "Organizer", "role": "Admin"},
+                    {"address": "old@contoso.com", "name": "Old Person", "type": "Required", "role": "Admin"}
+                ]
+            });
+            req.respond(
+                tiny_http::Response::from_string(raw.to_string()).with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                ),
+            )
+            .unwrap();
+
+            // 2. PUT update succeeds with 204 No Content
+            let mut req = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            assert_eq!(req.method(), &tiny_http::Method::Put);
+            assert_eq!(
+                req.url(),
+                "/api/mt/amer/v2.0/me/calendars/events/AAMkEdit99?isOnlineMeeting=true"
+            );
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let ev = &parsed["updatedCalendarEvent"];
+            assert_eq!(ev["subject"], "Sprint Reagendada");
+            let attendees = ev["attendees"].as_array().unwrap();
+            assert_eq!(attendees.len(), 2);
+            assert_eq!(attendees[0]["type"], "Organizer");
+            assert_eq!(attendees[1]["address"], "new@contoso.com");
+            req.respond(tiny_http::Response::empty(204)).unwrap();
+
+            // 3. PUT conflict hides secret server body and does not retry
+            let req = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            assert_eq!(req.method(), &tiny_http::Method::Put);
+            req.respond(
+                tiny_http::Response::from_string("SECRET_CONFLICT_DETAIL").with_status_code(409),
+            )
+            .unwrap();
+            assert!(server.recv_timeout(Duration::from_millis(200)).unwrap().is_none());
+        });
+
+        let get_target = format!(
+            "http://{addr}/api/mt/amer/v2.0/me/calendars/events/AAMkEdit99?shouldDecryptData=false"
+        );
+        let editable = fetch_event_with_credentials(&credentials(), &get_target).unwrap();
+        assert!(editable.event.can_edit());
+        assert_eq!(editable.event.attendees.len(), 1);
+        assert_eq!(editable.event.attendees[0].email, "old@contoso.com");
+
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).unwrap();
+        let mut request =
+            calendar::prepare_schedule("Sprint Reagendada", date, "15:00", "16:00", true).unwrap();
+        let new_person = calendar::attendee_from_person("New Person", "new@contoso.com").unwrap();
+        calendar::attach_details(
+            &mut request,
+            vec![new_person],
+            "Sala Teams",
+            "Nova pauta",
+            calendar::ScheduleShowAs::Busy,
+            calendar::ScheduleRepeat::Once,
+            None,
+        )
+        .unwrap();
+
+        let put_target = format!(
+            "http://{addr}/api/mt/amer/v2.0/me/calendars/events/AAMkEdit99?isOnlineMeeting=true"
+        );
+        let updated = update_event_with_credentials(
+            &credentials(),
+            &put_target,
+            &editable,
+            &request,
+            false,
+            "alex@contoso.com",
+            "Alex Silva",
+        )
+        .unwrap();
+        assert_eq!(updated.subject, "Sprint Reagendada");
+        assert_eq!(updated.attendees.len(), 1);
+        assert_eq!(updated.attendees[0].email, "new@contoso.com");
+
+        let err = update_event_with_credentials(
+            &credentials(),
+            &put_target,
+            &editable,
+            &request,
+            false,
+            "alex@contoso.com",
+            "Alex Silva",
+        )
+        .unwrap_err();
+        assert!(!err.contains("SECRET"));
         worker.join().unwrap();
     }
 }

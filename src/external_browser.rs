@@ -50,12 +50,32 @@ pub fn open(raw: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+/// Process-long Tokio runtime shared by every `ashpd` portal call.
+///
+/// `ashpd` caches a single process-global `zbus::Connection` in a `OnceLock`,
+/// and `zbus` (with the `tokio` feature) spawns its D-Bus socket reader onto
+/// whichever Tokio runtime runs the first portal request. Using disposable
+/// `new_current_thread()` runtimes drops that reader task after the first call,
+/// wedging every subsequent portal call (ScreenCast, OpenURI, FileChooser).
+pub(crate) fn portal_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("teams-portal")
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+#[cfg(target_os = "linux")]
 fn open_via_portal(url_str: &str) -> Result<(), ()> {
     let uri = ashpd::url::Url::parse(url_str).map_err(|_| ())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| ())?;
+    let runtime = portal_runtime().ok_or(())?;
     runtime.block_on(async move {
         let request = tokio::time::timeout(
             PORTAL_TIMEOUT,
@@ -117,6 +137,25 @@ mod tests {
         }
         let oversized = format!("https://example.com/{}", "a".repeat(MAX_URL_BYTES + 1));
         assert!(validate_url(&oversized).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_runtime_keeps_background_tasks_alive_across_calls() {
+        let rt = portal_runtime().expect("portal runtime");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u32>(2);
+        rt.block_on(async move {
+            tokio::spawn(async move {
+                let _ = tx.send(42).await;
+            });
+        });
+        let received = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .ok()
+                .flatten()
+        });
+        assert_eq!(received, Some(42));
     }
 
     #[cfg(target_os = "linux")]

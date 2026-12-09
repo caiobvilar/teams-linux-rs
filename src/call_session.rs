@@ -1626,13 +1626,21 @@ impl CallSession {
         let link = self.leave_link.take();
         self.resources.cancel_capture();
         self.resources.stop_legacy_media().await;
-        self.retire_publish().await;
-        let outcome = match link {
-            Some(link) => self.transport.leave(link, &self.participant, reason).await,
-            None => LeaveOutcome::NotJoined,
+        let outcome = match tokio::time::timeout(Duration::from_secs(4), async {
+            self.retire_publish().await;
+            let outcome = match link {
+                Some(link) => self.transport.leave(link, &self.participant, reason).await,
+                None => LeaveOutcome::NotJoined,
+            };
+            self.retire_call_leg().await;
+            outcome
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => LeaveOutcome::TimedOut,
         };
-        self.retire_call_leg().await;
-        self.resources.stop().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.resources.stop()).await;
         let (kind, status) = match outcome {
             LeaveOutcome::NotJoined => (0, 0),
             LeaveOutcome::Confirmed => (1, 0),

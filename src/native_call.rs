@@ -499,6 +499,7 @@ impl Client {
                     Ok(()) => publish(&updates, Phase::Ended, None),
                     Err(fault) => publish(&updates, Phase::Failed, Some(fault)),
                 }
+                runtime.shutdown_timeout(Duration::from_millis(500));
             })
             .map_err(|_| Fault::Worker)?;
         Ok(Self {
@@ -584,6 +585,7 @@ impl Client {
                     Ok(()) => publish(&updates, Phase::Ended, None),
                     Err(fault) => publish(&updates, Phase::Failed, Some(fault)),
                 }
+                runtime.shutdown_timeout(Duration::from_millis(500));
             })
             .map_err(|_| Fault::Worker)?;
         Ok(Self {
@@ -735,16 +737,24 @@ async fn cleanup(
     remote: bool,
     updates: &watch::Sender<Snapshot>,
 ) {
-    waiting.stop_video().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), waiting.stop_video()).await;
     publish(updates, Phase::Ending, None);
     if let Some(live) = live.take() {
         live.request_stop();
-        let _ = tokio::task::spawn_blocking(move || live.stop()).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || live.stop()),
+        )
+        .await;
     }
     if remote {
-        let _ = waiting.session.release_locally(key).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            waiting.session.release_locally(key),
+        )
+        .await;
     } else {
-        let _ = waiting.cancel().await;
+        let _ = tokio::time::timeout(Duration::from_secs(6), waiting.cancel()).await;
     }
 }
 
@@ -1224,12 +1234,12 @@ async fn drive_incoming(
         relay_refresh,
         ..
     } = prepared?;
-    if let Some(ref thread_id) = signal.thread_id {
-        if let Ok(link) = JoinLink::group_meetup(thread_id)
-            .or_else(|_| JoinLink::chat(thread_id, None))
-        {
-            updates.send_modify(|state| state.chat_target = link.chat_target());
-        }
+    if let Some(target) = signal
+        .thread_id
+        .as_deref()
+        .and_then(crate::meeting::ChatTarget::from_thread_id)
+    {
+        updates.send_modify(|state| state.chat_target = Some(target));
     }
     let mut cancel = subscription.cancellation();
     publish(updates, Phase::Joining, None);
@@ -1847,7 +1857,7 @@ impl RemoteVideoSlots {
 #[cfg(feature = "libwebrtc-av")]
 fn camera_capabilities_request(mid: &str, sequence: u32) -> serde_json::Value {
     let capabilities = serde_json::json!({"maxVideoSendCapabilities":{
-        "max-width":640,"max-height":640,"max-fps":30,"max-streams":3,
+        "max-width":crate::video::WIDTH,"max-height":crate::video::HEIGHT,"max-fps":30,"max-streams":3,
         "max-layers":2,"sequence-number":sequence
     }});
     serde_json::json!({"applyChannelParameters":{"multiChannelParameter":{
@@ -2073,7 +2083,8 @@ async fn active(
             if enabled && share_pump.is_none() && !share_failed {
                 share_pump = crate::call_webrtc::ScreenPump::start();
                 share_failed = share_pump.is_none();
-                updates.send_modify(|state| state.screen_sharing = share_pump.is_some());
+                // Do not show "You are sharing your screen" until the portal
+                // actually delivers a stream frame and WebRTC starts sending.
             }
             if !enabled && (share_pump.is_some() || share_posted || last_share_frame.is_some() || share_failed) {
                 share_pump = None;
@@ -2086,10 +2097,16 @@ async fn active(
                 updates.send_modify(|state| state.screen_sharing = false);
             }
             if let Some(pump) = share_pump.as_ref() {
-                if pump.finished() && share_size.is_none() {
+                if pump.finished() {
                     share_failed = true;
                     share_pump = None;
                     last_share_frame = None;
+                    if share_size.is_some() {
+                        if let Some(session) = waiting.session.webrtc_mut(key) { session.stop_share(); }
+                        if share_posted { share_want = Some(false); }
+                        share_posted = false;
+                        share_size = None;
+                    }
                     updates.send_modify(|state| state.screen_sharing = false);
                 } else if let Some(frame) = pump.latest() {
                     let size = (frame.width, frame.height);
@@ -2097,6 +2114,7 @@ async fn active(
                         if share_size != Some(size) && session.start_share(frame.width, frame.height).is_ok() {
                             share_size = Some(size);
                             share_want = Some(true);
+                            updates.send_modify(|state| state.screen_sharing = true);
                             crate::live_trace::record("call_screen_share", 0, 1, 0);
                         }
                         let copy = frame.clone_buffer();
@@ -2760,7 +2778,8 @@ mod tests {
         assert_eq!(share_body["controlVideoStreaming"]["controlInfo"]["sourceId"], 77);
         let caps = camera_capabilities_request("1", 3);
         let params: serde_json::Value = serde_json::from_str(caps["applyChannelParameters"]["multiChannelParameter"]["mediaParameter"].as_str().unwrap()).unwrap();
-        assert_eq!(params["maxVideoSendCapabilities"]["max-width"], 640);
+        assert_eq!(params["maxVideoSendCapabilities"]["max-width"], 1280);
+        assert_eq!(params["maxVideoSendCapabilities"]["max-height"], 720);
         assert_eq!(params["maxVideoSendCapabilities"]["max-layers"], 2);
     }
 

@@ -18,6 +18,7 @@ const RECEIVE_SLOTS: usize = 9;
 const MAX_SDP_BYTES: usize = 256 * 1024;
 const DEFAULT_SHARE_MAX_BITRATE: u64 = 3_000_000;
 const MIN_SHARE_BITRATE: u64 = 1_200_000;
+const DEFAULT_CAMERA_MAX_BITRATE: u64 = 2_500_000;
 
 /// Camera slots after our own line, plus the presentation slot when it has a stream id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -677,7 +678,12 @@ impl Engine {
         let Some(source) = &self.share_source else {
             return false;
         };
-        source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer))
+        let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+        frame.timestamp_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as i64;
+        source.capture_frame(&frame)
     }
 
     pub fn stop_share(&mut self) -> Result<()> {
@@ -832,9 +838,20 @@ impl Engine {
             .map_err(|_| Error::Engine)?;
         self.camera_source = Some(source.clone());
         self.camera_size = Some((width, height));
-        if self.apply_camera_limits().is_err() {
-            let _ = self.stop_camera();
-            return Err(Error::Engine);
+        if self.send_limits.is_some() {
+            if self.apply_camera_limits().is_err() {
+                let _ = self.stop_camera();
+                return Err(Error::Engine);
+            }
+        } else {
+            let sender = camera.sender();
+            let mut parameters = sender.parameters();
+            parameters.set_degradation_preference(DegradationPreference::Balanced);
+            for encoding in &mut parameters.encodings {
+                encoding.max_framerate = Some(30.0);
+                encoding.max_bitrate = Some(DEFAULT_CAMERA_MAX_BITRATE);
+            }
+            let _ = sender.set_parameters(parameters);
         }
         Ok(source)
     }
@@ -906,6 +923,7 @@ impl Engine {
         let plans = crate::send_control::plan_layers(limits, self.camera_size, &rids);
         let apply = |nudge: f64| -> Result<()> {
             let mut parameters = sender.parameters();
+            parameters.set_degradation_preference(DegradationPreference::Balanced);
             for encoding in &mut parameters.encodings {
                 if let Some(plan) = plans.iter().find(|plan| plan.rid == encoding.rid) {
                     encoding.active = plan.active;
