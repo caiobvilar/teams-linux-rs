@@ -53,11 +53,43 @@ impl Drop for OwnedPeer {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct SourceIds {
+    camera: Option<u32>,
+    share: Option<u32>,
+}
+
+fn update_source_ids(
+    target: &std::sync::Mutex<SourceIds>,
+    teams_sdp: &str,
+    lines: &[sdp::SignaledLine],
+) {
+    let Ok(streams) = sdp::stream_lines(teams_sdp, lines) else {
+        return;
+    };
+    let camera = streams
+        .iter()
+        .find(|line| line.role == sdp::LineRole::MainVideo && line.source_stream_id.is_some())
+        .and_then(|line| line.source_stream_id);
+    let share = streams
+        .iter()
+        .find(|line| line.role == sdp::LineRole::ScreenShare && line.source_stream_id.is_some())
+        .and_then(|line| line.source_stream_id);
+    let mut guard = target.lock().unwrap_or_else(|e| e.into_inner());
+    if camera.is_some() {
+        guard.camera = camera;
+    }
+    if share.is_some() {
+        guard.share = share;
+    }
+}
+
 /// A cloned signaling handle; dropping it does not own or close the call.
 #[derive(Clone)]
 pub struct Negotiator {
     peer: PeerConnection,
     plan: std::sync::Arc<std::sync::Mutex<sdp::OfferPlan>>,
+    source_ids: std::sync::Arc<std::sync::Mutex<SourceIds>>,
 }
 impl Negotiator {
     #[cfg(feature = "test-support")]
@@ -104,6 +136,7 @@ impl Negotiator {
             .await
             .map_err(|_| Error::Engine)?;
         *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
+        update_source_ids(&self.source_ids, teams_offer, &remote.lines);
         let mut numbers = || rand::thread_rng().gen_range(1..=u32::MAX - 100);
         Ok(sdp::to_teams_answer(&browser_answer, &remote, &mut numbers)?.sdp)
     }
@@ -178,6 +211,8 @@ pub struct Engine {
     share_size: Option<(u32, u32)>,
     send_filter: crate::send_control::RequestFilter,
     send_limits: Option<Vec<crate::send_control::SendLimit>>,
+    share_send_limits: Option<Vec<crate::send_control::SendLimit>>,
+    source_ids: std::sync::Arc<std::sync::Mutex<SourceIds>>,
     offer: sdp::SignaledOffer,
     browser_offer: String,
     plan: std::sync::Arc<std::sync::Mutex<sdp::OfferPlan>>,
@@ -351,6 +386,8 @@ impl Engine {
             share_size: None,
             send_filter: Default::default(),
             send_limits: None,
+            share_send_limits: None,
+            source_ids: std::sync::Arc::new(std::sync::Mutex::new(SourceIds::default())),
             offer,
             browser_offer,
             plan: std::sync::Arc::new(std::sync::Mutex::new(plan)),
@@ -570,6 +607,8 @@ impl Engine {
                 .find(|line| line.role == sdp::LineRole::ScreenShare)
                 .and_then(slot),
         };
+        let source_ids = std::sync::Arc::new(std::sync::Mutex::new(SourceIds::default()));
+        update_source_ids(&source_ids, teams_offer, &remote.lines);
         let screen_mid = primary_share_mid.unwrap_or_default();
 
         Ok((
@@ -587,6 +626,8 @@ impl Engine {
                 share_size: None,
                 send_filter: Default::default(),
                 send_limits: None,
+                share_send_limits: None,
+                source_ids,
                 offer: signaled,
                 browser_offer: browser_answer,
                 plan: std::sync::Arc::new(std::sync::Mutex::new(remote_plan_meta)),
@@ -867,8 +908,14 @@ impl Engine {
         self.offer = pending.offer;
         self.browser_offer = pending.browser_offer;
         *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = pending.plan;
+        update_source_ids(&self.source_ids, teams_sdp, &self.offer.lines);
         if !pending.stopping {
-            let _ = self.configure_share_sender(1.0, Some(15.0), Some(DEFAULT_SHARE_MAX_BITRATE));
+            if let Some(limits) = self.share_send_limits.clone() {
+                let _ = self.apply_share_limits(&limits);
+            } else {
+                let _ =
+                    self.configure_share_sender(1.0, Some(15.0), Some(DEFAULT_SHARE_MAX_BITRATE));
+            }
         }
         Ok(())
     }
@@ -921,7 +968,11 @@ impl Engine {
             .map_err(|_| Error::Engine)?;
         self.share_source = Some(source);
         self.share_size = Some((width, height));
-        let _ = self.configure_share_sender(1.0, Some(15.0), Some(DEFAULT_SHARE_MAX_BITRATE));
+        if let Some(limits) = self.share_send_limits.clone() {
+            let _ = self.apply_share_limits(&limits);
+        } else {
+            let _ = self.configure_share_sender(1.0, Some(15.0), Some(DEFAULT_SHARE_MAX_BITRATE));
+        }
         Ok(())
     }
 
@@ -1005,6 +1056,7 @@ impl Engine {
         Negotiator {
             peer: self.peer.0.clone(),
             plan: self.plan.clone(),
+            source_ids: self.source_ids.clone(),
         }
     }
 
@@ -1058,7 +1110,9 @@ impl Engine {
             .0
             .set_remote_description(answer)
             .await
-            .map_err(|_| Error::Engine)
+            .map_err(|_| Error::Engine)?;
+        update_source_ids(&self.source_ids, teams_sdp, &self.offer.lines);
+        Ok(())
     }
 
     pub fn audio_source(&self) -> NativeAudioSource {
@@ -1162,23 +1216,41 @@ impl Engine {
         Ok(source)
     }
 
-    /// Applies only explicit mixer limits; stale sequences cannot reactivate an
-    /// older configuration. Requests received before capture are retained.
+    /// Applies only explicit mixer/peer VDCLC limits routed by `x-source-streamid`
+    /// so camera thumbnail limits (e.g. PiP when the peer opens Chat) never
+    /// downscale an active screen share.
     pub fn handle_camera_control(&mut self, body: &serde_json::Value) -> Result<()> {
         let Some(request) = crate::send_control::parse_request(body) else {
             return Ok(());
         };
-        if let Some(limits) = self.send_filter.admit(&request) {
-            self.send_limits = Some(limits.clone());
+        let Some(limits) = self.send_filter.admit(&request) else {
+            return Ok(());
+        };
+        let ids = *self.source_ids.lock().unwrap_or_else(|e| e.into_inner());
+        let req_id = request.source_id.and_then(|id| u32::try_from(id).ok());
+        let is_share = match (req_id, ids.camera, ids.share) {
+            (Some(id), _, Some(share_id)) if id == share_id => true,
+            (Some(id), Some(cam_id), _) if id == cam_id => false,
+            _ => {
+                // Fallback when SDP lacked x-source-streamid: never let a small
+                // single-layer camera thumbnail limit downscale an active share.
+                let is_simulcast =
+                    limits.len() > 1 || limits.iter().any(|l| l.rid.is_some());
+                let large_share = limits
+                    .iter()
+                    .any(|l| l.max_fs.is_some_and(|fs| fs > 3600));
+                !is_simulcast && (large_share || self.camera_source.is_none())
+            }
+        };
+        if is_share {
+            self.share_send_limits = Some(limits.clone());
+            if self.share_source.is_some() {
+                let _ = self.apply_share_limits(&limits);
+            }
+        } else {
+            self.send_limits = Some(limits);
             if self.camera_source.is_some() {
                 self.apply_camera_limits()?;
-            }
-            if self.share_source.is_some() {
-                let single_layer = limits.len() == 1 && limits[0].rid.is_none();
-                let large_share = limits.iter().any(|l| l.max_fs.is_some_and(|fs| fs > 3600));
-                if self.camera_source.is_none() || single_layer || large_share {
-                    let _ = self.apply_share_limits(&limits);
-                }
             }
         }
         Ok(())
@@ -2238,5 +2310,83 @@ mod tests {
         assert!(!callee.share_can_send());
 
         relay.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn camera_thumbnail_vdclc_does_not_downscale_active_screen_share() {
+        let mut engine = Engine::prepare_layout(Vec::new(), 48_000, 0).await.unwrap();
+        {
+            let mut ids = engine.source_ids.lock().unwrap();
+            ids.camera = Some(101);
+            ids.share = Some(202);
+        }
+        let _cam = engine.start_camera(1280, 720).unwrap();
+        engine.start_share(1920, 1200).unwrap();
+
+        // Simulate peer opening Chat and shrinking our camera PiP to ~304x190
+        // (max-fs=230 on camera sourceId=101). Screen share MUST stay full-res!
+        let camera_pip = serde_json::json!({
+            "controlVideoStreaming": {
+                "sequenceNumber": 1,
+                "controlInfo": [{
+                    "sourceId": 101,
+                    "fmtParams": "max-fs=230;max-fps=1500;max-br=200"
+                }]
+            }
+        });
+        engine.handle_camera_control(&camera_pip).unwrap();
+
+        let share_scale = engine
+            .share_sender()
+            .unwrap()
+            .parameters()
+            .encodings
+            .first()
+            .and_then(|e| e.scale_resolution_down_by)
+            .unwrap_or(1.0);
+        assert!(
+            (share_scale - 1.0).abs() < 0.01,
+            "camera thumbnail VDCLC must never downscale screen share (got scale={share_scale})"
+        );
+
+        let cam_scale = engine
+            .camera_sender()
+            .unwrap()
+            .parameters()
+            .encodings
+            .first()
+            .and_then(|e| e.scale_resolution_down_by)
+            .unwrap_or(1.0);
+        assert!(
+            cam_scale > 3.0,
+            "camera thumbnail VDCLC must still downscale camera (got scale={cam_scale})"
+        );
+
+        // Now send a real screen-share VDCLC on sourceId=202 (max-fs=8160 -> ~1.06x).
+        let share_hd = serde_json::json!({
+            "controlVideoStreaming": {
+                "sequenceNumber": 2,
+                "controlInfo": [{
+                    "sourceId": 202,
+                    "fmtParams": "max-fs=8160;max-fps=1500;max-br=2500"
+                }]
+            }
+        });
+        engine.handle_camera_control(&share_hd).unwrap();
+        let share_scale_after = engine
+            .share_sender()
+            .unwrap()
+            .parameters()
+            .encodings
+            .first()
+            .and_then(|e| e.scale_resolution_down_by)
+            .unwrap_or(1.0);
+        assert!(
+            share_scale_after > 1.0 && share_scale_after < 1.15,
+            "screen-share VDCLC on sourceId=202 should apply mild 1080p fit (~1.06x), got {share_scale_after}"
+        );
+
+        engine.stop_share().unwrap();
+        engine.stop_camera().unwrap();
     }
 }
