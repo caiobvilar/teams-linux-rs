@@ -781,6 +781,7 @@ enum AppMessage {
     OpenChatCall,
     ToggleNativeCamera,
     ToggleScreenShare,
+    StartScreenShareWithParent(Option<native_call::PortalParent>),
     RetryNativeCamera,
     ToggleCallPanel(meeting::CallPanel),
     CloseCallPanel,
@@ -16526,9 +16527,37 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::ToggleScreenShare => {
             if state.native_call_snapshot.as_ref().is_some_and(|snapshot| snapshot.phase == native_call::Phase::Connected) {
                 let enabled = !state.native_call_snapshot.as_ref().is_some_and(|snapshot| snapshot.screen_sharing);
-                if let Some(client) = &state.native_call { client.set_screen_sharing(enabled); }
                 if !enabled {
+                    if let Some(client) = &state.native_call { client.set_screen_sharing(false); }
                     if let Some(snapshot) = &mut state.native_call_snapshot { snapshot.screen_sharing = false; }
+                } else if let Some(win_id) = state.call_window.or(state.main_window) {
+                    return iced::window::run(win_id, |window| {
+                        use iced::window::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+                        let win = window.window_handle().ok()?.as_raw();
+                        let disp = window.display_handle().ok().map(|h| h.as_raw());
+                        match (win, disp) {
+                            (RawWindowHandle::Wayland(w), Some(RawDisplayHandle::Wayland(d))) => {
+                                Some(native_call::PortalParent::Wayland {
+                                    surface: w.surface.as_ptr() as usize,
+                                    display: d.display.as_ptr() as usize,
+                                })
+                            }
+                            (RawWindowHandle::Xlib(x), _) => Some(native_call::PortalParent::X11(x.window as u64)),
+                            (RawWindowHandle::Xcb(x), _) => Some(native_call::PortalParent::X11(x.window.get() as u64)),
+                            _ => None,
+                        }
+                    })
+                    .map(AppMessage::StartScreenShareWithParent);
+                } else if let Some(client) = &state.native_call {
+                    client.request_screen_share(None);
+                }
+            }
+            Task::none()
+        }
+        AppMessage::StartScreenShareWithParent(parent) => {
+            if state.native_call_snapshot.as_ref().is_some_and(|snapshot| snapshot.phase == native_call::Phase::Connected) {
+                if let Some(client) = &state.native_call {
+                    client.request_screen_share(parent);
                 }
             }
             Task::none()

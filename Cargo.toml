@@ -48,7 +48,7 @@ wl-clipboard-rs = "0.9"
 tiny_http = "0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "=0.12.0", default-features = false, features = ["tokio"] }
+ashpd = { version = "=0.12.0", default-features = false, features = ["tokio", "raw_handle", "wayland"] }
 
 [build-dependencies]
 sha2 = "0.10.9"

@@ -278,6 +278,19 @@ type AudioFactory =
     Box<dyn FnOnce() -> Result<(LiveAudio, ost::calling::media::PcmAudioIo), Fault> + Send>;
 type Request = Pin<Box<dyn Future<Output = Result<(), ControlError>> + Send>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortalParent {
+    Wayland { surface: usize, display: usize },
+    X11(u64),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ShareCommand {
+    generation: u64,
+    enabled: bool,
+    parent: Option<PortalParent>,
+}
+
 pub struct Client {
     pub video:crate::call_video::Control,
     pub key: CallKey,
@@ -287,7 +300,7 @@ pub struct Client {
     volume: watch::Sender<u8>,
     admit_commands: mpsc::Sender<String>,
     camera_commands: watch::Sender<CameraCommand>,
-    share_commands: watch::Sender<bool>,
+    share_commands: watch::Sender<ShareCommand>,
     microphone: crate::call_microphone::Microphone,
 }
 impl Client {
@@ -458,7 +471,7 @@ impl Client {
             generation: u64::from(video.enabled()),
             enabled: video.enabled(),
         });
-        let (share_commands, share_requests) = watch::channel(false);
+        let (share_commands, share_requests) = watch::channel(ShareCommand::default());
         let microphone = crate::call_microphone::Microphone::default();
         let worker_microphone = microphone.clone();
         let call_key = key.clone();
@@ -545,7 +558,7 @@ impl Client {
         let (camera_commands, camera_requests) = watch::channel(CameraCommand {
             generation: u64::from(video.enabled()), enabled: video.enabled(),
         });
-        let (share_commands, share_requests) = watch::channel(false);
+        let (share_commands, share_requests) = watch::channel(ShareCommand::default());
         let microphone = crate::call_microphone::Microphone::default();
         let worker_microphone = microphone.clone();
         let call_key = key.clone();
@@ -645,7 +658,18 @@ impl Client {
         self.video.set_blur(mode);
     }
     pub fn set_screen_sharing(&self, enabled: bool) {
-        self.share_commands.send_replace(enabled);
+        self.share_commands.send_modify(|command| {
+            command.generation = command.generation.wrapping_add(1).max(1);
+            command.enabled = enabled;
+            command.parent = None;
+        });
+    }
+    pub fn request_screen_share(&self, parent: Option<PortalParent>) {
+        self.share_commands.send_modify(|command| {
+            command.generation = command.generation.wrapping_add(1).max(1);
+            command.enabled = true;
+            command.parent = parent;
+        });
     }
     pub fn set_camera_enabled(&self, enabled: bool) {
         if enabled { self.video.prepare_send(); } else { self.video.set_enabled(false); }
@@ -771,7 +795,7 @@ async fn drive(
     mut volume_commands: watch::Receiver<u8>,
     mut admit_commands: mpsc::Receiver<String>,
     mut camera_commands: watch::Receiver<CameraCommand>,
-    mut share_commands: watch::Receiver<bool>,
+    mut share_commands: watch::Receiver<ShareCommand>,
     updates: &watch::Sender<Snapshot>,
     microphone: &crate::call_microphone::Microphone,
     video_control:&crate::call_video::Control,
@@ -1209,7 +1233,7 @@ async fn drive_incoming(
     mut volume_commands: watch::Receiver<u8>,
     mut admit_commands: mpsc::Receiver<String>,
     mut camera_commands: watch::Receiver<CameraCommand>,
-    mut share_commands: watch::Receiver<bool>,
+    mut share_commands: watch::Receiver<ShareCommand>,
     updates: &watch::Sender<Snapshot>,
     microphone: &crate::call_microphone::Microphone,
     video_control: &crate::call_video::Control,
@@ -2004,7 +2028,7 @@ async fn active(
     volume_commands: &mut watch::Receiver<u8>,
     admit_commands: &mut mpsc::Receiver<String>,
     camera_commands: &mut watch::Receiver<CameraCommand>,
-    share_commands: &mut watch::Receiver<bool>,
+    share_commands: &mut watch::Receiver<ShareCommand>,
     addresses: &[std::net::IpAddr],
     callbacks: &CallCallbacks,
     updates: &watch::Sender<Snapshot>,
@@ -2066,8 +2090,8 @@ async fn active(
     #[cfg(feature = "libwebrtc-av")]
     let mut share_pump: Option<crate::call_webrtc::ScreenPump> = None;
     #[cfg(feature = "libwebrtc-av")]
-    let (mut share_failed, mut share_size, mut share_want, mut share_posted, mut share_inflight) =
-        (false, None::<(u32, u32)>, None::<bool>, false, None::<bool>);
+    let (mut share_failed, mut share_size, mut share_want, mut share_posted, mut share_inflight, mut share_generation) =
+        (false, None::<(u32, u32)>, None::<bool>, false, None::<bool>, 0u64);
     #[cfg(feature = "libwebrtc-av")]
     let mut share_sequence = 0u32;
     #[cfg(feature = "libwebrtc-av")]
@@ -2124,9 +2148,19 @@ async fn active(
         }
         #[cfg(feature = "libwebrtc-av")]
         if rtc_active {
-            let enabled = *share_commands.borrow();
+            let share_cmd = *share_commands.borrow();
+            let enabled = share_cmd.enabled;
+            // If the user clicked Share again while a previous portal picker was
+            // still pending without producing frames (e.g. opened behind a window),
+            // drop the stale picker session and open a fresh one immediately.
+            if enabled && share_cmd.generation != share_generation && share_pump.is_some() && share_size.is_none() && !share_reoffer.is_active() {
+                share_pump = None;
+                last_share_frame = None;
+                share_failed = false;
+            }
             if enabled && share_pump.is_none() && !share_failed {
-                share_pump = crate::call_webrtc::ScreenPump::start();
+                share_generation = share_cmd.generation;
+                share_pump = crate::call_webrtc::ScreenPump::start(share_cmd.parent);
                 share_failed = share_pump.is_none();
                 // Do not show "You are sharing your screen" until the portal
                 // actually delivers a stream frame and WebRTC starts sending.
@@ -2326,7 +2360,7 @@ async fn active(
                 }
             }
         }
-        let share_live = *share_commands.borrow() && {
+        let share_live = share_commands.borrow().enabled && {
             #[cfg(feature = "libwebrtc-av")]
             { share_pump.is_some() }
             #[cfg(not(feature = "libwebrtc-av"))]

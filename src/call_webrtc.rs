@@ -503,13 +503,13 @@ impl ScreenFrame {
 }
 
 impl ScreenPump {
-    pub(crate) fn start() -> Option<Self> {
+    pub(crate) fn start(parent: Option<crate::native_call::PortalParent>) -> Option<Self> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (sender, frames) = std::sync::mpsc::sync_channel(1);
         let flag = stop.clone();
         let thread = std::thread::Builder::new()
             .name("screen-share".into())
-            .spawn(move || portal_capture(flag, sender))
+            .spawn(move || portal_capture(flag, sender, parent))
             .ok()?;
         Some(Self { stop, frames, thread: Some(thread) })
     }
@@ -580,14 +580,15 @@ fn mapped_bgra<'a>(
 fn portal_capture(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sender: std::sync::mpsc::SyncSender<ScreenFrame>,
+    parent: Option<crate::native_call::PortalParent>,
 ) {
     #[cfg(target_os = "linux")]
-    if linux_portal_capture(stop, sender) {
+    if linux_portal_capture(stop, sender, parent) {
         crate::live_trace::record("call_screen_capture", 0, 0, 1);
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (stop, sender);
+        let _ = (stop, sender, parent);
     }
 }
 
@@ -595,6 +596,7 @@ fn portal_capture(
 fn linux_portal_capture(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sender: std::sync::mpsc::SyncSender<ScreenFrame>,
+    parent: Option<crate::native_call::PortalParent>,
 ) -> bool {
     let Some(runtime) = crate::external_browser::portal_runtime() else {
         return true;
@@ -622,7 +624,7 @@ fn linux_portal_capture(
         let failed = tokio::select! {
             biased;
             _ = portal_stopped(&stop) => true,
-            result = cast_selected_source(&proxy, &session, &stop, sender) => result,
+            result = cast_selected_source(&proxy, &session, &stop, sender, parent) => result,
         };
         tokio::select! {
             biased;
@@ -634,11 +636,40 @@ fn linux_portal_capture(
 }
 
 #[cfg(target_os = "linux")]
+async fn resolve_portal_parent(
+    parent: Option<crate::native_call::PortalParent>,
+) -> Option<ashpd::WindowIdentifier> {
+    match parent? {
+        crate::native_call::PortalParent::Wayland { surface, display } => {
+            if surface == 0 || display == 0 {
+                return None;
+            }
+            tokio::time::timeout(Duration::from_secs(2), async move {
+                unsafe {
+                    ashpd::WindowIdentifier::from_wayland_raw(
+                        surface as *mut std::ffi::c_void,
+                        display as *mut std::ffi::c_void,
+                    )
+                    .await
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        crate::native_call::PortalParent::X11(xid) => {
+            Some(ashpd::WindowIdentifier::from_xid(xid as std::os::raw::c_ulong))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn cast_selected_source(
     proxy: &ashpd::desktop::screencast::Screencast<'_>,
     session: &ashpd::desktop::Session<'_, ashpd::desktop::screencast::Screencast<'_>>,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     sender: std::sync::mpsc::SyncSender<ScreenFrame>,
+    parent: Option<crate::native_call::PortalParent>,
 ) -> bool {
     use ashpd::desktop::screencast::{CursorMode, SourceType};
     use ashpd::desktop::PersistMode;
@@ -667,11 +698,17 @@ async fn cast_selected_source(
     if selected.response().is_err() || stop.load(Ordering::SeqCst) {
         return true;
     }
+    let parent_id = tokio::select! {
+        biased;
+        _ = portal_stopped(stop) => return true,
+        id = resolve_portal_parent(parent) => id,
+    };
     let started = tokio::select! {
         biased;
         _ = portal_stopped(stop) => return true,
-        result = proxy.start(session, None) => result,
+        result = proxy.start(session, parent_id.as_ref()) => result,
     };
+    drop(parent_id);
     let Ok(started) = started else { return true };
     let Ok(streams) = started.response() else { return true };
     let Some(stream) = streams.streams().first() else { return true };
