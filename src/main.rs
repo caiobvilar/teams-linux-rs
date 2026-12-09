@@ -69,6 +69,7 @@ mod composer_frame;
 mod i18n;
 mod emoji;
 mod emoji_picker;
+mod external_browser;
 mod composer_popover;
 mod paste;
 mod draft_history;
@@ -12881,10 +12882,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             };
             Task::perform(
-                async move {
-                    webbrowser::open(&link)
-                        .map_err(|_| tr("Could not open the link in your browser.").to_owned())
-                },
+                background::run(move || external_browser::open(&link)),
                 AppMessage::MessageLinkOpened,
             )
         }
@@ -17793,12 +17791,18 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::DeviceCodeStarted(Ok((flow, info))) => {
             state.status.clear();
-            state.device_code = Some(info.clone());
-            let _ = webbrowser::open(&info.browser_url);
-            Task::perform(
-                async move { auth::complete_device_code(flow) },
-                AppMessage::AuthenticationComplete,
-            )
+            let browser_url = info.browser_url.clone();
+            state.device_code = Some(info);
+            Task::batch([
+                Task::perform(
+                    background::run(move || external_browser::open(&browser_url)),
+                    AppMessage::MessageLinkOpened,
+                ),
+                Task::perform(
+                    async move { auth::complete_device_code(flow) },
+                    AppMessage::AuthenticationComplete,
+                ),
+            ])
         }
         AppMessage::DeviceCodeStarted(Err(error)) => {
             state.signing_in = false;
@@ -17806,12 +17810,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::OpenDeviceLogin => {
-            if let Some(info) = &state.device_code {
-                if let Err(error) = webbrowser::open(&info.browser_url) {
-                    state.status = format!("Could not open the browser: {error}");
-                }
-            }
-            Task::none()
+            let Some(browser_url) = state.device_code.as_ref().map(|info| info.browser_url.clone()) else {
+                return Task::none();
+            };
+            Task::perform(
+                background::run(move || external_browser::open(&browser_url)),
+                AppMessage::MessageLinkOpened,
+            )
         }
         AppMessage::CopyDeviceCode => {
             let Some(code) = state.device_code.as_ref().map(|info| info.user_code.clone()) else {
