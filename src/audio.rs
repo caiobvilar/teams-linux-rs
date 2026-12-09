@@ -120,13 +120,66 @@ where
             .map_err(|_| "A leitura do catálogo PipeWire foi interrompida.".to_owned())??;
         let sources = sources
             .join()
-            .map_err(|_| "A leitura das entradas de áudio foi interrompida.".to_owned())??;
+            .map_err(|_| "A leitura das entradas de áudio foi interrompida.".to_owned())?;
         let sinks = sinks
             .join()
-            .map_err(|_| "A leitura das saídas de áudio foi interrompida.".to_owned())??;
+            .map_err(|_| "A leitura das saídas de áudio foi interrompida.".to_owned())?;
         Ok::<_, String>((dump, sources, sinks))
     })?;
+    let sources = sources.or_else(|_| device_listing_from_dump(&dump, DeviceDirection::Source))?;
+    let sinks = sinks.or_else(|_| device_listing_from_dump(&dump, DeviceDirection::Sink))?;
     parse_device_catalog(&dump, &sources, &sinks)
+}
+
+#[derive(Clone, Copy)]
+enum DeviceDirection {
+    Source,
+    Sink,
+}
+
+/// The Flatpak runtime ships PipeWire's CLI tools but not WirePlumber's
+/// `wpctl`, so the same listing is rebuilt from `pw-dump`.
+fn device_listing_from_dump(dump: &str, direction: DeviceDirection) -> Result<String, String> {
+    let invalid = || "PipeWire retornou uma lista de dispositivos inválida.".to_owned();
+    let document: Value = serde_json::from_str(dump).map_err(|_| invalid())?;
+    let objects = document.as_array().ok_or_else(invalid)?;
+    let (endpoint_marker, kind, default_key) = match direction {
+        DeviceDirection::Source => ("/Source", "audio/source", "default.audio.source"),
+        DeviceDirection::Sink => ("/Sink", "audio/sink", "default.audio.sink"),
+    };
+    let default_name = objects
+        .iter()
+        .filter(|object| {
+            object.pointer("/props/metadata.name").and_then(Value::as_str) == Some("default")
+        })
+        .filter_map(|object| object.get("metadata").and_then(Value::as_array))
+        .flatten()
+        .find(|entry| entry.get("key").and_then(Value::as_str) == Some(default_key))
+        .and_then(|entry| entry.pointer("/value/name"))
+        .and_then(Value::as_str);
+    let mut listing = String::new();
+    for object in objects {
+        if object.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Node") {
+            continue;
+        }
+        let Some(props) = object.pointer("/info/props") else { continue };
+        let is_endpoint = props
+            .get("media.class")
+            .and_then(Value::as_str)
+            .is_some_and(|class| class.contains("Audio") && class.contains(endpoint_marker));
+        if !is_endpoint || props.get("node.link-group").is_some() {
+            continue;
+        }
+        let (Some(id), Some(name)) = (
+            object.get("id").and_then(Value::as_u64),
+            props.get("node.name").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let marker = if default_name == Some(name) { "*" } else { "" };
+        listing.push_str(&format!("{id}\t{name}\t{kind}\t{marker}\n"));
+    }
+    Ok(listing)
 }
 
 fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
@@ -426,7 +479,12 @@ pub(crate) struct HeadsetRestore {
 impl Drop for HeadsetRestore {
     fn drop(&mut self) {
         if safe_profile(&self.profile) {
-            let _ = set_card_profile(self.card, &self.profile);
+            if !set_card_profile(self.card, &self.profile) {
+                eprintln!(
+                    "Could not restore audio profile {} on card {}",
+                    self.profile, self.card
+                );
+            }
         }
     }
 }
@@ -437,8 +495,12 @@ pub(crate) fn prepare_call_devices(input: Option<&str>, output: Option<&str>) ->
     let saved_input = input.unwrap_or("");
     let saved_output = output.unwrap_or("");
     let dump = command_output("pw-dump", &[]).map_err(|_| ())?;
-    let sources = command_output("wpctl", &["list", "audio", "sources"]).map_err(|_| ())?;
-    let sinks = command_output("wpctl", &["list", "audio", "sinks"]).map_err(|_| ())?;
+    let sources = command_output("wpctl", &["list", "audio", "sources"])
+        .or_else(|_| device_listing_from_dump(&dump, DeviceDirection::Source))
+        .map_err(|_| ())?;
+    let sinks = command_output("wpctl", &["list", "audio", "sinks"])
+        .or_else(|_| device_listing_from_dump(&dump, DeviceDirection::Sink))
+        .map_err(|_| ())?;
     let catalog = parse_device_catalog(&dump, &sources, &sinks).map_err(|_| ())?;
     let unavailable = serde_json::from_str::<Value>(&dump)
         .ok()
@@ -629,8 +691,54 @@ fn set_card_profile(card: u32, profile: &str) -> bool {
     if !safe_profile(profile) { return false; }
     let Ok(dump) = command_output("pw-dump", &[]) else { return false; };
     let Some(index) = profile_index(&dump, card, profile) else { return false; };
-    run_bounded_command("wpctl", &["set-profile", &card.to_string(), &index.to_string()], Duration::from_secs(5), 4_096)
-        .map(|output| output.status.success()).unwrap_or(false)
+    let (card_id, wanted_index) = (card, index);
+    let card = card.to_string();
+    let index = index.to_string();
+    let succeeded = |program: &str, args: &[&str]| {
+        run_bounded_command(program, args, Duration::from_secs(5), 4_096)
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    };
+    if succeeded("wpctl", &["set-profile", &card, &index]) {
+        return true;
+    }
+    // pw-cli exits with status 0 even when the device is unknown, so the
+    // result is confirmed against the graph.
+    succeeded("pw-cli", &["set-param", &card, "Profile", &format!("{{ index: {index} }}")])
+        && profile_became_active(card_id, wanted_index)
+}
+
+fn active_profile_index(dump: &str, card: u32) -> Option<u32> {
+    let objects: Vec<Value> = serde_json::from_str(dump).ok()?;
+    objects
+        .iter()
+        .find(|o| {
+            o.get("id").and_then(Value::as_u64) == Some(card as u64)
+                && o.get("type").and_then(Value::as_str) == Some("PipeWire:Interface:Device")
+        })?
+        .pointer("/info/params/Profile")?
+        .as_array()?
+        .first()?
+        .get("index")?
+        .as_u64()
+        .and_then(|i| u32::try_from(i).ok())
+}
+
+fn profile_became_active(card: u32, index: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if command_output("pw-dump", &[])
+            .ok()
+            .and_then(|dump| active_profile_index(&dump, card))
+            == Some(index)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn safe_profile(name: &str) -> bool {
@@ -1278,6 +1386,59 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn device_listing_is_rebuilt_from_pipewire_dump_without_wpctl() {
+        let dump = r#"[
+            {"id":60,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"out.a","media.class":"Audio/Sink"}}},
+            {"id":61,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"in.a","media.class":"Audio/Source"}}},
+            {"id":62,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"in.b","media.class":"Audio/Source"}}},
+            {"id":63,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"app","media.class":"Stream/Output/Audio"}}},
+            {"id":40,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
+                {"key":"default.audio.source","value":{"name":"in.b"}},
+                {"key":"default.audio.sink","value":{"name":"out.a"}}]}
+        ]"#;
+
+        let sources = device_listing_from_dump(dump, DeviceDirection::Source).unwrap();
+        let sinks = device_listing_from_dump(dump, DeviceDirection::Sink).unwrap();
+        let catalog = parse_device_catalog(dump, &sources, &sinks).unwrap();
+
+        assert_eq!(catalog.inputs.len(), 2);
+        assert_eq!(catalog.inputs[0].key, "in.b");
+        assert!(catalog.inputs[0].is_default);
+        assert!(!catalog.inputs[1].is_default);
+        assert_eq!(catalog.outputs.len(), 1);
+        assert!(catalog.outputs[0].is_default);
+    }
+
+    #[test]
+    fn device_listing_keeps_virtual_endpoints_and_skips_filter_nodes() {
+        let dump = r#"[
+            {"id":70,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"virt.mic","media.class":"Audio/Source/Virtual"}}},
+            {"id":71,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"internal","media.class":"Audio/Source","node.link-group":"filter-chain-1"}}},
+            {"id":40,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
+                {"key":"default.audio.source","value":{"name":"virt.mic"}}]}
+        ]"#;
+
+        let sources = device_listing_from_dump(dump, DeviceDirection::Source).unwrap();
+
+        assert_eq!(sources, "70\tvirt.mic\taudio/source\t*\n");
+    }
+
+    #[test]
+    fn active_profile_is_read_from_the_device_params() {
+        let dump = r#"[
+            {"id":50,"type":"PipeWire:Interface:Device","info":{"params":{"Profile":[{"index":3,"name":"a2dp-sink"}]}}}
+        ]"#;
+
+        assert_eq!(active_profile_index(dump, 50), Some(3));
+        assert_eq!(active_profile_index(dump, 51), None);
+    }
+
+    #[test]
+    fn device_listing_rejects_invalid_pipewire_dump() {
+        assert!(device_listing_from_dump("not json", DeviceDirection::Sink).is_err());
     }
 
     #[test]
