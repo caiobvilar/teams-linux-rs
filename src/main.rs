@@ -92,6 +92,7 @@ mod settings;
 mod typography;
 mod icons;
 mod message_search;
+mod single_instance;
 pub(crate) use icons::{
     brand_logo, hint, icon_tint, icon_tone, message_action_icon, message_menu_action,
     message_popup_style, presence_icon, reaction_chip_style, reaction_glyph, spinner, toolbar_icon,
@@ -218,6 +219,10 @@ fn main() -> iced::Result {
     if std::env::args().any(|arg|arg == "--diagnose-notifications") {
         let result = media_diagnostics::notification_directory(auth::AuthConfig::work(configured_client_id()));
         println!("{}", match result { Ok(value)=>value, Err(stage)=>serde_json::json!({"error_stage":stage}) });
+        return Ok(());
+    }
+    // Demo runs are independent of the real app and of each other.
+    if !std::env::args().any(|arg| arg == "--demo") && !single_instance::acquire() {
         return Ok(());
     }
     let initial_preferences = reading_preferences(std::env::args().any(|arg| arg == "--demo"));
@@ -489,6 +494,7 @@ enum AppMessage {
     StartSidebarResize,
     SidebarWidthChanged(u16),
     SidebarDragMoved(f32),
+    AnotherInstanceLaunched,
     EndSidebarResize,
     SetChatListFilter(ChatListFilter),
     ToggleSidebarSection(chat_sidebar::Section),
@@ -11307,6 +11313,11 @@ fn sidebar_drag_event(event: iced::Event, _: iced::event::Status, _: iced::windo
     }
 }
 
+fn another_instance_launches() -> impl iced::futures::Stream<Item = AppMessage> {
+    use iced::futures::StreamExt;
+    single_instance::activations().map(|()| AppMessage::AnotherInstanceLaunched)
+}
+
 fn startup_ticks() -> impl iced::futures::Stream<Item = AppMessage> {
     iced::futures::stream::unfold((), |()| async {
         futures_timer::Delay::new(Duration::from_millis(50)).await;
@@ -11365,6 +11376,7 @@ fn subscription(state: &TeamsApp) -> iced::Subscription<AppMessage> {
     let mut subscriptions = vec![
         iced::event::listen_with(window_event_message),
         iced::event::listen_with(message_selection_event),
+        iced::Subscription::run(another_instance_launches),
     ];
     if call_window_wants_video_frames(state) {
         subscriptions.push(iced::Subscription::run(camera_ticks));
@@ -12092,9 +12104,20 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.resizing_sidebar = false;
             state.save_preferences()
         }
+        AppMessage::AnotherInstanceLaunched => {
+            if state.closing_window { return Task::none(); }
+            let Some(id) = state.main_window else { return focus_main_window(state) };
+            // Wayland compositors may refuse to raise a window, so also ask
+            // for attention.
+            focus_main_window(state).chain(iced::window::request_user_attention(
+                id,
+                Some(iced::window::UserAttention::Critical),
+            ))
+        }
         AppMessage::CloseMainWindow(id) => {
             if state.closing_window { return Task::none(); }
             state.closing_window = true;
+            single_instance::closing();
             if let Some(call) = state.native_call.as_ref() { call.cancel(); }
             state.prejoin = None;
             let endpoint = state.automatic_presence.stop();
