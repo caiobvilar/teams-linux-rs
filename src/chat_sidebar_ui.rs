@@ -277,15 +277,41 @@ pub fn view(state: &TeamsApp, width: iced::Length) -> Element<'static, AppMessag
     };
     let mut top = column![header, crate::divider()].spacing(0);
     if let Some(query) = &state.chat_list_search {
-        top = top.push(container(
-            text_input(tr("Filter by person or chat name"), query)
-                .id("chat-list-search")
-                .on_input(AppMessage::ChatListSearchChanged)
-                .size(16)
-                .padding([8, 12])
-                .style(ui_input(true))
-                .width(Fill),
-        ).padding(iced::Padding { top: 12.0, right: 20.0, left: 40.0, bottom: 0.0 }));
+        let search_input = text_input(tr("Filter by person or chat name"), query)
+            .id("chat-list-search")
+            .on_input(AppMessage::ChatListSearchChanged)
+            .size(16)
+            .padding(iced::Padding {
+                top: 8.0,
+                right: 36.0,
+                bottom: 8.0,
+                left: 12.0,
+            })
+            .style(ui_input(true))
+            .width(Fill);
+        let clear_button = container(hint(
+            button(icon_tone(Icon::Dismiss, Tone::Secondary, 14.0))
+                .padding(6)
+                .on_press(AppMessage::CloseChatListSearch)
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+            tr("Clear filter"),
+        ))
+        .width(Fill)
+        .height(Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::Center)
+        .padding(iced::Padding {
+            right: 6.0,
+            ..Default::default()
+        });
+        top = top.push(
+            container(stack![search_input, clear_button].width(Fill)).padding(iced::Padding {
+                top: 12.0,
+                right: 20.0,
+                left: 40.0,
+                bottom: 0.0,
+            }),
+        );
     }
     top = top.push(container(filters).padding([12, 40]));
     if state.sidebar_menu_open {
@@ -1009,5 +1035,30 @@ mod tests {
             ),
         ));
         assert!(state.chat_organization.is_favorite(&id));
+    }
+
+    #[test]
+    fn closing_chat_list_search_clears_filter_and_restores_all_chats() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.chat_list_height = 1200.0;
+        let total = avatar_window(&state).len();
+        assert!(total > 1);
+        let target_title = state.chats[0].title.clone();
+        drop(update(&mut state, AppMessage::ToggleChatListSearch));
+        drop(update(
+            &mut state,
+            AppMessage::ChatListSearchChanged(target_title),
+        ));
+        assert!(state.chat_list_search.is_some());
+        assert!(!grouped(&state));
+        assert!(avatar_window(&state).len() < total);
+        let _ = view(&state, iced::Length::Fixed(320.0));
+        state.chat_list_offset = 120.0;
+        drop(update(&mut state, AppMessage::CloseChatListSearch));
+        assert!(state.chat_list_search.is_none());
+        assert_eq!(state.chat_list_offset, 0.0);
+        assert!(grouped(&state));
+        assert_eq!(avatar_window(&state).len(), total);
     }
 }
