@@ -148,10 +148,54 @@ fn collapse_preview_whitespace(value: &str) -> String {
         .join(" ")
 }
 
+fn extract_preview_xml_tag(raw: &str, tag: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = lower.find(&open)? + open.len();
+    let end = start + lower[start..].find(&close)?;
+    let value = collapse_preview_whitespace(&strip_html(&raw[start..end]));
+    (!value.is_empty()).then_some(value)
+}
+
+fn system_activity_preview_body(kind: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if kind.eq_ignore_ascii_case("ThreadActivity/AddMember") || lower.starts_with("<addmember") {
+        return Some("Added to the chat".into());
+    }
+    if kind.eq_ignore_ascii_case("ThreadActivity/DeleteMember") || lower.starts_with("<deletemember") {
+        return Some("Removed from the chat".into());
+    }
+    if kind.eq_ignore_ascii_case("ThreadActivity/TopicUpdate") || lower.starts_with("<topicupdate") {
+        return Some(match extract_preview_xml_tag(raw, "value") {
+            Some(topic) => format!("Renamed the group to {topic}"),
+            None => "Cleared the group name".into(),
+        });
+    }
+    if kind.len() >= "ThreadActivity/".len()
+        && kind[.."ThreadActivity/".len()].eq_ignore_ascii_case("ThreadActivity/")
+        || lower.starts_with("<historydisclosedupdate")
+        || lower.starts_with("<joiningenabledupdate")
+    {
+        return Some("Updated the chat".into());
+    }
+    if kind.eq_ignore_ascii_case("Event/Call")
+        || lower.starts_with("<partlist")
+        || lower.starts_with("<ended")
+    {
+        return Some("Call".into());
+    }
+    None
+}
+
 fn directory_preview_body(message: &NativeMessage) -> String {
     let raw = message.content.as_deref().unwrap_or_default();
-    let text = collapse_preview_whitespace(&preview_without_quotes(raw));
     let kind = message.messagetype.as_deref().unwrap_or_default();
+    if let Some(system_preview) = system_activity_preview_body(kind, raw) {
+        return system_preview;
+    }
+    let text = collapse_preview_whitespace(&preview_without_quotes(raw));
     if kind.eq_ignore_ascii_case("RichText/Media_GenericFile") {
         "Enviou um arquivo".into()
     } else if !text.is_empty() {
@@ -4387,6 +4431,44 @@ mod tests {
         assert_eq!(directory_preview_body(&image), "Enviou uma imagem");
         let zwsp_image: NativeMessage = serde_json::from_value(serde_json::json!({"messagetype":"RichText/Html", "content":"<p>\u{200b}\n  </p><img itemtype='http://schema.skype.com/AMSImage' src='https://example.test/image'>"})).unwrap();
         assert_eq!(directory_preview_body(&zwsp_image), "Enviou uma imagem");
+    }
+
+    #[test]
+    fn directory_preview_never_leaks_thread_activity_or_call_xml() {
+        let add: NativeMessage = serde_json::from_value(serde_json::json!({
+            "messagetype": "ThreadActivity/AddMember",
+            "content": "<addmember><eventtime>1796933662872</eventtime><initiator>8:orgid:06dc8966-0000-0000-0000-000000000001</initiator><target>8:orgid:06dc8966-0000-0000-0000-000000000002</target></addmember>"
+        })).unwrap();
+        assert_eq!(directory_preview(&add), "Added to the chat");
+
+        let add_no_type: NativeMessage = serde_json::from_value(serde_json::json!({
+            "content": "<addmember><eventtime>1796933662872</eventtime><initiator>8:orgid:06dc8966-0000-0000-0000-000000000001</initiator></addmember>"
+        })).unwrap();
+        assert_eq!(directory_preview(&add_no_type), "Added to the chat");
+
+        let remove: NativeMessage = serde_json::from_value(serde_json::json!({
+            "messagetype": "ThreadActivity/DeleteMember",
+            "content": "<deletemember><eventtime>1796933662872</eventtime><initiator>8:orgid:06dc8966-0000-0000-0000-000000000001</initiator><target>8:orgid:06dc8966-0000-0000-0000-000000000002</target></deletemember>"
+        })).unwrap();
+        assert_eq!(directory_preview(&remove), "Removed from the chat");
+
+        let topic: NativeMessage = serde_json::from_value(serde_json::json!({
+            "messagetype": "ThreadActivity/TopicUpdate",
+            "content": "<topicupdate><eventtime>1796933662872</eventtime><initiator>8:orgid:06dc8966-0000-0000-0000-000000000001</initiator><value>Release Squad</value></topicupdate>"
+        })).unwrap();
+        assert_eq!(directory_preview(&topic), "Renamed the group to Release Squad");
+
+        let empty_topic: NativeMessage = serde_json::from_value(serde_json::json!({
+            "messagetype": "ThreadActivity/TopicUpdate",
+            "content": "<topicupdate><eventtime>1796933662872</eventtime><value></value></topicupdate>"
+        })).unwrap();
+        assert_eq!(directory_preview(&empty_topic), "Cleared the group name");
+
+        let call: NativeMessage = serde_json::from_value(serde_json::json!({
+            "messagetype": "Event/Call",
+            "content": "<partlist type=\"ended\" alt=\"\"><part identity=\"8:orgid:06dc8966-0000-0000-0000-000000000001\"><duration>42</duration></part></partlist>"
+        })).unwrap();
+        assert_eq!(directory_preview(&call), "Call");
     }
 
     #[test]

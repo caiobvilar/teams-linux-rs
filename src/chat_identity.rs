@@ -47,9 +47,44 @@ pub fn confirmed_names(state: &TeamsApp) -> HashMap<String, String> {
 }
 
 fn remember_authors(names: &mut HashMap<String, String>, messages: &[GraphMessage]) {
-    for message in messages.iter().filter(|message| !message.is_mine && message.system_activity.is_none()) {
-        if let Some(id) = message.author_id.as_deref() {
-            sender_names::remember(names, id, &message.author);
+    for message in messages {
+        if let Some(activity) = &message.system_activity {
+            match activity {
+                graph::SystemActivity::AddMember {
+                    initiator_id,
+                    initiator_name,
+                    targets,
+                }
+                | graph::SystemActivity::RemoveMember {
+                    initiator_id,
+                    initiator_name,
+                    targets,
+                } => {
+                    if let (Some(id), Some(name)) = (initiator_id.as_deref(), initiator_name.as_deref()) {
+                        sender_names::remember(names, id, name);
+                    }
+                    for (id, name) in targets {
+                        if let Some(name) = name.as_deref() {
+                            sender_names::remember(names, id, name);
+                        }
+                    }
+                }
+                graph::SystemActivity::TopicUpdate {
+                    initiator_id,
+                    initiator_name,
+                    ..
+                } => {
+                    if let (Some(id), Some(name)) = (initiator_id.as_deref(), initiator_name.as_deref()) {
+                        sender_names::remember(names, id, name);
+                    }
+                }
+            }
+            continue;
+        }
+        if !message.is_mine {
+            if let Some(id) = message.author_id.as_deref() {
+                sender_names::remember(names, id, &message.author);
+            }
         }
     }
 }
