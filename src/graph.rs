@@ -1099,7 +1099,7 @@ const MENTION_NAME_FILL_MAX: usize = 60;
 /// Graph lookup for one roster id. The chat-service roster usually omits `friendlyName`.
 pub fn mention_directory_path(id: &str) -> Option<String> {
     let id = crate::avatars::person_id(id)?;
-    Some(format!("/users/{id}?$select=displayName"))
+    Some(format!("/users/{id}?$select=id,displayName"))
 }
 
 /// A directory answer may name a blank roster row only when the id matches.
@@ -1727,6 +1727,45 @@ pub fn load_chats(session: TeamsSession) -> Result<LoadedChats, String> {
     })
 }
 
+fn localize_system_preview(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    match trimmed {
+        "Added to the chat" => Some(crate::i18n::tr("Added to the chat").into()),
+        "Removed from the chat" => Some(crate::i18n::tr("Removed from the chat").into()),
+        "Cleared the group name" => Some(crate::i18n::tr("Cleared the group name").into()),
+        "Updated the chat" => Some(crate::i18n::tr("Updated the chat").into()),
+        "Call" => Some(crate::i18n::tr("Call").into()),
+        _ => trimmed
+            .strip_prefix("Renamed the group to ")
+            .map(str::trim)
+            .filter(|topic| !topic.is_empty())
+            .map(|topic| {
+                crate::i18n::format("Renamed the group to {topic}", &[("topic", &topic)])
+            }),
+    }
+}
+
+pub fn is_system_activity_preview(preview: &str) -> bool {
+    let trimmed = preview.trim();
+    if trimmed.contains("8:orgid:") || trimmed.contains("8:teamsvisitor:") {
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "Added to the chat"
+            | "Removed from the chat"
+            | "Cleared the group name"
+            | "Updated the chat"
+    ) || trimmed.starts_with("Renamed the group to ")
+    {
+        return true;
+    }
+    trimmed == crate::i18n::tr("Added to the chat")
+        || trimmed == crate::i18n::tr("Removed from the chat")
+        || trimmed == crate::i18n::tr("Cleared the group name")
+        || trimmed == crate::i18n::tr("Updated the chat")
+}
+
 fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSummary {
     let mine = chat.last_message_sender_mri.as_deref().and_then(|sender| {
         let owner = crate::avatars::person_id(owner)?;
@@ -1737,7 +1776,9 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
         .last_message_preview
         .as_deref()
         .map(|body| {
-            if mine == Some(true) {
+            if let Some(system_preview) = localize_system_preview(body) {
+                system_preview
+            } else if mine == Some(true) {
                 let body = collapse_preview_text(body);
                 let body = if body.is_empty() { "Mensagem" } else { body.as_str() };
                 format!("Você: {body}")
@@ -2027,7 +2068,8 @@ fn load_chat_page_with_updates(
         .collect::<HashMap<_, _>>();
     let mut missing_activity_ids = Vec::new();
     let mut seen_missing = std::collections::HashSet::new();
-    for msg in &page.messages {
+    // Messages arrive oldest-first; resolve the newest visible ThreadActivity events first.
+    for msg in page.messages.iter().rev() {
         if let Some(kind) = msg.message_type.as_deref() {
             if matches!(
                 kind,
@@ -2042,7 +2084,7 @@ fn load_chat_page_with_updates(
                     if let Some(id) = crate::avatars::person_id(&mri) {
                         if !known_authors.contains_key(&id) && seen_missing.insert(id.clone()) {
                             missing_activity_ids.push(id);
-                            if missing_activity_ids.len() >= 16 {
+                            if missing_activity_ids.len() >= 32 {
                                 break;
                             }
                         }
@@ -2050,7 +2092,7 @@ fn load_chat_page_with_updates(
                 }
             }
         }
-        if missing_activity_ids.len() >= 16 {
+        if missing_activity_ids.len() >= 32 {
             break;
         }
     }
@@ -2939,6 +2981,32 @@ mod tests {
             chat_summary(info(None, false), owner, "Nome Da Conta").preview,
             "Você: tá usando?"
         );
+    }
+
+    #[test]
+    fn system_activity_preview_is_never_prefixed_with_sender_or_raw_mri() {
+        let owner = "11111111-1111-1111-1111-111111111111";
+        let info = ost::api::ChatInfo {
+            id: "19:group@thread.v2".into(),
+            name: "Alertas".into(),
+            peer_name_verified: false,
+            is_group: true,
+            picture: None,
+            is_meeting: false,
+            muted: None,
+            hidden: None,
+            unread: None,
+            last_message_time: None,
+            last_message_sender: Some("Nelson".into()),
+            last_message_sender_mri: Some(format!("8:orgid:{owner}")),
+            last_message_preview: Some("Added to the chat".into()),
+        };
+        let preview = chat_summary(info, owner, "Nelson").preview;
+        assert!(!preview.starts_with("Você:"));
+        assert!(!preview.starts_with("Nelson:"));
+        assert!(is_system_activity_preview(&preview));
+        assert!(is_system_activity_preview("17969336628728:orgid:06dc8966-0..."));
+        assert!(!is_system_activity_preview("Nelson: tudo certo"));
     }
 
     #[test]
@@ -3836,7 +3904,7 @@ mod tests {
         let ana = "bbbbbbbb-2222-2222-2222-222222222222";
         let bruno = "cccccccc-3333-3333-3333-333333333333";
         let owner = "aaaaaaaa-1111-1111-1111-111111111111";
-        assert_eq!(mention_directory_path(&format!("8:ORGID:{ana}")).as_deref(), Some(format!("/users/{ana}?$select=displayName").as_str()));
+        assert_eq!(mention_directory_path(&format!("8:ORGID:{ana}")).as_deref(), Some(format!("/users/{ana}?$select=id,displayName").as_str()));
         assert!(mention_directory_path("bot").is_none());
         assert_eq!(directory_display_name(&serde_json::json!({"id": ana, "displayName": "Ana Beatriz"}), ana).as_deref(), Some("Ana Beatriz"));
         assert!(directory_display_name(&serde_json::json!({"id": bruno, "displayName": "Outra"}), ana).is_none());

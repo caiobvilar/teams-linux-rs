@@ -368,11 +368,28 @@ fn chat_row_in(
 ) -> Element<'static, AppMessage> {
     let selected = state.selected_chat.as_deref() == Some(chat.id.as_str());
     let draft_preview = draft_preview(state, &chat.id);
-    let loaded_preview = (state.chat_messages_loaded_for.as_deref() == Some(chat.id.as_str())
-        && matches!(chat.preview.as_str(), "Mensagem" | "Você: Mensagem"))
-        .then(|| state.messages.last())
-        .flatten()
-        .and_then(|message| {
+    let latest_loaded_message = if state.chat_messages_loaded_for.as_deref() == Some(chat.id.as_str()) {
+        state.messages.last()
+    } else {
+        state
+            .conversation_cache
+            .histories()
+            .find(|(id, _)| *id == chat.id.as_str())
+            .and_then(|(_, history)| history.messages.last())
+    };
+    let loaded_preview = latest_loaded_message.and_then(|message| {
+        if let Some(activity) = &message.system_activity {
+            if graph::is_system_activity_preview(&chat.preview)
+                || matches!(chat.preview.as_str(), "Mensagem" | "Você: Mensagem")
+            {
+                let names = state.identity_names();
+                return Some(format_system_activity(activity, &state.user_id, &names));
+            }
+            return None;
+        }
+        if state.chat_messages_loaded_for.as_deref() == Some(chat.id.as_str())
+            && matches!(chat.preview.as_str(), "Mensagem" | "Você: Mensagem")
+        {
             let body = if message.body.trim().is_empty() {
                 message.rich.as_deref().map(message_body::Document::clipboard_payload)
                     .map(|payload| payload.text)
@@ -383,7 +400,10 @@ fn chat_row_in(
             (!body.trim().is_empty()).then(|| {
                 graph::conversation_preview(chat.is_group, Some(&message.author), &body, &state.user_name)
             })
-        });
+        } else {
+            None
+        }
+    });
     let preview = if state.chat_list_filter == ChatListFilter::Drafts {
         draft_preview.as_deref().unwrap_or(&chat.preview)
     } else {
