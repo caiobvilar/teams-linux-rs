@@ -484,6 +484,9 @@ enum AppMessage {
     StartSidebarResize,
     SidebarWidthChanged(u16),
     SidebarDragMoved(f32),
+    StartCallPanelResize(meeting::CallPanel, f32),
+    CallPanelDragMoved(f32),
+    EndCallPanelResize,
     EndSidebarResize,
     SetChatListFilter(ChatListFilter),
     ToggleSidebarSection(chat_sidebar::Section),
@@ -2028,6 +2031,7 @@ struct ScheduleEditState {
 
 struct TeamsApp {
     resizing_sidebar: bool,
+    call_panel_resize: Option<meeting::PanelResize>,
     chat_render_revision: u64,
     gif_frame_revision: u64,
     chat_list_revision: u64,
@@ -5160,6 +5164,7 @@ impl TeamsApp {
         let blur_control = background_blur::BlurControl::new(preferences.background_blur);
         let mut app = Self {
             resizing_sidebar: false,
+            call_panel_resize: None,
             chat_render_revision: 0,
             gif_frame_revision: 0,
             chat_list_revision: 0,
@@ -10846,6 +10851,15 @@ fn sidebar_drag_event(event: iced::Event, _: iced::event::Status, _: iced::windo
     }
 }
 
+fn call_panel_drag_event(event: iced::Event, _: iced::event::Status, _: iced::window::Id) -> Option<AppMessage> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(AppMessage::CallPanelDragMoved(position.x)),
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left) | iced::mouse::Event::CursorLeft)
+        | iced::Event::Window(iced::window::Event::Unfocused) => Some(AppMessage::EndCallPanelResize),
+        _ => None,
+    }
+}
+
 fn startup_ticks() -> impl iced::futures::Stream<Item = AppMessage> {
     iced::futures::stream::unfold((), |()| async {
         futures_timer::Delay::new(Duration::from_millis(50)).await;
@@ -10916,6 +10930,7 @@ fn subscription(state: &TeamsApp) -> iced::Subscription<AppMessage> {
     }
     if state.startup_loading { subscriptions.push(iced::Subscription::run(startup_ticks)); }
     if state.resizing_sidebar { subscriptions.push(iced::event::listen_with(sidebar_drag_event)); }
+    if state.call_panel_resize.is_some() { subscriptions.push(iced::event::listen_with(call_panel_drag_event)); }
     if state.session.is_some() && !state.demo_mode {
         subscriptions.push(iced::Subscription::run(sync_ticks));
     }
@@ -11608,6 +11623,26 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::EndSidebarResize => {
             if !state.resizing_sidebar { return Task::none(); }
             state.resizing_sidebar = false;
+            state.save_preferences()
+        }
+        AppMessage::StartCallPanelResize(panel, width) => {
+            state.call_panel_resize = Some(meeting::PanelResize::new(panel, width));
+            Task::none()
+        }
+        AppMessage::CallPanelDragMoved(x) => {
+            if let Some(resize) = state.call_panel_resize.as_mut().filter(|_| x.is_finite()) {
+                if let Some(width) = resize.moved_to(x) {
+                    match resize.panel {
+                        meeting::CallPanel::Chat => state.preferences.call_chat_width = Some(width),
+                        meeting::CallPanel::Participants => state.preferences.call_people_width = Some(width),
+                        _ => {}
+                    }
+                }
+            }
+            Task::none()
+        }
+        AppMessage::EndCallPanelResize => {
+            if state.call_panel_resize.take().is_none() { return Task::none(); }
             state.save_preferences()
         }
         AppMessage::CloseMainWindow(id) => {
@@ -23196,6 +23231,39 @@ mod tests {
         assert!(!state.resizing_sidebar);
         drop(update(&mut state, AppMessage::SidebarDragMoved(500.0)));
         assert_eq!(state.preferences.chat_sidebar_width, 240);
+    }
+
+    #[test]
+    fn call_panel_drag_grows_leftwards_is_bounded_and_keeps_panes_independent() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.preferences.call_chat_width = None;
+        state.preferences.call_people_width = None;
+        drop(update(&mut state, AppMessage::CallPanelDragMoved(500.0)));
+        assert_eq!(state.preferences.call_chat_width, None);
+
+        drop(update(&mut state, AppMessage::StartCallPanelResize(meeting::CallPanel::Chat, 360.0)));
+        // The first position only anchors the drag.
+        drop(update(&mut state, AppMessage::CallPanelDragMoved(800.0)));
+        assert_eq!(state.preferences.call_chat_width, None);
+        drop(update(&mut state, AppMessage::CallPanelDragMoved(700.0)));
+        assert_eq!(state.preferences.call_chat_width, Some(460));
+        drop(update(&mut state, AppMessage::CallPanelDragMoved(f32::NAN)));
+        assert_eq!(state.preferences.call_chat_width, Some(460));
+        drop(update(&mut state, AppMessage::CallPanelDragMoved(-9000.0)));
+        assert_eq!(state.preferences.call_chat_width, Some(640));
+        drop(update(&mut state, AppMessage::CallPanelDragMoved(9000.0)));
+        assert_eq!(state.preferences.call_chat_width, Some(240));
+        drop(update(&mut state, AppMessage::EndCallPanelResize));
+        drop(update(&mut state, AppMessage::CallPanelDragMoved(100.0)));
+        assert_eq!(state.preferences.call_chat_width, Some(240));
+        assert_eq!(state.preferences.call_people_width, None);
+
+        drop(update(&mut state, AppMessage::StartCallPanelResize(meeting::CallPanel::Participants, 300.0)));
+        drop(update(&mut state, AppMessage::CallPanelDragMoved(800.0)));
+        drop(update(&mut state, AppMessage::CallPanelDragMoved(780.0)));
+        assert_eq!(state.preferences.call_people_width, Some(320));
+        assert_eq!(state.preferences.call_chat_width, Some(240));
     }
 
     #[test]

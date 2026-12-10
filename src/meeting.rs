@@ -1919,6 +1919,52 @@ fn participant_matches(person: &crate::call_roster::RosterFace, query: &str, own
         || (person.is_self && (tr("you").contains(query) || own_name.to_lowercase().contains(query)))
 }
 
+const PANEL_MIN_WIDTH: f32 = 240.0;
+const PANEL_MAX_WIDTH: f32 = 640.0;
+const PANEL_SPLITTER_WIDTH: f32 = 5.0;
+/// Room the video stage keeps however wide a pane was dragged.
+const STAGE_MIN_WIDTH: f32 = 360.0;
+
+/// A drag of the left edge of a docked call pane.
+#[derive(Debug, Clone, Copy)]
+pub struct PanelResize {
+    pub panel: CallPanel,
+    start_width: f32,
+    anchor_x: Option<f32>,
+}
+
+impl PanelResize {
+    pub fn new(panel: CallPanel, start_width: f32) -> Self {
+        Self { panel, start_width, anchor_x: None }
+    }
+
+    /// The new width, or `None` for the first position, which anchors the drag.
+    pub fn moved_to(&mut self, x: f32) -> Option<u16> {
+        let Some(anchor) = self.anchor_x else {
+            self.anchor_x = Some(x);
+            return None;
+        };
+        Some((self.start_width + anchor - x).clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH).round() as u16)
+    }
+}
+
+/// The saved width, or the automatic one, limited to what the window can hold.
+fn panel_width(saved: Option<u16>, automatic: f32, window_width: f32) -> f32 {
+    match saved {
+        Some(width) => f32::from(width).min((window_width - STAGE_MIN_WIDTH).max(PANEL_MIN_WIDTH)),
+        None => automatic,
+    }
+}
+
+fn panel_splitter<'a>(panel: CallPanel, width: f32, active: bool) -> Element<'a, AppMessage> {
+    let line = container(space::vertical()).width(1).height(Fill)
+        .style(ui_surface(if active { Tone::Accent } else { Tone::Border }, false, 0.0));
+    iced::widget::mouse_area(container(line).center_x(PANEL_SPLITTER_WIDTH).height(Fill))
+        .interaction(iced::mouse::Interaction::ResizingHorizontally)
+        .on_press(AppMessage::StartCallPanelResize(panel, width))
+        .into()
+}
+
 fn participants_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a crate::native_call::Snapshot, width: f32) -> Element<'a, AppMessage> {
     let query = join.participant_search.trim().to_lowercase();
     let mut people = column![].spacing(8);
@@ -2256,11 +2302,11 @@ fn native_view_at<'a>(
     let has_remote = snapshot.roster.iter().any(|person| !person.is_self);
     let sharing = stage_is_sharing(join, snapshot);
     let crowded = !sharing && in_call_count(&snapshot.roster) > 12;
-    let people_width = (size.width * 0.34).clamp(240.0, 320.0);
-    let chat_width = (size.width * 0.36).clamp(260.0, 360.0);
+    let people_width = panel_width(state.preferences.call_people_width, (size.width * 0.34).clamp(240.0, 320.0), size.width);
+    let chat_width = panel_width(state.preferences.call_chat_width, (size.width * 0.36).clamp(260.0, 360.0), size.width);
     let docked = match join.call_panel {
-        Some(CallPanel::Participants) => people_width,
-        Some(CallPanel::Chat) => chat_width,
+        Some(CallPanel::Participants) => people_width + PANEL_SPLITTER_WIDTH,
+        Some(CallPanel::Chat) => chat_width + PANEL_SPLITTER_WIDTH,
         _ => 0.0,
     };
     let toolbar_h = if compact { 46.0 } else { 58.0 };
@@ -2290,10 +2336,15 @@ fn native_view_at<'a>(
         container(center).center_x(Fill).center_y(Fill).padding(24).into()
     };
     let mut stage_row = row![container(stage).width(Fill).height(Fill)].height(Fill);
+    let resizing = state.call_panel_resize.map(|resize| resize.panel);
     if join.call_panel == Some(CallPanel::Participants) {
-        stage_row = stage_row.push(participants_panel(state, join, snapshot, people_width));
+        stage_row = stage_row
+            .push(panel_splitter(CallPanel::Participants, people_width, resizing == Some(CallPanel::Participants)))
+            .push(participants_panel(state, join, snapshot, people_width));
     } else if join.call_panel == Some(CallPanel::Chat) {
-        stage_row = stage_row.push(meeting_chat_panel(state, join, snapshot, chat_width));
+        stage_row = stage_row
+            .push(panel_splitter(CallPanel::Chat, chat_width, resizing == Some(CallPanel::Chat)))
+            .push(meeting_chat_panel(state, join, snapshot, chat_width));
     }
     let base: Element<'a, AppMessage> = container(column![toolbar, container(notices).width(Fill).center_x(Fill), stage_row])
         .width(Fill).height(Fill).style(ui_surface(Tone::Sidebar, false, 0.0)).into();

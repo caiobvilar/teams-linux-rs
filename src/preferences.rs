@@ -100,6 +100,9 @@ pub struct Preferences {
     pub message_size: u16,
     pub interface_zoom: u16,
     pub chat_sidebar_width: u16,
+    /// Widths of the panes docked in a call. `None` follows the window size.
+    pub call_chat_width: Option<u16>,
+    pub call_people_width: Option<u16>,
     #[serde(default)]
     pub(crate) sidebar_width_updated: bool,
     #[serde(default)]
@@ -128,6 +131,8 @@ impl Default for Preferences {
             message_size: 16,
             interface_zoom: 100,
             chat_sidebar_width: 426,
+            call_chat_width: None,
+            call_people_width: None,
             sidebar_width_updated: true,
             sidebar_proportions_updated: true,
             roomy_lines: false,
@@ -185,6 +190,8 @@ impl Preferences {
         self.quick_reactions.truncate(4);
         if self.quick_reactions.is_empty() { self.quick_reactions = Self::default().quick_reactions; }
         self.chat_sidebar_width = self.chat_sidebar_width.clamp(240, 560);
+        self.call_chat_width = self.call_chat_width.map(|width| width.clamp(240, 640));
+        self.call_people_width = self.call_people_width.map(|width| width.clamp(240, 640));
         self.message_size = self.message_size.clamp(14, 32);
         self.interface_zoom = self.interface_zoom.clamp(80, 200);
     }
