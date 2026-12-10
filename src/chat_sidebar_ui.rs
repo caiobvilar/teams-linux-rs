@@ -481,6 +481,289 @@ fn chat_row_in(
         .into()
 }
 
+/// Directory fields the host can supply today. Manager, org chart and LinkedIn
+/// stay out until a captured payload exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HoverDirectory {
+    pub job_title: Option<String>,
+    pub department: Option<String>,
+    pub email: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HoverCardContent {
+    pub name: String,
+    pub job_title: Option<String>,
+    pub department: Option<String>,
+    pub email: Option<String>,
+    pub presence: Option<String>,
+    pub status_note: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoverGesture {
+    SelectChat,
+    CallSelectedChat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HoverGestures {
+    pub chat: HoverGesture,
+    pub video: HoverGesture,
+    pub audio: HoverGesture,
+}
+
+const HOVER_TITLE_CHARS: usize = 48;
+const HOVER_DEPARTMENT_CHARS: usize = 42;
+
+fn hover_line(value: Option<&str>, limit: usize) -> Option<String> {
+    let trimmed = value.map(str::trim).filter(|value| !value.is_empty())?;
+    if trimmed.chars().count() <= limit {
+        return Some(trimmed.to_owned());
+    }
+    let mut line: String = trimmed.chars().take(limit.saturating_sub(1)).collect();
+    line.push('…');
+    Some(line)
+}
+
+pub(crate) fn hover_card_content(
+    name: &str,
+    directory: Option<&HoverDirectory>,
+    presence: Option<&str>,
+    status_note: Option<&str>,
+) -> HoverCardContent {
+    let directory = directory.filter(|entry| {
+        entry.job_title.as_deref().is_some_and(|value| !value.trim().is_empty())
+            || entry.department.as_deref().is_some_and(|value| !value.trim().is_empty())
+            || entry.email.as_deref().is_some_and(|value| !value.trim().is_empty())
+    });
+    HoverCardContent {
+        name: name.trim().to_owned(),
+        job_title: directory
+            .and_then(|entry| entry.job_title.as_deref())
+            .map(|title| title.trim().to_uppercase())
+            .and_then(|title| hover_line(Some(&title), HOVER_TITLE_CHARS)),
+        department: directory
+            .and_then(|entry| hover_line(entry.department.as_deref(), HOVER_DEPARTMENT_CHARS)),
+        email: directory.and_then(|entry| hover_line(entry.email.as_deref(), 80)),
+        presence: hover_line(presence, 40),
+        status_note: hover_line(status_note, 120),
+    }
+}
+
+/// Visible sections. `reports_to` and `linkedin` are never returned.
+pub(crate) fn hover_card_sections(content: &HoverCardContent) -> Vec<&'static str> {
+    let mut sections = vec!["name"];
+    if content.job_title.is_some() {
+        sections.push("job_title");
+    }
+    if content.department.is_some() {
+        sections.push("department");
+    }
+    sections.extend(["chat", "video", "audio", "quick_message"]);
+    if content.presence.is_some() {
+        sections.push("presence");
+    }
+    if content.status_note.is_some() {
+        sections.push("status_note");
+    }
+    if content.email.is_some() {
+        sections.push("profile");
+        sections.push("email");
+    }
+    sections
+}
+
+/// Video and audio call the open chat only when that row is already selected
+/// and no call is active. Otherwise they select the row, so a hover never
+/// dials a different person.
+pub(crate) fn hover_gestures(chat_selected: bool, call_active: bool) -> HoverGestures {
+    let call = if chat_selected && !call_active {
+        HoverGesture::CallSelectedChat
+    } else {
+        HoverGesture::SelectChat
+    };
+    HoverGestures {
+        chat: HoverGesture::SelectChat,
+        video: call,
+        audio: call,
+    }
+}
+
+/// Fictional directory for the Ana demo row. Real chats get no invented fields.
+pub(crate) fn demo_hover_directory(chat_id: &str) -> Option<HoverDirectory> {
+    (chat_id == "chat-ana").then(|| HoverDirectory {
+        job_title: Some("Software engineer".into()),
+        department: Some("Example product group".into()),
+        email: Some("ana.paula@example.com".into()),
+    })
+}
+
+fn hover_directory(state: &TeamsApp, person_id: &str, chat_id: &str) -> Option<HoverDirectory> {
+    if let Some(person) = state
+        .global_people_results
+        .iter()
+        .find(|person| person.id == person_id)
+    {
+        return Some(HoverDirectory {
+            job_title: person.job_title.clone(),
+            department: None,
+            email: (!person.email.is_empty()).then(|| person.email.clone()),
+        });
+    }
+    state.demo_mode.then(|| demo_hover_directory(chat_id)).flatten()
+}
+
+fn hover_message(chat_id: &str, gesture: HoverGesture) -> AppMessage {
+    match gesture {
+        HoverGesture::SelectChat => AppMessage::SelectConversation(chat_id.to_owned()),
+        HoverGesture::CallSelectedChat => AppMessage::OpenChatCall,
+    }
+}
+
+fn hover_icon(icon: Icon, label: &'static str, message: AppMessage) -> Element<'static, AppMessage> {
+    hint(
+        button(icon_tone(icon, Tone::Secondary, 18.0))
+            .padding(8)
+            .on_press(message)
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 16.0)),
+        tr(label),
+    )
+}
+
+fn hover_photo(
+    name: &str,
+    photo: Option<&iced::widget::image::Handle>,
+    presence: Option<&presence::PersonPresence>,
+    appearance: preferences::Appearance,
+) -> Element<'static, AppMessage> {
+    let size = 72.0;
+    let picture: Element<'static, AppMessage> = if let Some(photo) = photo {
+        iced::widget::image(photo.clone())
+            .width(size)
+            .height(size)
+            .content_fit(iced::ContentFit::Cover)
+            .border_radius(size / 2.0)
+            .into()
+    } else {
+        avatar(name, size)
+    };
+    let Some(presence) = presence.filter(|value| value.availability != presence::Availability::Unknown) else {
+        return picture;
+    };
+    let dot = 18.0;
+    let badge = container(presence_icon(presence.availability, presence.activity, 14.0, appearance))
+        .width(dot)
+        .height(dot)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(ui_surface(Tone::Surface, false, dot / 2.0));
+    let indicator = container(badge)
+        .width(size)
+        .height(size)
+        .align_right(size)
+        .align_bottom(size);
+    stack![picture, indicator].width(size).height(size).into()
+}
+
+fn hover_card_view(
+    content: HoverCardContent,
+    presence: Option<presence::PersonPresence>,
+    appearance: preferences::Appearance,
+    gestures: HoverGestures,
+    chat_id: String,
+    photo: Option<iced::widget::image::Handle>,
+) -> Element<'static, AppMessage> {
+    let mut identity = column![text(content.name.clone()).size(20).font(semibold())]
+        .spacing(2)
+        .width(Fill);
+    if let Some(title) = content.job_title.clone() {
+        identity = identity.push(text(title).size(12).style(ui_text(Tone::Secondary)));
+    }
+    if let Some(department) = content.department.clone() {
+        identity = identity.push(text(department).size(12).style(ui_text(Tone::Muted)));
+    }
+    let select = hover_message(&chat_id, gestures.chat);
+    let mut card = column![
+        row![
+            hover_photo(&content.name, photo.as_ref(), presence.as_ref(), appearance),
+            identity,
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center),
+        row![
+            hover_icon(Icon::Chat, "Start chat", select.clone()),
+            hover_icon(Icon::Camera, "Start video call", hover_message(&chat_id, gestures.video)),
+            hover_icon(Icon::Phone, "Start audio call", hover_message(&chat_id, gestures.audio)),
+        ]
+        .spacing(4),
+        button(
+            row![
+                text(tr("Send a quick message")).size(13).style(ui_text(Tone::Muted)),
+                space::horizontal(),
+                icon_tone(Icon::Send, Tone::Accent, 16.0),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([10, 12])
+        .on_press(select)
+        .style(|theme, status| {
+            let mut style = ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 8.0)(theme, status);
+            style.border = Border::default().rounded(8.0).width(1.0).color(tone(theme, Tone::Border));
+            style
+        }),
+    ]
+    .spacing(14)
+    .width(Fill);
+    if content.presence.is_some()
+        && let Some(presence) = presence
+    {
+        card = card.push(
+            container(
+                row![
+                    presence_icon(presence.availability, presence.activity, 14.0, appearance),
+                    text(presence.label()).size(13),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(|theme| container::Style {
+                border: Border::default()
+                    .rounded(16.0)
+                    .width(1.0)
+                    .color(tone(theme, Tone::MenuBorder)),
+                ..Default::default()
+            }),
+        );
+    }
+    if let Some(note) = content.status_note.clone() {
+        card = card.push(text(note).size(13).style(ui_text(Tone::Secondary)));
+    }
+    if let Some(email) = content.email.clone() {
+        card = card.push(
+            column![
+                text(tr("Profile")).size(13).font(semibold()),
+                text(email).size(13).style(ui_text(Tone::Secondary)),
+            ]
+            .spacing(4),
+        );
+    }
+    container(card)
+        .width(360)
+        .padding(16)
+        .style(|theme| container::Style {
+            shadow: iced::Shadow {
+                color: Color::BLACK.scale_alpha(0.34),
+                offset: iced::Vector::new(0.0, 4.0),
+                blur_radius: 14.0,
+            },
+            ..ui_surface(Tone::Surface, true, 12.0)(theme)
+        })
+        .into()
+}
+
 fn sidebar_avatar(state: &TeamsApp, chat: &ChatSummary) -> Element<'static, AppMessage> {
     let avatar = state.chat_avatar(chat, appearance::metrics::CHAT_AVATAR);
     if chat.is_group {
@@ -492,42 +775,34 @@ fn sidebar_avatar(state: &TeamsApp, chat: &ChatSummary) -> Element<'static, AppM
     let name = chat.title.clone();
     let chat_id = chat.id.clone();
     let photo = state.avatars.photo(&person_id).cloned();
-    let presence = state.presence.contact(&person_id, Instant::now()).map(|observed| observed.value);
-    let details = state.global_people_results.iter().find(|person| person.id == person_id).cloned();
+    let presence = state
+        .presence
+        .contact(&person_id, Instant::now())
+        .map(|observed| observed.value);
+    let directory = hover_directory(state, &person_id, &chat.id);
+    let content = hover_card_content(
+        &name,
+        directory.as_ref(),
+        presence.as_ref().map(presence::PersonPresence::label),
+        presence
+            .as_ref()
+            .and_then(|value| value.status_note.as_ref())
+            .map(|note| note.message.as_str()),
+    );
+    let gestures = hover_gestures(
+        state.selected_chat.as_deref() == Some(chat.id.as_str()),
+        state.native_call.is_some(),
+    );
+    let appearance = state.preferences.appearance;
     let preview = move || {
-        let picture: Element<'_, AppMessage> = if let Some(photo) = &photo {
-            iced::widget::image(photo.clone()).width(56).height(56)
-                .content_fit(iced::ContentFit::Cover).into()
-        } else {
-            crate::avatar(&name, 56.0)
-        };
-        let mut profile = column![text(name.clone()).size(17).font(semibold())].spacing(4).width(Fill);
-        if let Some(title) = details.as_ref().and_then(|person| person.job_title.as_ref()) {
-            profile = profile.push(text(title.clone()).size(13).style(ui_text(Tone::Secondary)));
-        }
-        if let Some(presence) = &presence {
-            profile = profile.push(text(presence.label()).size(13).style(ui_text(Tone::Secondary)));
-        }
-        let mut card = column![row![picture, profile].spacing(12).align_y(Alignment::Center)].spacing(12);
-        if let Some(email) = details.as_ref().map(|person| &person.email).filter(|email| !email.is_empty()) {
-            card = card.push(text(email.clone()).size(13).style(ui_text(Tone::Secondary)));
-        }
-        if let Some(note) = presence.as_ref().and_then(|presence| presence.status_note.as_ref()) {
-            card = card.push(text(note.message.clone()).size(13).style(ui_text(Tone::Secondary)));
-        }
-        card = card.push(button(row![icon_tone(Icon::Chat, Tone::Accent, 16.0), text(tr("Start chat")).size(13)]
-            .spacing(8).align_y(Alignment::Center))
-            .padding([8, 12])
-            .on_press(AppMessage::SelectConversation(chat_id.clone()))
-            .style(ui_button(Tone::Hover, Tone::SelectedHover, Tone::Text, 6.0)));
-        container(card).width(308).padding(16).style(|theme| container::Style {
-            shadow: iced::Shadow {
-                color: Color::BLACK.scale_alpha(0.34),
-                offset: iced::Vector::new(0.0, 4.0),
-                blur_radius: 14.0,
-            },
-            ..ui_surface(Tone::Surface, true, 8.0)(theme)
-        }).into()
+        hover_card_view(
+            content.clone(),
+            presence.clone(),
+            appearance,
+            gestures,
+            chat_id.clone(),
+            photo.clone(),
+        )
     };
     message_actions::view(avatar, preview, None, message_actions::Config {
         context: chat.id.clone(),
@@ -1060,5 +1335,73 @@ mod tests {
         assert_eq!(state.chat_list_offset, 0.0);
         assert!(grouped(&state));
         assert_eq!(avatar_window(&state).len(), total);
+    }
+
+    #[test]
+    fn chat_list_hover_card_shows_known_header_fields_and_skips_unconfirmed_sections() {
+        let directory = HoverDirectory {
+            job_title: Some("  Software engineer  ".into()),
+            department: Some(" Example product group ".into()),
+            email: Some("ana.paula@example.com".into()),
+        };
+        let full = hover_card_content(
+            "Ana Paula",
+            Some(&directory),
+            Some("Available"),
+            Some("Back at 17:00"),
+        );
+        assert_eq!(full.job_title.as_deref(), Some("SOFTWARE ENGINEER"));
+        assert_eq!(full.department.as_deref(), Some("Example product group"));
+        assert_eq!(full.email.as_deref(), Some("ana.paula@example.com"));
+        assert_eq!(full.presence.as_deref(), Some("Available"));
+        assert_eq!(full.status_note.as_deref(), Some("Back at 17:00"));
+        let sections = hover_card_sections(&full);
+        for expected in ["name", "job_title", "department", "email", "presence", "status_note", "chat", "quick_message"] {
+            assert!(sections.contains(&expected), "{expected}");
+        }
+        assert!(!sections.contains(&"reports_to"));
+        assert!(!sections.contains(&"linkedin"));
+        assert!(!sections.contains(&"org_chart"));
+
+        let sparse = hover_card_content("Ana Paula", None, Some("  "), None);
+        assert_eq!(
+            hover_card_sections(&sparse),
+            vec!["name", "chat", "video", "audio", "quick_message"]
+        );
+        let long = "North campus coordination and example operations";
+        let clipped = hover_card_content(
+            "Ana Paula",
+            Some(&HoverDirectory {
+                job_title: None,
+                department: Some(long.into()),
+                email: None,
+            }),
+            None,
+            None,
+        );
+        let department = clipped.department.unwrap();
+        assert!(department.ends_with('…'));
+        assert!(department.chars().count() <= 42);
+
+        assert_eq!(
+            hover_gestures(false, false),
+            HoverGestures {
+                chat: HoverGesture::SelectChat,
+                video: HoverGesture::SelectChat,
+                audio: HoverGesture::SelectChat,
+            }
+        );
+        assert_eq!(
+            hover_gestures(true, false).video,
+            HoverGesture::CallSelectedChat
+        );
+        assert_eq!(
+            hover_gestures(true, true).audio,
+            HoverGesture::SelectChat
+        );
+
+        let demo = demo_hover_directory("chat-ana").unwrap();
+        assert_eq!(demo.email.as_deref(), Some("ana.paula@example.com"));
+        assert!(demo_hover_directory("19:real@thread.v2").is_none());
     }
 }
