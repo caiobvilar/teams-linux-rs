@@ -30,6 +30,8 @@ Effort: **S** days, **M** 1-2 weeks, **L** several weeks, **XL** months (rough e
 | Autostart, global mute/camera shortcuts | M | `ashpd` portals, already a dependency |
 | Idle/away outside GNOME | S | `src/desktop_presence.rs` |
 | Spellcheck | M | New dependency |
+| Drag to resize the call's chat and participants panes (fixed today: 260-360 px and 240-320 px, `src/meeting.rs:2259`) | S | Chat list splitter in `src/main.rs:22477` |
+| Drag to resize the screen-share thumbnail rail (`src/meeting.rs:1445`) and the Teams sidebar (fixed 360 px, `src/main.rs:9438`) | S | Same splitter |
 
 ### Phase 2: everyday chat, files, calendar
 | Gap | Effort | Reuse |
