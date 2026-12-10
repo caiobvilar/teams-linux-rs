@@ -2698,6 +2698,58 @@ pub fn set_activity_item_read(
     })
 }
 
+pub fn mark_activity_items_read(
+    session: TeamsSession,
+    message_ids: Vec<String>,
+) -> Result<(), String> {
+    let ids: Vec<String> = message_ids
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && !id
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '/' | '?' | '#'))
+        })
+        .take(25)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let client = session.native_client()?;
+    let service_url = client.chat_service_url();
+    let _ = validated_chat_service_url(&service_url)?;
+    let base = service_url.trim_end_matches('/');
+    let conv = urlencoding::encode(crate::activity::FEED_CONVERSATION_ID);
+    let body = serde_json::json!({ "isread": "true" });
+    runtime()?.block_on(async {
+        let mut first_err: Option<String> = None;
+        for chunk in ids.chunks(4) {
+            let puts = chunk.iter().map(|id| {
+                let url = format!(
+                    "{base}/v1/users/ME/conversations/{conv}/messages/{}/properties?name=isread",
+                    urlencoding::encode(id)
+                );
+                let client = &client;
+                let body = &body;
+                async move { client.chat_put(&url, body).await.map_err(native_error) }
+            });
+            for res in futures::future::join_all(puts).await {
+                if let Err(err) = res {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    })
+}
+
 /// Update `48:notifications` `consumptionhorizon` so the bell badge reflects that the
 /// user viewed the Activity feed (`BellCountProcessor::updateHorizonWithLastActivity`).
 pub fn mark_activity_feed_seen(
@@ -2765,6 +2817,65 @@ pub fn mark_all_activity_read(
         }
         Ok::<_, String>(())
     })
+}
+
+pub fn load_call_history(
+    session: TeamsSession,
+    owner_id: &str,
+    before: Option<String>,
+) -> Result<(TeamsSession, Vec<crate::call_history::CallHistoryItem>, Option<String>), String> {
+    let client = session.native_client()?;
+    let service_url = client.chat_service_url();
+    let base = validated_chat_service_url(&service_url)?;
+    let conv_id = crate::call_history::FEED_CONVERSATION_ID;
+    let messages_url = match before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(link) => {
+            let parsed = url::Url::parse(link)
+                .map_err(|_| "Link de paginação de chamadas inválido.".to_owned())?;
+            if parsed.origin() != base.origin() || parsed.scheme() != "https" {
+                return Err("Link de paginação de chamadas fora da origem autorizada.".to_owned());
+            }
+            parsed.to_string()
+        }
+        None => format!(
+            "{}/v1/users/ME/conversations/{}/messages?view=msnp24Equivalent|supportsMessageProperties&pageSize=50",
+            service_url.trim_end_matches('/'),
+            urlencoding::encode(conv_id)
+        ),
+    };
+    let (items, next_before) = runtime()?.block_on(async {
+        let resp = client.chat_get(&messages_url).await.map_err(native_error)?;
+        let body = resp.json::<Value>().await.map_err(native_error)?;
+        let (mut items, next_before) =
+            crate::call_history::parse_call_history_page(&body, owner_id);
+        let missing = crate::call_history::missing_person_ids(&items, owner_id, 40);
+        if !missing.is_empty() {
+            let mut resolved = std::collections::HashMap::new();
+            for chunk in missing.chunks(8) {
+                let reads = chunk.iter().cloned().map(|id| {
+                    let client = &client;
+                    async move {
+                        let Some(path) = mention_directory_path(&id) else {
+                            return (id, None);
+                        };
+                        let value = match client.graph_get(&path).await {
+                            Ok(response) => response.json::<Value>().await.ok(),
+                            Err(_) => None,
+                        };
+                        (id, value)
+                    }
+                });
+                for (id, value) in futures::future::join_all(reads).await {
+                    if let Some(name) = value.as_ref().and_then(|v| directory_display_name(v, &id)) {
+                        resolved.insert(id, name);
+                    }
+                }
+            }
+            crate::call_history::apply_resolved_names(&mut items, &resolved, owner_id);
+        }
+        Ok::<_, String>((items, next_before))
+    })?;
+    Ok((session, items, next_before))
 }
 
 pub fn load_chat_read_receipts(

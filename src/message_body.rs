@@ -779,7 +779,27 @@ impl CodeLanguage {
     }
 
     pub fn from_id(id: &str) -> Self {
-        Self::ALL.into_iter().find(|language| language.id() == id).unwrap_or(Self::Plain)
+        let raw = id.trim();
+        let stripped = raw.strip_prefix("language-").unwrap_or(raw).to_ascii_lowercase();
+        let normalized = match stripped.as_str() {
+            "" | "text" | "txt" | "plaintext" => "text",
+            "sh" | "shell" => "bash",
+            "c++" => "cpp",
+            "cs" | "c#" => "csharp",
+            "js" => "javascript",
+            "md" => "markdown",
+            "ps" | "ps1" => "powershell",
+            "py" => "python",
+            "rb" => "ruby",
+            "rs" => "rust",
+            "ts" => "typescript",
+            "yml" => "yaml",
+            other => other,
+        };
+        Self::ALL
+            .into_iter()
+            .find(|language| language.id() == normalized)
+            .unwrap_or(Self::Plain)
     }
 }
 
@@ -3889,10 +3909,14 @@ impl Builder<'_> {
         let style = styled(element, inherited);
         match name {
             "br" => {
-                self.current.runs.push(Run {
-                    text: "\n".into(),
-                    style,
-                });
+                if self.current.pre {
+                    self.push("\n", &style);
+                } else {
+                    self.current.runs.push(Run {
+                        text: "\n".into(),
+                        style,
+                    });
+                }
             }
             "img" => {
                 if let Some(media) = crate::images::parse_inline_image_attributes(element.value()) {
@@ -4025,6 +4049,9 @@ impl Builder<'_> {
                         self.current = old;
                         return;
                     }
+                    if let Some(language) = code_language_from_pre(element) {
+                        self.current.code_language = language;
+                    }
                 }
                 if name.starts_with('h') {
                     self.current.heading = name[1..].parse().unwrap_or(0);
@@ -4040,7 +4067,19 @@ impl Builder<'_> {
                 self.flush();
                 // The editor serializes an intentional empty line as an empty
                 // paragraph. Teams also uses an empty block with a single br.
-                if matches!(name, "p" | "div") && self.document.blocks.len() == start
+                // Skip HTML5 auto-closed wrapper `<p itemtype="...CodeBlockEditor"></p>`
+                // and its stray trailing `</p>` immediately after a `<pre>` block.
+                let is_code_block_wrapper = element
+                    .value()
+                    .attr("itemtype")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("http://schema.skype.com/CodeBlockEditor"));
+                let stray_empty_p_after_pre = name == "p"
+                    && element.children().next().is_none()
+                    && self.document.blocks.last().is_some_and(|b| b.pre);
+                if matches!(name, "p" | "div")
+                    && !is_code_block_wrapper
+                    && !stray_empty_p_after_pre
+                    && self.document.blocks.len() == start
                     && text_paragraph(&self.current)
                     && element.children().all(|child| {
                         child.value().as_text().is_some_and(|text| text.trim().is_empty())
@@ -4887,25 +4926,14 @@ impl Document {
                 while end < self.blocks.len() && self.blocks[end].pre && self.blocks[end].code_language == block.code_language {
                     end += 1;
                 }
-                if block.code_language.is_empty() {
-                    html.push_str("<pre>");
-                    for (offset, code_line) in self.blocks[index..end].iter().enumerate() {
-                        if offset > 0 {
-                            html.push('\n');
-                        }
-                        html.push_str(&editor_runs(code_line));
+                let mut code = String::new();
+                for (offset, code_line) in self.blocks[index..end].iter().enumerate() {
+                    if offset > 0 {
+                        code.push('\n');
                     }
-                    html.push_str("</pre>");
-                } else {
-                    let mut code = String::new();
-                    for (offset, code_line) in self.blocks[index..end].iter().enumerate() {
-                        if offset > 0 {
-                            code.push('\n');
-                        }
-                        code.push_str(&block_plain(code_line));
-                    }
-                    html.push_str(&code_snippet_html(&block.code_language, &code));
+                    code.push_str(&block_plain(code_line));
                 }
+                html.push_str(&code_snippet_html(&block.code_language, &code));
                 index = end;
                 continue;
             }
@@ -5794,7 +5822,12 @@ pub fn view_with_media(
             {
                 end += 1;
             }
-            content = content.push(render_code_box(&document.blocks[index..end], prefs, theme));
+            content = content.push(render_code_box(
+                &document.blocks[index..end],
+                prefs,
+                theme,
+                max_image_width,
+            ));
             index = end;
         } else if blank_line(block) {
             content = content.push(space::vertical().height(f32::from(prefs.message_size) * prefs.line_height()));
@@ -6035,12 +6068,77 @@ fn block_plain(block: &Block) -> String {
     block.runs.iter().map(|run| run.text.as_str()).collect()
 }
 
+fn code_block_wire_class(language: &str) -> String {
+    let raw = language.trim();
+    let stripped = raw
+        .strip_prefix("language-")
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    let mapped = match stripped.as_str() {
+        "" | "text" | "txt" | "plaintext" => "plaintext",
+        "c++" => "cpp",
+        "c#" | "cs" => "csharp",
+        "js" => "javascript",
+        "ts" => "typescript",
+        "py" => "python",
+        "sh" | "shell" => "bash",
+        other if other.chars().all(|c| c.is_ascii_alphanumeric()) => other,
+        _ => "plaintext",
+    };
+    format!("language-{mapped}")
+}
+
+/// Official Teams `CodeBlockEditor` wire HTML (MSIX `26260.1717.5229.7049`, `async-entry` `LC`):
+/// `<p itemtype="http://schema.skype.com/CodeBlockEditor"><pre class="language-<lang>" spellcheck="false"><code>...</code></pre></p>`.
 fn code_snippet_html(language: &str, code: &str) -> String {
-    use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(code.as_bytes());
+    let class = code_block_wire_class(language);
+    let escaped = escape_html(code).replace('\r', "").replace('\n', "<br/>");
     format!(
-        "<pre itemtype=\"http://schema.skype.com/CodeSnippet\" itemscope=\"\"><span itemprop=\"language\" itemid=\"{language}\"></span><span itemprop=\"code\" itemid=\"{encoded}\"></span></pre>"
+        "<p itemtype=\"http://schema.skype.com/CodeBlockEditor\"><pre class=\"{class}\" spellcheck=\"false\"><code>{escaped}</code></pre></p>"
     )
+}
+
+fn extract_language_from_class(class_attr: &str) -> Option<String> {
+    for token in class_attr.split_whitespace() {
+        if let Some(rest) = token.strip_prefix("language-") {
+            let lang = rest.trim().to_ascii_lowercase();
+            if !lang.is_empty() && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return Some(if lang == "plaintext" {
+                    "text".to_owned()
+                } else {
+                    CodeLanguage::from_id(&lang).id().to_owned()
+                });
+            }
+        }
+    }
+    None
+}
+
+fn code_language_from_pre(element: ElementRef<'_>) -> Option<String> {
+    if let Some(class) = element.value().attr("class") {
+        if let Some(lang) = extract_language_from_class(class) {
+            return Some(lang);
+        }
+    }
+    if let Some(lang) = element
+        .value()
+        .attr("data-language")
+        .or_else(|| element.value().attr("data-lang"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(CodeLanguage::from_id(lang).id().to_owned());
+    }
+    for child in element.child_elements() {
+        if child.value().name() == "code" {
+            if let Some(class) = child.value().attr("class") {
+                if let Some(lang) = extract_language_from_class(class) {
+                    return Some(lang);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn code_snippet_payload(element: ElementRef<'_>) -> Option<(String, String)> {
@@ -6067,7 +6165,12 @@ fn decode_snippet_code(value: &str) -> String {
         .unwrap_or_else(|| value.to_owned())
 }
 
-fn render_code_box(blocks: &[Block], prefs: &Preferences, _theme: &Theme) -> Element<'static, AppMessage> {
+fn render_code_box(
+    blocks: &[Block],
+    prefs: &Preferences,
+    _theme: &Theme,
+    max_width: f32,
+) -> Element<'static, AppMessage> {
     let mut code = String::new();
     for (offset, block) in blocks.iter().enumerate() {
         if offset > 0 {
@@ -6076,19 +6179,102 @@ fn render_code_box(blocks: &[Block], prefs: &Preferences, _theme: &Theme) -> Ele
         code.push_str(&block_plain(block));
     }
     let language = blocks.first().map(|block| block.code_language.as_str()).unwrap_or("");
-    let label = if language.is_empty() || CodeLanguage::from_id(language).id() == language {
-        CodeLanguage::from_id(language).label().to_owned()
+    let parsed_lang = CodeLanguage::from_id(language);
+    let label = if language.is_empty() || parsed_lang != CodeLanguage::Plain || language == "text" || language == "plaintext" {
+        parsed_lang.label().to_owned()
     } else {
         language.to_owned()
     };
-    container(column![
-        text(label).size(12).font(typography::semibold()).style(ui_text(Tone::Secondary)),
-        text(code).font(Font::MONOSPACE).size(f32::from(prefs.message_size)).style(ui_text(Tone::Text)),
-    ].spacing(6))
-        .padding(12)
-        .width(Fill)
-        .style(ui_surface(Tone::Canvas, true, 6.0))
-        .into()
+
+    let line_count = code.split('\n').count().max(1);
+    let gutter: String = (1..=line_count)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let digits = line_count.to_string().len().max(2) as f32;
+    let font_size = f32::from(prefs.message_size).clamp(12.0, 18.0);
+    let gutter_width = (digits * (font_size * 0.65) + 10.0).max(26.0);
+    let card_width = max_width.max(260.0);
+
+    let header = container(
+        row![
+            crate::icon_tone(crate::Icon::CodeBlock, Tone::Secondary, 14.0),
+            text(label)
+                .size(12)
+                .font(typography::semibold())
+                .style(ui_text(Tone::Secondary)),
+            space::horizontal(),
+            crate::hint(
+                button(crate::icon_tone(crate::Icon::Copy, Tone::Secondary, 14.0))
+                    .padding([4, 6])
+                    .on_press(AppMessage::CopyPlainText(code.clone()))
+                    .style(crate::appearance::ui_button(
+                        Tone::Transparent,
+                        Tone::Hover,
+                        Tone::Text,
+                        4.0,
+                    )),
+                crate::i18n::tr("Copy"),
+            ),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center),
+    )
+    .width(Fill)
+    .padding([6, 10]);
+
+    let code_row = row![
+        container(
+            text(gutter)
+                .font(Font::MONOSPACE)
+                .size(font_size)
+                .align_x(iced::Alignment::End)
+                .style(ui_text(Tone::Muted)),
+        )
+        .width(gutter_width)
+        .align_x(iced::Alignment::End),
+        text(code)
+            .font(Font::MONOSPACE)
+            .size(font_size)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .style(ui_text(Tone::Text)),
+    ]
+    .spacing(12)
+    .padding([10, 12]);
+
+    let body = container(
+        iced::widget::scrollable(code_row)
+            .direction(iced::widget::scrollable::Direction::Both {
+                vertical: iced::widget::scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6),
+                horizontal: iced::widget::scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6),
+            })
+            .width(Fill)
+            .style(crate::appearance::ui_scroll),
+    )
+    .width(Fill)
+    .max_height(380.0)
+    .clip(true);
+
+    container(
+        column![
+            header,
+            container(space::horizontal())
+                .width(Fill)
+                .height(1)
+                .style(ui_surface(Tone::Border, false, 0.0)),
+            body,
+        ]
+        .spacing(0)
+        .width(Fill),
+    )
+    .width(card_width)
+    .clip(true)
+    .style(ui_surface(Tone::Canvas, true, 6.0))
+    .into()
 }
 
 fn render_block(
@@ -8350,7 +8536,7 @@ mod tests {
         let document = Document::from_editor(text, &formatting);
         assert_eq!(
             document.to_html(),
-            "<pre><code>fn main() {</code>\n<code>  run();</code>\n<code>}</code></pre>"
+            "<p itemtype=\"http://schema.skype.com/CodeBlockEditor\"><pre class=\"language-plaintext\" spellcheck=\"false\"><code>fn main() {<br/>  run();<br/>}</code></pre></p>"
         );
         formatting.adjust_after_edit(text, "fn main() {\n  run();\n  more();\n}");
         assert_eq!(
@@ -8376,7 +8562,8 @@ mod tests {
         assert_eq!((formatting.code_blocks[0].start, formatting.code_blocks[0].end), (0, 2));
         let text = "print('ok')\nprint('next')";
         let html = Document::from_editor(text, &formatting).to_html();
-        assert!(html.contains("itemid=\"python\""));
+        assert!(html.contains("itemtype=\"http://schema.skype.com/CodeBlockEditor\""));
+        assert!(html.contains("class=\"language-python\""));
         let parsed = Document::from_html(&html).unwrap();
         assert_eq!(parsed.blocks[0].code_language, "python");
         assert_eq!(block_plain(&parsed.blocks[0]), text);
@@ -9457,5 +9644,37 @@ mod tests {
         assert!(card.lines.iter().any(|l| l.contains("Saldo insuficiente")));
         assert!(card.lines.iter().any(|l| l.contains("Gerado em 30/11")));
         assert_eq!(card.fact_sets.len(), 1);
+    }
+
+    #[test]
+    fn code_block_serializes_and_parses_official_teams_code_block_editor_html() {
+        let mut fmt = ComposerFormatting::default();
+        fmt.code_blocks.push(CodeBlockRange {
+            start: 0,
+            end: 2,
+            language: "sql".into(),
+        });
+        let draft = "SELECT id, name\nFROM users WHERE age >= 18 AND status <> 'deleted'";
+        let html = Document::from_editor(draft, &fmt).to_html();
+        assert!(
+            html.contains("itemtype=\"http://schema.skype.com/CodeBlockEditor\""),
+            "must emit official Teams CodeBlockEditor schema: {html}"
+        );
+        assert!(html.contains("class=\"language-sql\""));
+        assert!(html.contains("<code>SELECT id, name<br/>FROM users WHERE age &gt;= 18 AND status &lt;&gt; &#39;deleted&#39;</code>"));
+
+        // Parsing official Teams HTML (with extra classes on <pre> or <code>) preserves SQL language & lines
+        let official = "<p itemtype=\"http://schema.skype.com/CodeBlockEditor\"><pre class=\"language-sql ck-code\" spellcheck=\"false\"><code>SELECT 1<br/>FROM dual</code></pre></p>";
+        let parsed = Document::from_html(official).expect("official code block parses");
+        assert_eq!(parsed.blocks.len(), 1);
+        assert!(parsed.blocks[0].pre);
+        assert_eq!(parsed.blocks[0].code_language, "sql");
+        assert_eq!(block_plain(&parsed.blocks[0]), "SELECT 1\nFROM dual");
+
+        // Legacy <pre><span itemprop="language"><span itemprop="code"> still decodes
+        let legacy = "<pre itemtype=\"http://schema.skype.com/CodeSnippet\" itemscope=\"\"><span itemprop=\"language\" itemid=\"sql\"></span><span itemprop=\"code\" itemid=\"U0VMRUNUIDE=\"></span></pre>";
+        let parsed_legacy = Document::from_html(legacy).expect("legacy code block parses");
+        assert_eq!(parsed_legacy.blocks[0].code_language, "sql");
+        assert_eq!(block_plain(&parsed_legacy.blocks[0]), "SELECT 1");
     }
 }

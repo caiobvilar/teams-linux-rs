@@ -264,6 +264,21 @@ pub fn ui_pick_list() -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style 
     }
 }
 
+pub fn ui_combo_menu() -> impl Fn(&Theme) -> iced::widget::overlay::menu::Style {
+    move |theme| iced::widget::overlay::menu::Style {
+        background: tone(theme, Tone::Surface).into(),
+        border: Border::default().rounded(6).width(1.0).color(tone(theme, Tone::Border)),
+        text_color: tone(theme, Tone::Text),
+        selected_text_color: tone(theme, Tone::Text),
+        selected_background: tone(theme, Tone::Selected).into(),
+        shadow: iced::Shadow {
+            color: Color::BLACK.scale_alpha(0.28),
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        },
+    }
+}
+
 pub fn ui_scroll(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let mut style = scrollable::default(theme, status);
     let hovered = !matches!(status, scrollable::Status::Active { .. });

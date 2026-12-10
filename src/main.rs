@@ -1,6 +1,8 @@
 mod activity;
 mod activity_ui;
 mod appearance;
+mod call_history;
+mod calls_ui;
 mod audio;
 mod auth;
 mod auth_webview;
@@ -821,6 +823,27 @@ enum AppMessage {
     ActivitySearchChanged(String),
     MarkAllActivityRead,
     ActivityReadUpdated(Result<(), String>),
+    RefreshCallHistory,
+    LoadMoreCallHistory,
+    CallHistoryLoaded(
+        u64,
+        u64,
+        bool,
+        Result<(TeamsSession, Vec<call_history::CallHistoryItem>, Option<String>), String>,
+    ),
+    SetCallHistoryFilter(call_history::CallHistoryFilter),
+    CallFromHistory(String),
+    CallDialSearchChanged(String),
+    CallDialSearchLoaded(u64, u64, Result<(TeamsSession, Vec<PersonSearchResult>), String>),
+    SelectQuickCallTarget(PersonSearchResult),
+    ClearQuickCallTarget,
+    StartQuickCall,
+    ToggleSpeedDialAdd,
+    SpeedDialSearchChanged(String),
+    SpeedDialSearchLoaded(u64, u64, Result<(TeamsSession, Vec<PersonSearchResult>), String>),
+    AddSpeedDialContact(PersonSearchResult),
+    RemoveSpeedDialContact(String),
+    CallSpeedDialContact(PersonSearchResult),
     CopyMeetingInvite,
     MeetingChatRefresh,
     MeetingChatLoaded(u64, u64, u64, meeting::ChatTarget, Result<(TeamsSession, graph::MessagePage), String>),
@@ -2172,6 +2195,7 @@ struct TeamsApp {
     draft_selection: Option<(String, usize, usize)>,
     composer_content: crate::composer_decorations::Content,
     code_editors: Vec<text_editor::Content>,
+    code_language_pickers: Vec<iced::widget::combo_box::State<message_body::CodeLanguage>>,
     formatting_open: bool,
     draft_discard_for: Option<String>,
     composer_emoji_open: bool,
@@ -2386,6 +2410,7 @@ struct TeamsApp {
     activity_items: Vec<activity::ActivityItem>,
     activity_before: Option<String>,
     activity_horizons: activity::ActivityHorizons,
+    activity_locally_read_ids: HashSet<String>,
     activity_loading: bool,
     activity_loaded: bool,
     activity_error: Option<String>,
@@ -2394,6 +2419,25 @@ struct TeamsApp {
     activity_sequence: u64,
     activity_menu_open: bool,
     realtime_activity_dirty: bool,
+    call_history_items: Vec<call_history::CallHistoryItem>,
+    call_history_before: Option<String>,
+    call_history_loading: bool,
+    call_history_loaded: bool,
+    call_history_error: Option<String>,
+    call_history_filter: call_history::CallHistoryFilter,
+    call_history_sequence: u64,
+    realtime_call_history_dirty: bool,
+    call_dial_query: String,
+    call_dial_results: Vec<PersonSearchResult>,
+    call_dial_loading: bool,
+    call_dial_sequence: u64,
+    call_dial_selected: Option<PersonSearchResult>,
+    speed_dial_contacts: Vec<PersonSearchResult>,
+    speed_dial_add_open: bool,
+    speed_dial_query: String,
+    speed_dial_results: Vec<PersonSearchResult>,
+    speed_dial_loading: bool,
+    speed_dial_sequence: u64,
 }
 
 fn panel_style(
@@ -2659,6 +2703,7 @@ fn mark_chat_read_task(state: &mut TeamsApp, chat_id: &str) -> Task<AppMessage> 
     let Some(message_id) = read_candidate_id(&state.messages, true, state.loading_messages) else {
         return Task::none();
     };
+    let activity_read_task = mark_chat_activities_read_task(state, chat_id);
     let already_read = state.read_frontiers.get(chat_id) == Some(&message_id);
     if already_read {
         if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
@@ -2668,17 +2713,17 @@ fn mark_chat_read_task(state: &mut TeamsApp, chat_id: &str) -> Task<AppMessage> 
                 state.chat_list_revision = state.chat_list_revision.wrapping_add(1);
             }
         }
-        return Task::none();
+        return activity_read_task;
     }
     if state.pending_read.is_some() {
-        return Task::none();
+        return activity_read_task;
     }
     if state.demo_mode {
         state.read_frontiers.insert(chat_id.to_owned(), message_id);
-        return Task::none();
+        return activity_read_task;
     }
     let Some(session) = state.session.clone() else {
-        return Task::none();
+        return activity_read_task;
     };
     let epoch = state.session_epoch;
     let chat_id = chat_id.to_owned();
@@ -2689,11 +2734,61 @@ fn mark_chat_read_task(state: &mut TeamsApp, chat_id: &str) -> Task<AppMessage> 
     });
     let request_chat_id = chat_id.clone();
     let request_message_id = message_id.clone();
+    Task::batch([
+        activity_read_task,
+        Task::perform(
+            background::run(move || {
+                graph::mark_chat_read(session, &request_chat_id, &request_message_id)
+            }),
+            move |result| AppMessage::MarkReadFinished(epoch, chat_id, message_id, result),
+        ),
+    ])
+}
+
+/// Mark unread Activity feed entries (messages, mentions, replies, reactions) whose source
+/// chat is currently open and viewed by the user.
+fn mark_chat_activities_read_task(state: &mut TeamsApp, chat_id: &str) -> Task<AppMessage> {
+    if !state.shows_chat_conversation()
+        || !state.window_focused
+        || state.settings_open
+        || state.loading_messages
+        || state.selected_chat.as_deref() != Some(chat_id)
+    {
+        return Task::none();
+    }
+    let follow_tail = state.follow_tail;
+    let mut ids_to_mark = Vec::new();
+    for item in &mut state.activity_items {
+        if item.is_read {
+            continue;
+        }
+        if item.source_thread_id.as_deref() != Some(chat_id) {
+            continue;
+        }
+        let message_visible = follow_tail
+            || item
+                .source_message_id
+                .as_deref()
+                .is_some_and(|mid| state.messages.iter().any(|m| m.id == mid));
+        if !message_visible {
+            continue;
+        }
+        item.is_read = true;
+        if state.activity_locally_read_ids.len() >= 512 {
+            state.activity_locally_read_ids.clear();
+        }
+        state.activity_locally_read_ids.insert(item.id.clone());
+        ids_to_mark.push(item.id.clone());
+    }
+    if ids_to_mark.is_empty() || state.demo_mode {
+        return Task::none();
+    }
+    let Some(session) = state.session.clone() else {
+        return Task::none();
+    };
     Task::perform(
-        background::run(move || {
-            graph::mark_chat_read(session, &request_chat_id, &request_message_id)
-        }),
-        move |result| AppMessage::MarkReadFinished(epoch, chat_id, message_id, result),
+        background::run(move || graph::mark_activity_items_read(session, ids_to_mark)),
+        AppMessage::ActivityReadUpdated,
     )
 }
 
@@ -3636,6 +3731,14 @@ impl TeamsApp {
         for id in channel_messages {
             add(Some(id));
         }
+        if self.section == Section::Calls {
+            for item in self.call_history_items.iter().take(40) {
+                add(item.peer_id.as_deref().and_then(avatars::person_id));
+            }
+            for person in &self.speed_dial_contacts {
+                add(avatars::person_id(&person.id));
+            }
+        }
         ids
     }
 
@@ -3891,6 +3994,28 @@ impl TeamsApp {
             let limit = if self.section == Section::Activity { 40 } else { 15 };
             for item in self.activity_items.iter().take(limit) {
                 if let Some(id) = item.actor_id.as_deref().and_then(avatars::person_id) {
+                    wanted.push(AvatarTarget::Person(id));
+                }
+            }
+        }
+        if self.section == Section::Calls {
+            for item in self.call_history_items.iter().take(40) {
+                if item.is_group {
+                    if let Some(thread_id) = &item.thread_id {
+                        wanted.push(AvatarTarget::Group(thread_id.clone()));
+                    }
+                } else if let Some(id) = item.peer_id.as_deref().and_then(avatars::person_id) {
+                    wanted.push(AvatarTarget::Person(id));
+                }
+            }
+            for person in self
+                .call_dial_results
+                .iter()
+                .chain(self.call_dial_selected.iter())
+                .chain(self.speed_dial_contacts.iter())
+                .chain(self.speed_dial_results.iter())
+            {
+                if let Some(id) = avatars::person_id(&person.id) {
                     wanted.push(AvatarTarget::Person(id));
                 }
             }
@@ -4988,7 +5113,13 @@ impl TeamsApp {
     fn sync_code_editors(&mut self) {
         let texts = code_block_texts(&self.draft, &self.active_formatting());
         if self.code_editors.len() != texts.len() {
-            self.code_editors = texts.into_iter().map(|text| text_editor::Content::with_text(&text)).collect();
+            self.code_editors = texts
+                .into_iter()
+                .map(|text| text_editor::Content::with_text(&text))
+                .collect();
+            self.code_language_pickers = (0..self.code_editors.len())
+                .map(|_| iced::widget::combo_box::State::new(message_body::CodeLanguage::ALL.to_vec()))
+                .collect();
             return;
         }
         for (editor, text) in self.code_editors.iter_mut().zip(texts) {
@@ -4996,6 +5127,11 @@ impl TeamsApp {
                 *editor = text_editor::Content::with_text(&text);
             }
         }
+        while self.code_language_pickers.len() < self.code_editors.len() {
+            self.code_language_pickers
+                .push(iced::widget::combo_box::State::new(message_body::CodeLanguage::ALL.to_vec()));
+        }
+        self.code_language_pickers.truncate(self.code_editors.len());
     }
 
     fn undo_snapshot(&self) -> draft_history::Snapshot {
@@ -5454,6 +5590,7 @@ impl TeamsApp {
             draft_selection: None,
             composer_content: crate::composer_decorations::Content::with_text(""),
             code_editors: Vec::new(),
+            code_language_pickers: Vec::new(),
             formatting_open: false,
             draft_discard_for: None,
             composer_emoji_open: false,
@@ -5667,6 +5804,7 @@ impl TeamsApp {
             activity_items: Vec::new(),
             activity_before: None,
             activity_horizons: activity::ActivityHorizons::default(),
+            activity_locally_read_ids: HashSet::new(),
             activity_loading: false,
             activity_loaded: false,
             activity_error: None,
@@ -5675,6 +5813,25 @@ impl TeamsApp {
             activity_sequence: 0,
             activity_menu_open: false,
             realtime_activity_dirty: false,
+            call_history_items: Vec::new(),
+            call_history_before: None,
+            call_history_loading: false,
+            call_history_loaded: false,
+            call_history_error: None,
+            call_history_filter: call_history::CallHistoryFilter::All,
+            call_history_sequence: 0,
+            realtime_call_history_dirty: false,
+            call_dial_query: String::new(),
+            call_dial_results: Vec::new(),
+            call_dial_loading: false,
+            call_dial_sequence: 0,
+            call_dial_selected: None,
+            speed_dial_contacts: Vec::new(),
+            speed_dial_add_open: false,
+            speed_dial_query: String::new(),
+            speed_dial_results: Vec::new(),
+            speed_dial_loading: false,
+            speed_dial_sequence: 0,
         };
         if demo_mode {
             app.load_demo_data();
@@ -8740,7 +8897,7 @@ impl TeamsApp {
             .width(Fill)
             .into()
         } else if formatting.tables.iter().any(|table| table.start < table.end) || formatting.code_blocks.iter().any(|block| block.start < block.end) {
-            live_table_composer(&self.draft, &formatting, &self.code_editors, u32::from(self.preferences.message_size), editor_limit)
+            live_table_composer(&self.draft, &formatting, &self.code_editors, &self.code_language_pickers, u32::from(self.preferences.message_size), editor_limit)
         } else if self.composer_uses_editor() {
             let settings = message_body::ComposerHighlightSettings::new(
                 &self.draft,
@@ -9907,158 +10064,8 @@ impl TeamsApp {
             .width(Fill).height(Fill).into()
     }
 
-    fn calls_view(&self) -> Element<'_, AppMessage> {
-        let mut content = column![
-            text(tr("Calls"))
-                .size(26)
-                .font(semibold())
-                .style(ui_text(Tone::Text)),
-            text(tr("Notifications received in this session"))
-                .size(14)
-                .style(ui_text(Tone::Secondary)),
-        ]
-        .spacing(10)
-        .width(Fill);
-
-        if self.incoming_call_notices.is_empty() {
-            content = content.push(
-                container(
-                    text(tr("You have no recent call invitations."))
-                        .size(14)
-                        .style(ui_text(Tone::Secondary)),
-                )
-                .width(Fill)
-                .padding(18)
-                .style(ui_surface(Tone::Surface, true, 8.0)),
-            );
-        } else {
-            for notice in self.incoming_call_notices.iter().rev() {
-                let caller = preview_line(&notice.caller_name, 64);
-                let subtitle = notice
-                    .signal
-                    .subject
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| preview_line(s, 64))
-                    .unwrap_or_else(|| {
-                        if notice.is_video {
-                            tr("Incoming video call").into()
-                        } else {
-                            tr("Incoming audio call").into()
-                        }
-                    });
-                let decline_btn = button(
-                    row![
-                        text("×").size(15).font(semibold()),
-                        text(tr("Decline")).size(12).font(semibold()),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 12])
-                .on_press(AppMessage::DeclineIncomingCall(notice.id.clone()))
-                .style(|_, status| button::Style {
-                    background: Some(Background::Color(match status {
-                        button::Status::Hovered | button::Status::Pressed => appearance::rgb(0xa8283e),
-                        _ => appearance::rgb(0xc4314b),
-                    })),
-                    text_color: Color::WHITE,
-                    border: Border {
-                        radius: 6.0.into(),
-                        ..Border::default()
-                    },
-                    ..button::Style::default()
-                });
-                let accept_audio_btn = button(
-                    row![
-                        icon_tint(Icon::Calls, 14.0, Color::WHITE),
-                        text(tr("Accept")).size(12).font(semibold()),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 12])
-                .on_press(AppMessage::AnswerIncomingCall {
-                    id: notice.id.clone(),
-                    with_video: false,
-                })
-                .style(|_, status| button::Style {
-                    background: Some(Background::Color(match status {
-                        button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x0b6a0b),
-                        _ => appearance::rgb(0x107c10),
-                    })),
-                    text_color: Color::WHITE,
-                    border: Border {
-                        radius: 6.0.into(),
-                        ..Border::default()
-                    },
-                    ..button::Style::default()
-                });
-                let mut actions = row![decline_btn].spacing(8).align_y(Alignment::Center);
-                if notice.is_video {
-                    let accept_video_btn = hint(
-                        button(
-                            row![
-                                icon_tint(Icon::Camera, 14.0, Color::WHITE),
-                                text(tr("Video")).size(12).font(semibold()),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding([7, 12])
-                        .on_press(AppMessage::AnswerIncomingCall {
-                            id: notice.id.clone(),
-                            with_video: true,
-                        })
-                        .style(|_, status| button::Style {
-                            background: Some(Background::Color(match status {
-                                button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x4f52b2),
-                                _ => appearance::rgb(0x5b5fc7),
-                            })),
-                            text_color: Color::WHITE,
-                            border: Border {
-                                radius: 6.0.into(),
-                                ..Border::default()
-                            },
-                            ..button::Style::default()
-                        }),
-                        tr("Accept with video"),
-                    );
-                    actions = actions.push(accept_video_btn);
-                }
-                actions = actions.push(accept_audio_btn);
-                let item = row![
-                    self.person_avatar(&notice.caller_name, notice.caller_id.as_deref(), 40.0),
-                    column![
-                        text(caller)
-                            .size(15)
-                            .font(semibold())
-                            .style(ui_text(Tone::Text)),
-                        text(subtitle)
-                            .size(12)
-                            .style(ui_text(Tone::Secondary)),
-                    ]
-                    .spacing(3)
-                    .width(Fill),
-                    actions,
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center);
-                content = content.push(
-                    container(item)
-                        .width(Fill)
-                        .padding(14)
-                        .style(ui_surface(Tone::Surface, true, 8.0)),
-                );
-            }
-        }
-
-        container(content)
-            .width(Fill)
-            .height(Fill)
-            .padding(24)
-            .style(ui_surface(Tone::Canvas, false, 0.0))
-            .into()
+    fn calls_view(&self, width: f32) -> Element<'_, AppMessage> {
+        calls_ui::view(self, width)
     }
 
     fn incoming_call_banners_view(&self, size: iced::Size) -> Element<'_, AppMessage> {
@@ -10300,6 +10307,83 @@ fn mark_activity_seen_task(state: &mut TeamsApp) -> Task<AppMessage> {
         background::run(move || graph::mark_activity_feed_seen(session, arrival_ms, &latest_id)),
         AppMessage::ActivityReadUpdated,
     )
+}
+
+fn load_call_history_task(state: &mut TeamsApp, load_more: bool) -> Task<AppMessage> {
+    let Some(session) = state.session.clone() else {
+        return Task::none();
+    };
+    let before = if load_more {
+        let Some(link) = state.call_history_before.clone() else {
+            return Task::none();
+        };
+        Some(link)
+    } else {
+        None
+    };
+    state.call_history_loading = true;
+    state.call_history_error = None;
+    state.call_history_sequence = state.call_history_sequence.wrapping_add(1);
+    let epoch = state.session_epoch;
+    let seq = state.call_history_sequence;
+    let owner_id = state.user_id.clone();
+    Task::perform(
+        background::run(move || graph::load_call_history(session, &owner_id, before)),
+        move |result| AppMessage::CallHistoryLoaded(epoch, seq, load_more, result),
+    )
+}
+
+fn start_direct_call_to_person(
+    state: &mut TeamsApp,
+    person_id: &str,
+    display_name: String,
+) -> Task<AppMessage> {
+    if state.native_call.is_some() {
+        return Task::none();
+    }
+    let Some(peer_guid) = avatars::person_id(person_id) else {
+        state.status = tr("Could not identify the contact for this call.").into();
+        return Task::none();
+    };
+    let Some(owner_guid) = avatars::person_id(&state.user_id) else {
+        state.status = tr("Could not identify the contact for this call.").into();
+        return Task::none();
+    };
+    if peer_guid == owner_guid {
+        state.status = tr("Could not identify the contact for this call.").into();
+        return Task::none();
+    }
+    let thread_id = state
+        .chats
+        .iter()
+        .find(|chat| {
+            !chat.is_group
+                && chat
+                    .person_id
+                    .as_deref()
+                    .and_then(avatars::person_id)
+                    .as_deref()
+                    == Some(peer_guid.as_str())
+        })
+        .map(|chat| chat.id.clone())
+        .unwrap_or_else(|| {
+            let (a, b) = if owner_guid <= peer_guid {
+                (&owner_guid, &peer_guid)
+            } else {
+                (&peer_guid, &owner_guid)
+            };
+            format!("19:{a}_{b}@unq.gbl.spaces")
+        });
+    let Ok(target) = meeting::JoinLink::chat(&thread_id, Some(&peer_guid)) else {
+        state.status = tr("This chat does not have a supported call target.").into();
+        return Task::none();
+    };
+    let task = open_meeting_entry(state, target.browser_url().to_owned(), display_name);
+    if let Some(join) = state.prejoin.as_mut() {
+        join.chat_target = Some(target);
+        join.editing_link = false;
+    }
+    task
 }
 
 fn focus_call_window(state: &TeamsApp) -> Task<AppMessage> {
@@ -11417,6 +11501,7 @@ fn apply_trouter_event(state: &mut TeamsApp, event: ost::event_hub::TrouterEvent
                 state.trouter_connected = true;
                 state.realtime_chat_dirty = true;
                 state.realtime_activity_dirty = true;
+                state.realtime_call_history_dirty = true;
                 state.realtime_history_dirty_all = true;
                 state.group_members_dirty |= state.group_details_open;
             }
@@ -11431,6 +11516,7 @@ fn apply_trouter_event(state: &mut TeamsApp, event: ost::event_hub::TrouterEvent
         ost::event_hub::TrouterEventKind::MessageLoss => {
             state.realtime_chat_dirty = true;
             state.realtime_activity_dirty = true;
+            state.realtime_call_history_dirty = true;
             state.realtime_history_dirty_all = true;
             state.group_members_dirty |= state.group_details_open;
         }
@@ -11480,6 +11566,14 @@ fn apply_trouter_event(state: &mut TeamsApp, event: ost::event_hub::TrouterEvent
                     .any(|id| id == activity::FEED_CONVERSATION_ID)
             {
                 state.realtime_activity_dirty = true;
+            }
+            if event.payload_json.contains(call_history::FEED_CONVERSATION_ID)
+                || impact
+                    .conversation_ids
+                    .iter()
+                    .any(|id| id == call_history::FEED_CONVERSATION_ID)
+            {
+                state.realtime_call_history_dirty = true;
             }
             if impact.has_unscoped_message_change {
                 state.realtime_history_dirty_all = true;
@@ -14829,8 +14923,15 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 && state.sync_tick % 6 == 0;
             let chat_push_received = state.realtime_chat_dirty;
             let activity_push_received = state.realtime_activity_dirty;
+            let call_history_push_received = state.realtime_call_history_dirty;
             let history_push_received = selected_conversation_has_realtime_changes(state);
-            if !poll_due && !receipt_due && !chat_push_received && !activity_push_received && !history_push_received {
+            if !poll_due
+                && !receipt_due
+                && !chat_push_received
+                && !activity_push_received
+                && !call_history_push_received
+                && !history_push_received
+            {
                 return Task::batch([presence_task, calendar_task, desktop_actions]);
             }
             let mut tasks = vec![presence_task, calendar_task, desktop_actions];
@@ -14920,6 +15021,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             {
                 state.realtime_activity_dirty = false;
                 tasks.push(load_activity_feed_task(state, false));
+            }
+            if (call_history_push_received || (poll_due && state.section == Section::Calls))
+                && !state.call_history_loading
+                && state.session.is_some()
+            {
+                state.realtime_call_history_dirty = false;
+                tasks.push(load_call_history_task(state, false));
             }
             if history_push_received && messages_scheduled {
                 state.realtime_history_dirty_all = false;
@@ -16889,8 +16997,21 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if let Some(bm) = state.activity_horizons.read_bookmark_ms {
                 activity::apply_read_bookmark(&mut state.activity_items, bm);
             }
+            if !state.activity_locally_read_ids.is_empty() {
+                for item in &mut state.activity_items {
+                    if state.activity_locally_read_ids.contains(&item.id) {
+                        item.is_read = true;
+                    }
+                }
+            }
             let seen_task = if state.section == Section::Activity {
                 mark_activity_seen_task(state)
+            } else if state.section == Section::Chats && state.follow_tail {
+                if let Some(chat_id) = state.selected_chat.clone() {
+                    mark_chat_activities_read_task(state, &chat_id)
+                } else {
+                    Task::none()
+                }
             } else {
                 Task::none()
             };
@@ -16997,6 +17118,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             };
             let was_unread = !state.activity_items[index].is_read;
             state.activity_items[index].is_read = true;
+            if state.activity_locally_read_ids.len() >= 512 {
+                state.activity_locally_read_ids.clear();
+            }
+            state.activity_locally_read_ids.insert(id.clone());
             let item = state.activity_items[index].clone();
             state.selected_activity_id = Some(id.clone());
             let mut tasks = Vec::new();
@@ -17049,6 +17174,219 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             tasks.push(update_inner(state, AppMessage::SelectConversation(thread_id)));
             Task::batch(tasks)
+        }
+        AppMessage::RefreshCallHistory => load_call_history_task(state, false),
+        AppMessage::LoadMoreCallHistory => load_call_history_task(state, true),
+        AppMessage::CallHistoryLoaded(epoch, seq, append, Ok((session, items, next_before))) => {
+            if epoch != state.session_epoch || seq != state.call_history_sequence {
+                return Task::none();
+            }
+            state.session = Some(session);
+            state.call_history_loading = false;
+            state.call_history_loaded = true;
+            state.call_history_error = None;
+            state.call_history_before = next_before;
+            if append {
+                for item in items {
+                    if !state.call_history_items.iter().any(|existing| {
+                        existing.id == item.id
+                            || (!item.call_id.is_empty() && existing.call_id == item.call_id)
+                    }) {
+                        state.call_history_items.push(item);
+                    }
+                }
+            } else {
+                state.call_history_items = items;
+            }
+            Task::batch([state.avatar_tasks(), state.presence_refresh_task(false)])
+        }
+        AppMessage::CallHistoryLoaded(epoch, seq, _append, Err(error)) => {
+            if epoch != state.session_epoch || seq != state.call_history_sequence {
+                return Task::none();
+            }
+            state.call_history_loading = false;
+            state.call_history_error = Some(error);
+            Task::none()
+        }
+        AppMessage::SetCallHistoryFilter(filter) => {
+            state.call_history_filter = filter;
+            Task::none()
+        }
+        AppMessage::CallFromHistory(id) => {
+            let Some(item) = state
+                .call_history_items
+                .iter()
+                .find(|entry| entry.id == id)
+                .cloned()
+            else {
+                return Task::none();
+            };
+            if item.is_group {
+                let Some(thread_id) = item.thread_id.as_deref() else {
+                    return Task::none();
+                };
+                if state.native_call.is_some() {
+                    return Task::none();
+                }
+                let target = state
+                    .calendar_events
+                    .iter()
+                    .find_map(|event| {
+                        let url = event.join_url.as_deref()?;
+                        calendar::join_thread_id(url)
+                            .is_some_and(|t| t.eq_ignore_ascii_case(thread_id))
+                            .then(|| meeting::JoinLink::parse(url).ok())
+                            .flatten()
+                    })
+                    .or_else(|| meeting::JoinLink::group_meetup(thread_id).ok());
+                let Some(target) = target else {
+                    state.status = tr("This chat does not have a supported call target.").into();
+                    return Task::none();
+                };
+                let known_title = state
+                    .chats
+                    .iter()
+                    .find(|c| c.id == thread_id)
+                    .map(|c| c.title.as_str());
+                let subject = item.title(known_title);
+                let task = open_meeting_entry(state, target.browser_url().to_owned(), subject);
+                if let Some(join) = state.prejoin.as_mut() {
+                    join.chat_target = Some(target);
+                    join.editing_link = false;
+                }
+                return task;
+            }
+            let Some(peer_id) = item.peer_id.as_deref() else {
+                return Task::none();
+            };
+            let title = item.title(None);
+            start_direct_call_to_person(state, peer_id, title)
+        }
+        AppMessage::CallDialSearchChanged(query) => {
+            state.call_dial_query = query.clone();
+            state.call_dial_selected = None;
+            state.call_dial_sequence = state.call_dial_sequence.wrapping_add(1);
+            let trimmed = query.trim().to_owned();
+            if trimmed.len() < 2 {
+                state.call_dial_loading = false;
+                state.call_dial_results.clear();
+                return Task::none();
+            }
+            if state.demo_mode {
+                state.call_dial_loading = false;
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                return Task::none();
+            };
+            state.call_dial_loading = true;
+            let epoch = state.session_epoch;
+            let seq = state.call_dial_sequence;
+            Task::perform(
+                background::run(move || graph::search_people(session, &trimmed)),
+                move |result| AppMessage::CallDialSearchLoaded(epoch, seq, result),
+            )
+        }
+        AppMessage::CallDialSearchLoaded(epoch, seq, Ok((session, people))) => {
+            if epoch != state.session_epoch || seq != state.call_dial_sequence {
+                return Task::none();
+            }
+            state.session = Some(session);
+            state.call_dial_loading = false;
+            state.call_dial_results = people;
+            state.avatar_tasks()
+        }
+        AppMessage::CallDialSearchLoaded(epoch, seq, Err(_)) => {
+            if epoch != state.session_epoch || seq != state.call_dial_sequence {
+                return Task::none();
+            }
+            state.call_dial_loading = false;
+            state.call_dial_results.clear();
+            Task::none()
+        }
+        AppMessage::SelectQuickCallTarget(person) => {
+            state.call_dial_query = person.display_name.clone();
+            state.call_dial_selected = Some(person);
+            state.call_dial_results.clear();
+            state.avatar_tasks()
+        }
+        AppMessage::ClearQuickCallTarget => {
+            state.call_dial_selected = None;
+            state.call_dial_query.clear();
+            state.call_dial_results.clear();
+            Task::none()
+        }
+        AppMessage::StartQuickCall => {
+            let Some(person) = state.call_dial_selected.clone() else {
+                return Task::none();
+            };
+            start_direct_call_to_person(state, &person.id, person.display_name)
+        }
+        AppMessage::ToggleSpeedDialAdd => {
+            state.speed_dial_add_open = !state.speed_dial_add_open;
+            if !state.speed_dial_add_open {
+                state.speed_dial_query.clear();
+                state.speed_dial_results.clear();
+                state.speed_dial_loading = false;
+            }
+            Task::none()
+        }
+        AppMessage::SpeedDialSearchChanged(query) => {
+            state.speed_dial_query = query.clone();
+            state.speed_dial_sequence = state.speed_dial_sequence.wrapping_add(1);
+            let trimmed = query.trim().to_owned();
+            if trimmed.len() < 2 {
+                state.speed_dial_loading = false;
+                state.speed_dial_results.clear();
+                return Task::none();
+            }
+            if state.demo_mode {
+                state.speed_dial_loading = false;
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                return Task::none();
+            };
+            state.speed_dial_loading = true;
+            let epoch = state.session_epoch;
+            let seq = state.speed_dial_sequence;
+            Task::perform(
+                background::run(move || graph::search_people(session, &trimmed)),
+                move |result| AppMessage::SpeedDialSearchLoaded(epoch, seq, result),
+            )
+        }
+        AppMessage::SpeedDialSearchLoaded(epoch, seq, Ok((session, people))) => {
+            if epoch != state.session_epoch || seq != state.speed_dial_sequence {
+                return Task::none();
+            }
+            state.session = Some(session);
+            state.speed_dial_loading = false;
+            state.speed_dial_results = people;
+            state.avatar_tasks()
+        }
+        AppMessage::SpeedDialSearchLoaded(epoch, seq, Err(_)) => {
+            if epoch != state.session_epoch || seq != state.speed_dial_sequence {
+                return Task::none();
+            }
+            state.speed_dial_loading = false;
+            state.speed_dial_results.clear();
+            Task::none()
+        }
+        AppMessage::AddSpeedDialContact(person) => {
+            if !state.speed_dial_contacts.iter().any(|p| p.id == person.id) {
+                state.speed_dial_contacts.push(person);
+            }
+            state.speed_dial_add_open = false;
+            state.speed_dial_query.clear();
+            state.speed_dial_results.clear();
+            Task::batch([state.avatar_tasks(), state.presence_refresh_task(false)])
+        }
+        AppMessage::RemoveSpeedDialContact(id) => {
+            state.speed_dial_contacts.retain(|p| p.id != id);
+            Task::none()
+        }
+        AppMessage::CallSpeedDialContact(person) => {
+            start_direct_call_to_person(state, &person.id, person.display_name)
         }
         AppMessage::CopyMeetingInvite => {
             let link = state.prejoin.as_ref().and_then(|join| join.invitation().ok())
@@ -17327,6 +17665,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if let Some(client)=&state.native_call{client.set_screen_sharing(false);}
             if let Some(snapshot)=&mut state.native_call_snapshot{snapshot.phase=native_call::Phase::Ending;snapshot.camera_enabled=false;snapshot.screen_sharing=false;}
             if let Some(join)=&mut state.prejoin{join.local_frame=None;}
+            state.realtime_call_history_dirty = true;
             Task::none()
         }
         AppMessage::RefreshMeetingCameras => {
@@ -17524,6 +17863,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 if !state.activity_loaded && !state.activity_loading {
                     tasks.push(load_activity_feed_task(state, false));
                 }
+            }
+            if section == Section::Calls && !state.call_history_loaded && !state.call_history_loading {
+                tasks.push(load_call_history_task(state, false));
             }
             if section == Section::Calendar && !state.calendar_loaded && !state.calendar_loading {
                 tasks.push(load_calendar_page_task(state, false));
@@ -19118,6 +19460,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.activity_items.clear();
             state.activity_before = None;
             state.activity_horizons = activity::ActivityHorizons::default();
+            state.activity_locally_read_ids.clear();
             state.activity_loading = false;
             state.activity_loaded = false;
             state.activity_error = None;
@@ -19126,6 +19469,25 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.activity_sequence = state.activity_sequence.wrapping_add(1);
             state.activity_menu_open = false;
             state.realtime_activity_dirty = false;
+            state.call_history_items.clear();
+            state.call_history_before = None;
+            state.call_history_loading = false;
+            state.call_history_loaded = false;
+            state.call_history_error = None;
+            state.call_history_filter = call_history::CallHistoryFilter::All;
+            state.call_history_sequence = state.call_history_sequence.wrapping_add(1);
+            state.realtime_call_history_dirty = false;
+            state.call_dial_query.clear();
+            state.call_dial_results.clear();
+            state.call_dial_loading = false;
+            state.call_dial_sequence = state.call_dial_sequence.wrapping_add(1);
+            state.call_dial_selected = None;
+            state.speed_dial_contacts.clear();
+            state.speed_dial_add_open = false;
+            state.speed_dial_query.clear();
+            state.speed_dial_results.clear();
+            state.speed_dial_loading = false;
+            state.speed_dial_sequence = state.speed_dial_sequence.wrapping_add(1);
             state.global_people_sequence = state.global_people_sequence.wrapping_add(1);
             state.global_people_results.clear();
             state.global_people_error = None;
@@ -19205,17 +19567,18 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.restore_draft();
             let drafts_task = Task::batch([state.load_drafts(),state.load_chat_organization()]);
             let activity_task = load_activity_feed_task(state, false);
+            let call_history_task = load_call_history_task(state, false);
             state.chat_messages_loaded_for = None;
 
             if state.section == Section::Teams && !state.teams_loaded {
                 if let Some(session) = state.session.clone() {
                     state.loading_teams = true;
-                    return Task::batch([drafts_task, presence_task, activity_task, load_teams_task(session)]);
+                    return Task::batch([drafts_task, presence_task, activity_task, call_history_task, load_teams_task(session)]);
                 }
             }
 
             if state.section != Section::Chats {
-                return Task::batch([drafts_task, presence_task, activity_task]);
+                return Task::batch([drafts_task, presence_task, activity_task, call_history_task]);
             }
 
             if let Some(chat_id) = state.selected_chat.clone() {
@@ -19229,10 +19592,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     drafts_task,
                     presence_task,
                     activity_task,
+                    call_history_task,
                     load_chat_messages_task(state, session, chat_id, user_id),
                 ])
             } else {
-                Task::batch([drafts_task, presence_task, activity_task])
+                Task::batch([drafts_task, presence_task, activity_task, call_history_task])
             }
         }
         AppMessage::ChatsLoaded(Err(error)) => {
@@ -20770,6 +21134,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.activity_items.clear();
             state.activity_before = None;
             state.activity_horizons = activity::ActivityHorizons::default();
+            state.activity_locally_read_ids.clear();
             state.activity_loading = false;
             state.activity_loaded = false;
             state.activity_error = None;
@@ -20778,6 +21143,25 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.activity_sequence = state.activity_sequence.wrapping_add(1);
             state.activity_menu_open = false;
             state.realtime_activity_dirty = false;
+            state.call_history_items.clear();
+            state.call_history_before = None;
+            state.call_history_loading = false;
+            state.call_history_loaded = false;
+            state.call_history_error = None;
+            state.call_history_filter = call_history::CallHistoryFilter::All;
+            state.call_history_sequence = state.call_history_sequence.wrapping_add(1);
+            state.realtime_call_history_dirty = false;
+            state.call_dial_query.clear();
+            state.call_dial_results.clear();
+            state.call_dial_loading = false;
+            state.call_dial_sequence = state.call_dial_sequence.wrapping_add(1);
+            state.call_dial_selected = None;
+            state.speed_dial_contacts.clear();
+            state.speed_dial_add_open = false;
+            state.speed_dial_query.clear();
+            state.speed_dial_results.clear();
+            state.speed_dial_loading = false;
+            state.speed_dial_sequence = state.speed_dial_sequence.wrapping_add(1);
             state.presence = presence::Store::default();
             state.status_note_open = false;
             state.status_note_saving = false;
@@ -22928,6 +23312,7 @@ fn live_table_composer<'a>(
     draft: &'a str,
     formatting: &message_body::ComposerFormatting,
     code_editors: &'a [text_editor::Content],
+    code_language_pickers: &'a [iced::widget::combo_box::State<message_body::CodeLanguage>],
     size: u32,
     max_height: f32,
 ) -> Element<'a, AppMessage> {
@@ -22966,8 +23351,10 @@ fn live_table_composer<'a>(
                 blocks.push(draft_table_grid(&lines[start..end], start, columns, size, &mut first_cell));
             }
             ComposerSegment::Code { index, language, .. } => {
-                if let Some(editor) = code_editors.get(index) {
-                    blocks.push(draft_code_box(editor, &language, index, size));
+                if let (Some(editor), Some(picker)) =
+                    (code_editors.get(index), code_language_pickers.get(index))
+                {
+                    blocks.push(draft_code_box(editor, picker, &language, index, size));
                 }
             }
         }
@@ -22987,14 +23374,26 @@ fn live_table_composer<'a>(
         .into()
 }
 
-fn draft_code_box<'a>(editor: &'a text_editor::Content, language: &str, index: usize, size: u32) -> Element<'a, AppMessage> {
+fn draft_code_box<'a>(
+    editor: &'a text_editor::Content,
+    language_picker: &'a iced::widget::combo_box::State<message_body::CodeLanguage>,
+    language: &str,
+    index: usize,
+    size: u32,
+) -> Element<'a, AppMessage> {
     let selected = message_body::CodeLanguage::from_id(language);
     container(column![
-        pick_list(message_body::CodeLanguage::ALL, Some(selected), move |language| AppMessage::SetDraftCodeLanguage { index, language })
-            .width(220)
-            .padding([6, 10])
-            .text_size(13)
-            .style(appearance::ui_pick_list()),
+        iced::widget::combo_box(
+            language_picker,
+            tr("Select language"),
+            Some(&selected),
+            move |language| AppMessage::SetDraftCodeLanguage { index, language },
+        )
+        .width(220)
+        .padding([6, 10])
+        .size(13)
+        .input_style(ui_input(true))
+        .menu_style(appearance::ui_combo_menu()),
         text_editor::TextEditor::new(editor)
             .id(format!("draft-code-{index}"))
             .placeholder(tr("Write code"))
@@ -23312,7 +23711,7 @@ fn view_impl(state: &TeamsApp) -> Element<'_, AppMessage> {
                     }
                     Section::Teams => state.team_view(iced::Size::new(width, size.height), compact),
                     Section::Calendar => state.calendar_view(),
-                    Section::Calls => state.calls_view(),
+                    Section::Calls => state.calls_view(width),
                     _ => state.section_placeholder(),
                 }
             };
@@ -24066,6 +24465,94 @@ mod tests {
         // Mark all read clears remaining unread count
         let _ = update_inner(&mut state, AppMessage::MarkAllActivityRead);
         assert_eq!(activity::unread_count(&state.activity_items), 0);
+    }
+
+    #[test]
+    fn calls_history_filters_and_speed_dial_state() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.section = Section::Calls;
+        let person = PersonSearchResult {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            display_name: "Ana Paula".into(),
+            email: "ana@example.com".into(),
+            job_title: None,
+        };
+        let _ = update_inner(&mut state, AppMessage::AddSpeedDialContact(person.clone()));
+        assert_eq!(state.speed_dial_contacts.len(), 1);
+        let _ = update_inner(&mut state, AppMessage::AddSpeedDialContact(person.clone()));
+        assert_eq!(state.speed_dial_contacts.len(), 1); // deduped
+        let _ = update_inner(
+            &mut state,
+            AppMessage::SetCallHistoryFilter(call_history::CallHistoryFilter::Missed),
+        );
+        assert_eq!(state.call_history_filter, call_history::CallHistoryFilter::Missed);
+        let _ = update_inner(
+            &mut state,
+            AppMessage::RemoveSpeedDialContact(person.id.clone()),
+        );
+        assert!(state.speed_dial_contacts.is_empty());
+    }
+
+    #[test]
+    fn viewing_chat_marks_matching_message_and_reaction_activities_read() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.section = Section::Chats;
+        state.window_focused = true;
+        state.follow_tail = true;
+        let chat_id = "19:me_peer@unq.gbl.spaces".to_owned();
+        state.selected_chat = Some(chat_id.clone());
+        state.messages = vec![GraphMessage {
+            id: "1796908380000".into(),
+            author: "Ana Paula".into(),
+            body: "Oi".into(),
+            ..Default::default()
+        }];
+        // Even if the chat itself is already at read frontier (e.g. only a reaction arrived),
+        // viewing it must mark matching reaction & mention activities read.
+        state
+            .read_frontiers
+            .insert(chat_id.clone(), "1796908380000".into());
+        state.activity_items = vec![
+            activity::ActivityItem {
+                id: "act-react".into(),
+                timestamp: "2026-12-10T13:13:00Z".into(),
+                arrival_ms: 1_796_908_380_000,
+                version_ms: 1_796_908_380_000,
+                time_label: "10:13".into(),
+                actor_id: None,
+                actor_name: "Ana Paula".into(),
+                kind: activity::ActivityKind::Reaction("heart".into()),
+                preview: "Oi".into(),
+                source_thread_id: Some(chat_id.clone()),
+                source_message_id: Some("1796908380000".into()),
+                source_thread_topic: None,
+                source_reply_chain_id: None,
+                is_read: false,
+            },
+            activity::ActivityItem {
+                id: "act-other-chat".into(),
+                timestamp: "2026-12-10T13:12:00Z".into(),
+                arrival_ms: 1_796_908_320_000,
+                version_ms: 1_796_908_320_000,
+                time_label: "10:12".into(),
+                actor_id: None,
+                actor_name: "Bruno Costa".into(),
+                kind: activity::ActivityKind::MentionPerson,
+                preview: "Outro chat".into(),
+                source_thread_id: Some("19:other@thread.v2".into()),
+                source_message_id: Some("1796908320000".into()),
+                source_thread_topic: Some("Outro".into()),
+                source_reply_chain_id: None,
+                is_read: false,
+            },
+        ];
+
+        let _ = mark_chat_read_task(&mut state, &chat_id);
+        assert!(state.activity_items[0].is_read);
+        assert!(!state.activity_items[1].is_read);
+        assert_eq!(activity::unread_count(&state.activity_items), 1);
     }
 
     #[test]
@@ -29427,7 +29914,13 @@ mod tests {
         assert_eq!(state.code_editors[0].text(), state.draft);
         assert_eq!(state.composer_content.text(), state.draft);
         let html = message_body::Document::from_editor(&state.draft, &state.active_formatting()).to_html();
-        assert!(html.contains("itemid=\"python\""));
+        assert!(html.contains("itemtype=\"http://schema.skype.com/CodeBlockEditor\""));
+        assert!(html.contains("class=\"language-python\""));
+        assert!(html.contains("print(&#39;ok&#39;)<br/>x"));
+        let reparsed = message_body::Document::from_html(&html).expect("code block parses");
+        assert_eq!(reparsed.blocks[0].code_language, "python");
+        let reparsed_text: String = reparsed.blocks[0].runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(reparsed_text, "print('ok')\nx");
     }
 
     #[test]
