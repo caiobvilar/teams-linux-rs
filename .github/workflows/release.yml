@@ -46,6 +46,7 @@ jobs:
             libssl-dev \
             libpipewire-0.3-dev \
             libglib2.0-dev \
+            libva-dev \
             libclang-dev \
             unzip \
             desktop-file-utils \
