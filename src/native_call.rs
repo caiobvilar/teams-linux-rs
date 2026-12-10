@@ -189,6 +189,14 @@ pub struct Snapshot {
     pub roster: Vec<crate::call_roster::RosterFace>,
     pub admission_state: AdmissionState,
     pub chat_target: Option<crate::meeting::ChatTarget>,
+    pub can_raise_hand: bool,
+    pub can_react: bool,
+    pub hand_raised: bool,
+    pub hand_pending: bool,
+    pub hand_failed: bool,
+    pub can_moderate_hands: bool,
+    pub reaction_failed: bool,
+    pub live_reactions: Vec<crate::call_reactions::LiveReaction>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -212,6 +220,14 @@ impl Default for Snapshot {
             roster: Vec::new(),
             admission_state: AdmissionState::Idle,
             chat_target: None,
+            can_raise_hand: false,
+            can_react: false,
+            hand_raised: false,
+            hand_pending: false,
+            hand_failed: false,
+            can_moderate_hands: false,
+            reaction_failed: false,
+            live_reactions: Vec::new(),
         }
     }
 }
@@ -291,6 +307,25 @@ struct ShareCommand {
     parent: Option<PortalParent>,
 }
 
+enum HandCommand {
+    SetOwn { raised: bool, skin_tone: Option<u8> },
+    LowerParticipant(String),
+    LowerAll,
+}
+
+#[derive(Clone, Copy)]
+enum HandOpKind {
+    RaiseOwn,
+    LowerOwn,
+    LowerOther,
+    LowerAll,
+}
+
+struct ReactionCommand {
+    kind: crate::call_reactions::MeetingReactionKind,
+    skin_tone: Option<u8>,
+}
+
 pub struct Client {
     pub video:crate::call_video::Control,
     pub key: CallKey,
@@ -299,6 +334,8 @@ pub struct Client {
     mute: watch::Sender<bool>,
     volume: watch::Sender<u8>,
     admit_commands: mpsc::Sender<String>,
+    hand_commands: mpsc::Sender<HandCommand>,
+    reaction_commands: mpsc::Sender<ReactionCommand>,
     camera_commands: watch::Sender<CameraCommand>,
     share_commands: watch::Sender<ShareCommand>,
     microphone: crate::call_microphone::Microphone,
@@ -467,6 +504,8 @@ impl Client {
         let (mute, commands) = watch::channel(true);
         let (volume, volume_commands) = watch::channel(100);
         let (admit_commands, admit_requests) = mpsc::channel(4);
+        let (hand_commands, hand_requests) = mpsc::channel(4);
+        let (reaction_commands, reaction_requests) = mpsc::channel(8);
         let (camera_commands, camera_requests) = watch::channel(CameraCommand {
             generation: u64::from(video.enabled()),
             enabled: video.enabled(),
@@ -500,6 +539,8 @@ impl Client {
                     commands,
                     volume_commands,
                     admit_requests,
+                    hand_requests,
+                    reaction_requests,
                     camera_requests,
                     share_requests,
                     &updates,
@@ -523,6 +564,8 @@ impl Client {
             mute,
             volume,
             admit_commands,
+            hand_commands,
+            reaction_commands,
             camera_commands,
             share_commands,
             microphone,
@@ -555,6 +598,8 @@ impl Client {
         let (mute, commands) = watch::channel(true);
         let (volume, volume_commands) = watch::channel(100);
         let (admit_commands, admit_requests) = mpsc::channel(4);
+        let (hand_commands, hand_requests) = mpsc::channel(4);
+        let (reaction_commands, reaction_requests) = mpsc::channel(8);
         let (camera_commands, camera_requests) = watch::channel(CameraCommand {
             generation: u64::from(video.enabled()), enabled: video.enabled(),
         });
@@ -586,6 +631,8 @@ impl Client {
                     commands,
                     volume_commands,
                     admit_requests,
+                    hand_requests,
+                    reaction_requests,
                     camera_requests,
                     share_requests,
                     &updates,
@@ -609,6 +656,8 @@ impl Client {
             mute,
             volume,
             admit_commands,
+            hand_commands,
+            reaction_commands,
             camera_commands,
             share_commands,
             microphone,
@@ -687,6 +736,40 @@ impl Client {
         }
         self.admit_commands
             .try_send(participant_id.to_owned())
+            .is_ok()
+    }
+    pub fn set_hand_raised(&self, raised: bool, skin_tone: Option<u8>) -> bool {
+        self.hand_commands
+            .try_send(HandCommand::SetOwn {
+                raised,
+                skin_tone: skin_tone.filter(|tone| *tone <= 5),
+            })
+            .is_ok()
+    }
+    pub fn lower_participant_hand(&self, participant_id: &str) -> bool {
+        if participant_id.trim().is_empty()
+            || participant_id.len() > 512
+            || participant_id.chars().any(char::is_control)
+        {
+            return false;
+        }
+        self.hand_commands
+            .try_send(HandCommand::LowerParticipant(participant_id.to_owned()))
+            .is_ok()
+    }
+    pub fn lower_all_hands(&self) -> bool {
+        self.hand_commands.try_send(HandCommand::LowerAll).is_ok()
+    }
+    pub fn send_reaction(
+        &self,
+        kind: crate::call_reactions::MeetingReactionKind,
+        skin_tone: Option<u8>,
+    ) -> bool {
+        self.reaction_commands
+            .try_send(ReactionCommand {
+                kind,
+                skin_tone: skin_tone.filter(|tone| *tone <= 5),
+            })
             .is_ok()
     }
     pub async fn completed(mut updates: watch::Receiver<Snapshot>) {
@@ -794,6 +877,8 @@ async fn drive(
     mut commands: watch::Receiver<bool>,
     mut volume_commands: watch::Receiver<u8>,
     mut admit_commands: mpsc::Receiver<String>,
+    mut hand_commands: mpsc::Receiver<HandCommand>,
+    mut reaction_commands: mpsc::Receiver<ReactionCommand>,
     mut camera_commands: watch::Receiver<CameraCommand>,
     mut share_commands: watch::Receiver<ShareCommand>,
     updates: &watch::Sender<Snapshot>,
@@ -1131,8 +1216,16 @@ async fn drive(
         #[cfg(feature = "libwebrtc-av")]
         if let Some(gate) = waiting.session.webrtc_gate(&key) { microphone.attach_webrtc(gate); }
         crate::call_diagnostics::phase(Phase::Connected);
-        updates.send_modify(|state|{state.phase=Phase::Connected;state.can_mute=waiting.session.mute_supported();});
-        active(&hub,&mut subscription,&mut waiting,&key,live.as_ref().unwrap(),Some(keepalive),false,uses_mixer,&mut commands,&mut volume_commands,&mut admit_commands,&mut camera_commands,&mut share_commands,&addresses,&callbacks,updates,microphone,&mut roster,pending_negotiations,pending_negotiation_bytes).await
+        updates.send_modify(|state|{
+            state.phase=Phase::Connected;
+            state.can_mute=waiting.session.mute_supported();
+            state.can_raise_hand=waiting.session.raise_hand_supported();
+            state.can_react=waiting.session.reactions_supported();
+            let (raised, _) = roster.self_hand_state();
+            state.hand_raised=raised;
+            state.can_moderate_hands=roster.self_can_moderate_hands();
+        });
+        active(&hub,&mut subscription,&mut waiting,&key,live.as_ref().unwrap(),Some(keepalive),false,uses_mixer,&mut commands,&mut volume_commands,&mut admit_commands,&mut hand_commands,&mut reaction_commands,&mut camera_commands,&mut share_commands,&addresses,&callbacks,updates,microphone,&mut roster,pending_negotiations,pending_negotiation_bytes).await
     }.await;
     cleanup(&mut waiting, &key, &mut live, false, updates).await;
     if subscription.stop.reason() != StopReason::Running {
@@ -1233,6 +1326,8 @@ async fn drive_incoming(
     mut commands: watch::Receiver<bool>,
     mut volume_commands: watch::Receiver<u8>,
     mut admit_commands: mpsc::Receiver<String>,
+    mut hand_commands: mpsc::Receiver<HandCommand>,
+    mut reaction_commands: mpsc::Receiver<ReactionCommand>,
     mut camera_commands: watch::Receiver<CameraCommand>,
     mut share_commands: watch::Receiver<ShareCommand>,
     updates: &watch::Sender<Snapshot>,
@@ -1521,6 +1616,11 @@ async fn drive_incoming(
                 // an incoming 1:1 attach response did not supply an
                 // updateEndpointState URL (prevents getting stuck muted).
                 state.can_mute = true;
+                state.can_raise_hand = attached.waiting.session.raise_hand_supported();
+                state.can_react = attached.waiting.session.reactions_supported();
+                let (raised, _) = roster.self_hand_state();
+                state.hand_raised = raised;
+                state.can_moderate_hands = roster.self_can_moderate_hands();
             });
             active(
                 &hub,
@@ -1534,6 +1634,8 @@ async fn drive_incoming(
                 &mut commands,
                 &mut volume_commands,
                 &mut admit_commands,
+                &mut hand_commands,
+                &mut reaction_commands,
                 &mut camera_commands,
                 &mut share_commands,
                 &addresses,
@@ -1667,7 +1769,13 @@ fn publish_roster(roster: &crate::call_roster::Roster, updates: &watch::Sender<S
     let without_endpoints = faces.iter()
         .filter(|face| !face.is_self && !face.admission_known && !face.has_endpoints).count();
     crate::live_trace::record("call_roster_candidates", 0, waiting, without_endpoints);
-    updates.send_modify(|state| state.roster = faces);
+    let (self_hand_raised, _) = roster.self_hand_state();
+    let can_moderate_hands = roster.self_can_moderate_hands();
+    updates.send_modify(|state| {
+        state.roster = faces;
+        state.hand_raised = self_hand_raised;
+        state.can_moderate_hands = can_moderate_hands;
+    });
 }
 
 fn apply_update(
@@ -1679,12 +1787,7 @@ fn apply_update(
     if body.get("conversationController").is_none() {
         return Ok(());
     }
-    let projected = serde_json::json!({"conversationController":body.get("conversationController"),"sequenceNumber":body.get("sequenceNumber"),"links":{
-        "leave":body.pointer("/links/leave"),"updateEndpointState":body.pointer("/links/updateEndpointState"),"unmute":body.pointer("/links/unmute")}});
-    let mut projected = projected;
-    if projected["sequenceNumber"].is_null() {
-        projected.as_object_mut().unwrap().remove("sequenceNumber");
-    }
+    let projected = crate::call_session::project_control_update(body);
     waiting
         .session
         .apply_conversation_update_detailed(
@@ -2043,6 +2146,8 @@ async fn active(
     commands: &mut watch::Receiver<bool>,
     volume_commands: &mut watch::Receiver<u8>,
     admit_commands: &mut mpsc::Receiver<String>,
+    hand_commands: &mut mpsc::Receiver<HandCommand>,
+    reaction_commands: &mut mpsc::Receiver<ReactionCommand>,
     camera_commands: &mut watch::Receiver<CameraCommand>,
     share_commands: &mut watch::Receiver<ShareCommand>,
     addresses: &[std::net::IpAddr],
@@ -2070,6 +2175,10 @@ async fn active(
     let mut mute_job = None;
     let mut server_unmute_job: Option<Pin<Box<dyn Future<Output=Result<serde_json::Value,ControlError>> + Send>>> = None;
     let mut unmute_confirmation_deadline: Option<tokio::time::Instant> = None;
+    let mut own_hand_state_id: Option<String> = roster.self_hand_state().1;
+    let mut hand_job: Option<Pin<Box<dyn Future<Output = (HandOpKind, Result<serde_json::Value, ControlError>)> + Send>>> = None;
+    let mut reaction_job: Option<Pin<Box<dyn Future<Output = (String, crate::call_reactions::MeetingReactionKind, Option<u8>, Result<serde_json::Value, ControlError>)> + Send>>> = None;
+    let mut reaction_feed = crate::call_reactions::ReactionFeed::default();
     let mut own_audio_seen = false;
     let mut server_blocked = false;
     let mut renegotiation_job = None;
@@ -2560,17 +2669,58 @@ async fn active(
             event=subscription.next()=>{
                 let Some(event)=event else{return stopped(subscription);};
                 note_roster(roster, updates, &event);
+                if event.kind == CallbackKind::RosterUpdate {
+                    let (raised, state_id) = roster.self_hand_state();
+                    if raised {
+                        if state_id.is_some() {
+                            own_hand_state_id = state_id;
+                        }
+                    } else if hand_job.is_none() {
+                        own_hand_state_id = None;
+                    }
+                }
                 match event.kind {
                     CallbackKind::CallEnd|CallbackKind::ConversationEnd=>{crate::call_diagnostics::remote_end(&event.body,false);crate::live_trace::record("call_remote_end_connected",0,event.kind as usize,0);live.request_stop();let _=waiting.session.release_locally(key).await;return Ok(());},
                     CallbackKind::ConversationUpdate => {
                         let had_mute = waiting.session.mute_supported();
                         apply_update(waiting, key, &event.body)?;
                         let can_mute = waiting.session.mute_supported();
-                        if can_mute != had_mute {
-                            updates.send_modify(|state| state.can_mute = local_mute_allowed || can_mute);
-                            if can_mute && !microphone.latest().muted && microphone.is_muted() {
-                                confirmed = None;
-                                commands.mark_changed();
+                        let can_raise_hand = waiting.session.raise_hand_supported();
+                        let can_react = waiting.session.reactions_supported();
+                        updates.send_modify(|state| {
+                            state.can_mute = local_mute_allowed || can_mute;
+                            state.can_raise_hand = can_raise_hand;
+                            state.can_react = can_react;
+                        });
+                        if can_mute != had_mute && can_mute && !microphone.latest().muted && microphone.is_muted() {
+                            confirmed = None;
+                            commands.mark_changed();
+                        }
+                    },
+                    CallbackKind::ReceiveMessage => {
+                        let incoming = crate::call_reactions::parse_incoming_reactions(&event.body);
+                        if !incoming.is_empty() {
+                            let now = std::time::Instant::now();
+                            let mut changed = false;
+                            let self_id = waiting.session.participant().id.as_str();
+                            let self_name = waiting.session.participant().display_name.as_str();
+                            for item in incoming {
+                                let (resolved_id, mut label) = roster.resolve_sender(
+                                    &item.participant_id,
+                                    item.endpoint_participant_id.as_deref(),
+                                );
+                                if label.is_empty() && resolved_id.eq_ignore_ascii_case(self_id) {
+                                    label = self_name.to_owned();
+                                }
+                                let mut normalized = item;
+                                normalized.participant_id = resolved_id;
+                                if reaction_feed.push_incoming(normalized, label, now) {
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let snapshot_reactions = reaction_feed.snapshot();
+                                updates.send_modify(|state| state.live_reactions = snapshot_reactions);
                             }
                         }
                     },
@@ -2658,6 +2808,10 @@ async fn active(
                 if unmute_confirmation_deadline.is_some_and(|deadline|tokio::time::Instant::now()>=deadline) {
                     unmute_confirmation_deadline=None;
                     updates.send_modify(|s|{s.mute_pending=false;s.command_failed=true;});
+                }
+                if reaction_feed.prune(std::time::Instant::now()) {
+                    let remaining = reaction_feed.snapshot();
+                    updates.send_modify(|state| state.live_reactions = remaining);
                 }
                 if live.is_finished() || live.failure().is_some(){return Err(live.failure().map(audio_fault).unwrap_or(Fault::Audio));}
                 if hub.context().is_none(){return Err(Fault::Transport);}
@@ -2975,6 +3129,178 @@ async fn active(
                         updates.send_modify(|state|state.admission_state=AdmissionState::Failed);
                     },
                     _=>{},
+                }
+            },
+            command=hand_commands.recv(),if hand_job.is_none()=>{
+                if let Some(command) = command {
+                    let prepared = match command {
+                        HandCommand::SetOwn { raised: true, skin_tone } => {
+                            waiting
+                                .session
+                                .publish_raise_hand_request(key, skin_tone)
+                                .map(|req| (HandOpKind::RaiseOwn, req))
+                        }
+                        HandCommand::SetOwn { raised: false, .. } => {
+                            let state_id = own_hand_state_id
+                                .clone()
+                                .or_else(|| roster.self_hand_state().1);
+                            match state_id {
+                                Some(id) => waiting
+                                    .session
+                                    .remove_state_request(key, vec![id])
+                                    .map(|req| (HandOpKind::LowerOwn, req)),
+                                None => Err(crate::call_session::SessionError::InvalidUpdate),
+                            }
+                        }
+                        HandCommand::LowerParticipant(participant_id) => {
+                            if !roster.self_can_moderate_hands() {
+                                Err(crate::call_session::SessionError::InvalidUpdate)
+                            } else if let Some(id) = roster.participant_hand_state_id(&participant_id) {
+                                waiting
+                                    .session
+                                    .remove_state_request(key, vec![id])
+                                    .map(|req| (HandOpKind::LowerOther, req))
+                            } else {
+                                Err(crate::call_session::SessionError::InvalidUpdate)
+                            }
+                        }
+                        HandCommand::LowerAll => {
+                            if !roster.self_can_moderate_hands() {
+                                Err(crate::call_session::SessionError::InvalidUpdate)
+                            } else {
+                                waiting
+                                    .session
+                                    .remove_all_hands_request(key)
+                                    .map(|req| (HandOpKind::LowerAll, req))
+                            }
+                        }
+                    };
+                    match prepared {
+                        Ok((op_kind, (transport, url, payload))) => {
+                            updates.send_modify(|state| {
+                                state.hand_pending = true;
+                                state.hand_failed = false;
+                            });
+                            hand_job = Some(Box::pin(async move {
+                                let res = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    transport.post_json(&url, &payload),
+                                )
+                                .await
+                                .unwrap_or(Err(ControlError::TimedOut));
+                                (op_kind, res)
+                            }));
+                        }
+                        Err(_) => {
+                            updates.send_modify(|state| {
+                                state.hand_pending = false;
+                                state.hand_failed = true;
+                            });
+                        }
+                    }
+                }
+            },
+            result=async { match &mut hand_job { Some(job) => job.await, None => std::future::pending().await } }=>{
+                hand_job = None;
+                let (op_kind, outcome) = result;
+                match outcome {
+                    Ok(body) => {
+                        match op_kind {
+                            HandOpKind::RaiseOwn => {
+                                if let Some(id) = crate::call_reactions::parse_publish_state_id(&body) {
+                                    own_hand_state_id = Some(id);
+                                }
+                                updates.send_modify(|state| {
+                                    state.hand_raised = true;
+                                    state.hand_pending = false;
+                                    state.hand_failed = false;
+                                });
+                            }
+                            HandOpKind::LowerOwn => {
+                                own_hand_state_id = None;
+                                updates.send_modify(|state| {
+                                    state.hand_raised = false;
+                                    state.hand_pending = false;
+                                    state.hand_failed = false;
+                                });
+                            }
+                            HandOpKind::LowerAll => {
+                                own_hand_state_id = None;
+                                updates.send_modify(|state| {
+                                    state.hand_raised = false;
+                                    state.hand_pending = false;
+                                    state.hand_failed = false;
+                                });
+                            }
+                            HandOpKind::LowerOther => {
+                                updates.send_modify(|state| {
+                                    state.hand_pending = false;
+                                    state.hand_failed = false;
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        updates.send_modify(|state| {
+                            state.hand_pending = false;
+                            state.hand_failed = true;
+                        });
+                    }
+                }
+            },
+            command=reaction_commands.recv(),if reaction_job.is_none()=>{
+                if let Some(command) = command {
+                    let reaction_id = native_id();
+                    match waiting.session.send_reaction_request(
+                        key,
+                        command.kind,
+                        command.skin_tone,
+                        &reaction_id,
+                        callbacks,
+                    ) {
+                        Ok((transport, url, payload)) => {
+                            updates.send_modify(|state| state.reaction_failed = false);
+                            let kind = command.kind;
+                            let skin_tone = command.skin_tone;
+                            reaction_job = Some(Box::pin(async move {
+                                let res = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    transport.post_json(&url, &payload),
+                                )
+                                .await
+                                .unwrap_or(Err(ControlError::TimedOut));
+                                (reaction_id, kind, skin_tone, res)
+                            }));
+                        }
+                        Err(_) => {
+                            updates.send_modify(|state| state.reaction_failed = true);
+                        }
+                    }
+                }
+            },
+            result=async { match &mut reaction_job { Some(job) => job.await, None => std::future::pending().await } }=>{
+                reaction_job = None;
+                let (reaction_id, kind, skin_tone, outcome) = result;
+                match outcome {
+                    Ok(_) => {
+                        let participant = waiting.session.participant();
+                        reaction_feed.record_local_sent(
+                            &reaction_id,
+                            participant.id.clone(),
+                            participant.display_name.clone(),
+                            kind,
+                            skin_tone,
+                            std::time::Instant::now(),
+                        );
+                        let snapshot_reactions = reaction_feed.snapshot();
+                        updates.send_modify(|state| {
+                            state.reaction_failed = false;
+                            state.live_reactions = snapshot_reactions;
+                        });
+                    }
+                    Err(_) => {
+                        updates.send_modify(|state| state.reaction_failed = true);
+                    }
                 }
             },
             changed=volume_commands.changed()=>{

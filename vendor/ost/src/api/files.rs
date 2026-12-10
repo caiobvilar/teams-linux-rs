@@ -873,8 +873,33 @@ pub async fn upload_file_data_idem(
         client_message_id,
         verify_first,
         None,
+        UploadOptions::default(),
     )
     .await
+}
+
+/// Target recipient for granting OneDrive permissions on a chat file upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileRecipient {
+    Email(String),
+    ObjectId(String),
+}
+
+impl FileRecipient {
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Email(email) => serde_json::json!({ "email": email }),
+            Self::ObjectId(id) => serde_json::json!({ "objectId": id }),
+        }
+    }
+}
+
+/// Optional parameters for chat/channel file uploads.
+#[derive(Clone, Debug, Default)]
+pub struct UploadOptions<'a> {
+    pub caption_html: Option<&'a str>,
+    pub recipients: &'a [FileRecipient],
+    pub skip_sharing: bool,
 }
 
 /// Idempotent file upload that verifies the exact bytes read by the uploader
@@ -888,6 +913,31 @@ pub async fn upload_file_data_idem_verified(
     verify_first: bool,
     expected_sha256: &str,
 ) -> Result<SharedFile> {
+    upload_file_data_idem_verified_with_options(
+        client,
+        chat_id,
+        local_path,
+        progress,
+        client_message_id,
+        verify_first,
+        expected_sha256,
+        UploadOptions::default(),
+    )
+    .await
+}
+
+/// Idempotent verified upload with optional message caption HTML and chat
+/// recipients to grant OneDrive access before publishing the message.
+pub async fn upload_file_data_idem_verified_with_options(
+    client: &TeamsClient,
+    chat_id: &str,
+    local_path: &str,
+    progress: Option<&UploadProgress<'_>>,
+    client_message_id: &str,
+    verify_first: bool,
+    expected_sha256: &str,
+    options: UploadOptions<'_>,
+) -> Result<SharedFile> {
     upload_file_data_idem_inner(
         client,
         chat_id,
@@ -896,6 +946,7 @@ pub async fn upload_file_data_idem_verified(
         client_message_id,
         verify_first,
         Some(expected_sha256),
+        options,
     )
     .await
 }
@@ -908,6 +959,7 @@ async fn upload_file_data_idem_inner(
     client_message_id: &str,
     verify_first: bool,
     expected_sha256: Option<&str>,
+    options: UploadOptions<'_>,
 ) -> Result<SharedFile> {
     let bytes = tokio::fs::read(local_path)
         .await
@@ -940,6 +992,7 @@ async fn upload_file_data_idem_inner(
             &report,
             client_message_id,
             verify_first,
+            options.caption_html,
         )
         .await
     } else {
@@ -951,6 +1004,7 @@ async fn upload_file_data_idem_inner(
             &report,
             client_message_id,
             verify_first,
+            options,
         )
         .await
     }
@@ -1015,6 +1069,146 @@ mod upload_digest_tests {
         assert!(verify_upload_digest(b"file", "short").is_err());
         assert!(verify_upload_digest(b"file", &"z".repeat(64)).is_err());
     }
+
+    #[test]
+    fn file_share_bodies_and_caption_body_match_graph_and_chat_contracts() {
+        let recipients = [
+            FileRecipient::Email("alice@example.com".into()),
+            FileRecipient::ObjectId("11111111-1111-4111-8111-111111111111".into()),
+        ];
+        let link = users_link_body(&recipients, "edit");
+        assert_eq!(link["type"], "edit");
+        assert_eq!(link["scope"], "users");
+        assert_eq!(link["recipients"][0]["email"], "alice@example.com");
+        assert!(link["recipients"][0].get("objectId").is_none());
+        assert_eq!(
+            link["recipients"][1]["objectId"],
+            "11111111-1111-4111-8111-111111111111"
+        );
+        assert!(link["recipients"][1].get("email").is_none());
+
+        let invite = invite_recipients_body(&recipients, "write");
+        assert_eq!(invite["requireSignIn"], true);
+        assert_eq!(invite["sendInvitation"], false);
+        assert_eq!(invite["roles"], serde_json::json!(["write"]));
+        assert_eq!(invite["recipients"].as_array().unwrap().len(), 2);
+
+        let body = chat_service_file_body_with_options(
+            "guid-1",
+            "https://contoso.sharepoint.com/personal/u/Documents/Microsoft%20Teams%20Chat%20Files/spec.pdf",
+            "spec.pdf",
+            Some("<p>Segue o documento</p>"),
+            Some("https://contoso.sharepoint.com/:b:/s/share"),
+            Some("share-id-1"),
+            "users",
+        );
+        assert_eq!(body["content"], "<p>Segue o documento</p>");
+        let files: serde_json::Value =
+            serde_json::from_str(body["properties"]["files"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            files[0]["fileInfo"]["shareUrl"],
+            "https://contoso.sharepoint.com/:b:/s/share"
+        );
+        assert_eq!(files[0]["fileInfo"]["shareId"], "share-id-1");
+        assert_eq!(files[0]["permissionScope"], "users");
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FileShareGrant {
+    share_url: Option<String>,
+    share_id: Option<String>,
+    permission_scope: &'static str,
+}
+
+pub fn users_link_body(recipients: &[FileRecipient], link_type: &str) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = recipients.iter().map(FileRecipient::to_json).collect();
+    serde_json::json!({
+        "type": link_type,
+        "scope": "users",
+        "recipients": list,
+    })
+}
+
+pub fn invite_recipients_body(recipients: &[FileRecipient], role: &str) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = recipients.iter().map(FileRecipient::to_json).collect();
+    serde_json::json!({
+        "requireSignIn": true,
+        "sendInvitation": false,
+        "roles": [role],
+        "recipients": list,
+    })
+}
+
+fn parse_link_grant(body: &serde_json::Value, scope: &'static str) -> Option<FileShareGrant> {
+    let url = body
+        .pointer("/link/webUrl")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let share_id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(FileShareGrant {
+        share_url: Some(url),
+        share_id,
+        permission_scope: scope,
+    })
+}
+
+async fn grant_chat_file_permissions(
+    client: &TeamsClient,
+    item: &DriveItem,
+    recipients: &[FileRecipient],
+) -> FileShareGrant {
+    let item_path = match item.parent.as_ref().and_then(|p| p.drive_id.as_deref()) {
+        Some(drive_id) if !drive_id.is_empty() => format!("/drives/{}/items/{}", drive_id, item.id),
+        _ => format!("/me/drive/items/{}", item.id),
+    };
+    let create_link_ep = format!("{}/createLink", item_path);
+    let invite_ep = format!("{}/invite", item_path);
+
+    if !recipients.is_empty() {
+        for link_type in ["edit", "view"] {
+            let body = users_link_body(recipients, link_type);
+            if let Ok(resp) = client.graph_post(&create_link_ep, &body).await {
+                if let Ok(value) = resp.json::<serde_json::Value>().await {
+                    if let Some(grant) = parse_link_grant(&value, "users") {
+                        return grant;
+                    }
+                }
+            }
+        }
+        for role in ["write", "read"] {
+            let body = invite_recipients_body(recipients, role);
+            if client.graph_post(&invite_ep, &body).await.is_ok() {
+                return FileShareGrant {
+                    share_url: None,
+                    share_id: None,
+                    permission_scope: "users",
+                };
+            }
+        }
+    }
+
+    for link_type in ["edit", "view"] {
+        let body = serde_json::json!({ "type": link_type, "scope": "organization" });
+        if let Ok(resp) = client.graph_post(&create_link_ep, &body).await {
+            if let Ok(value) = resp.json::<serde_json::Value>().await {
+                if let Some(grant) = parse_link_grant(&value, "organization") {
+                    return grant;
+                }
+            }
+        }
+    }
+
+    FileShareGrant {
+        share_url: None,
+        share_id: None,
+        permission_scope: "users",
+    }
 }
 
 async fn upload_to_chat(
@@ -1025,6 +1219,7 @@ async fn upload_to_chat(
     report: &impl Fn(u64, u64),
     cmid: &str,
     verify_first: bool,
+    options: UploadOptions<'_>,
 ) -> Result<SharedFile> {
     let folder = encode_segment(CHAT_FILES_FOLDER);
     let fname = encode_segment(filename);
@@ -1042,6 +1237,15 @@ async fn upload_to_chat(
             .await
             .context("Failed to parse upload response")?
     };
+    let grant = if options.skip_sharing {
+        FileShareGrant {
+            share_url: None,
+            share_id: None,
+            permission_scope: "users",
+        }
+    } else {
+        grant_chat_file_permissions(client, &item, options.recipients).await
+    };
     // §84: the chat service leads (skypetoken; Graph chat-message POST
     // needs ChatMessage.Send, which the Teams web token may lack).
     // OstMac §106/§FIXPACK-F1: the post carries a clientmessageid and is
@@ -1054,9 +1258,13 @@ async fn upload_to_chat(
         cmid,
         verify_first,
         &format!("/me/chats/{}/messages", chat_id),
+        options.caption_html,
+        &grant,
     )
     .await?;
-    Ok(shared_from_item(item, None))
+    let mut shared = shared_from_item(item, None);
+    shared.share_url = grant.share_url;
+    Ok(shared)
 }
 
 /// OstMac FIXPACK F1: what to do after the chat-service file post
@@ -1103,6 +1311,8 @@ async fn post_file_message_idem(
     cmid: &str,
     verify_first: bool,
     graph_path: &str,
+    caption_html: Option<&str>,
+    grant: &FileShareGrant,
 ) -> Result<()> {
     if verify_first {
         if let Ok(Some(_)) = crate::api::find_message_by_client_id(client, chat_id, cmid).await {
@@ -1110,7 +1320,7 @@ async fn post_file_message_idem(
         }
     }
     let svc = async {
-        let mut body = chat_service_file_body_for(item, filename)?;
+        let mut body = chat_service_file_body_for_with_options(item, filename, caption_html, grant)?;
         body["clientmessageid"] = serde_json::json!(cmid);
         let url = format!(
             "{}/v1/users/ME/conversations/{}/messages",
@@ -1145,7 +1355,7 @@ async fn post_file_message_idem(
         FilePostNext::Landed => Ok(()),
         FilePostNext::Graph => {
             tracing::debug!("chat-service file post rejected, trying Graph: {}", msg);
-            post_reference_message(client, graph_path, item, filename)
+            post_reference_message(client, graph_path, item, filename, caption_html)
                 .await
                 .map_err(|g| g.context(format!("chat-service file post also failed: {}", msg)))
         }
@@ -1165,6 +1375,7 @@ async fn upload_to_channel(
     report: &impl Fn(u64, u64),
     cmid: &str,
     verify_first: bool,
+    caption_html: Option<&str>,
 ) -> Result<SharedFile> {
     let fpath = format!("/teams/{}/channels/{}/filesFolder", team_id, channel_id);
     let resp = client.graph_get(&fpath).await?;
@@ -1208,6 +1419,12 @@ async fn upload_to_channel(
         cmid,
         verify_first,
         &format!("/teams/{}/channels/{}/messages", team_id, channel_id),
+        caption_html,
+        &FileShareGrant {
+            share_url: None,
+            share_id: None,
+            permission_scope: "users",
+        },
     )
     .await?;
     Ok(shared_from_item(item, None))
@@ -1307,11 +1524,28 @@ pub fn chat_service_file_body(
     object_url: &str,
     filename: &str,
 ) -> serde_json::Value {
+    chat_service_file_body_with_options(attach_id, object_url, filename, None, None, None, "users")
+}
+
+pub fn chat_service_file_body_with_options(
+    attach_id: &str,
+    object_url: &str,
+    filename: &str,
+    caption_html: Option<&str>,
+    share_url: Option<&str>,
+    share_id: Option<&str>,
+    permission_scope: &str,
+) -> serde_json::Value {
     let ext = filename
         .rsplit_once('.')
         .map(|(_, e)| e.to_lowercase())
         .unwrap_or_default();
     let base = file_base_url(object_url);
+    let content = caption_html
+        .map(str::trim)
+        .filter(|html| !html.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("<p>{}</p>", html_escape_text(filename)));
     let file = serde_json::json!({
         "@type": "http://schema.skype.com/File",
         "version": 2,
@@ -1330,16 +1564,16 @@ pub fn chat_service_file_body(
             "fileUrl": object_url,
             "siteUrl": base,
             "serverRelativeUrl": "",
-            "shareUrl": null,
-            "shareId": null
+            "shareUrl": share_url,
+            "shareId": share_id
         },
         "botFileProperties": {},
-        "permissionScope": "users",
+        "permissionScope": if permission_scope.is_empty() { "users" } else { permission_scope },
         "filePreview": {},
         "fileChicletState": {"serviceName": "p2p", "state": "active"}
     });
     serde_json::json!({
-        "content": format!("<p>{}</p>", html_escape_text(filename)),
+        "content": content,
         "messagetype": "RichText/Html",
         "contenttype": "text",
         "properties": {"files": serde_json::Value::Array(vec![file]).to_string()}
@@ -1353,11 +1587,24 @@ fn html_escape_text(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn chat_service_file_body_for(item: &DriveItem, filename: &str) -> Result<serde_json::Value> {
+fn chat_service_file_body_for_with_options(
+    item: &DriveItem,
+    filename: &str,
+    caption_html: Option<&str>,
+    grant: &FileShareGrant,
+) -> Result<serde_json::Value> {
     let attachment = reference_attachment(item, filename)?;
     let id = attachment["id"].as_str().unwrap_or("");
     let url = attachment["contentUrl"].as_str().unwrap_or("");
-    Ok(chat_service_file_body(id, url, filename))
+    Ok(chat_service_file_body_with_options(
+        id,
+        url,
+        filename,
+        caption_html,
+        grant.share_url.as_deref(),
+        grant.share_id.as_deref(),
+        grant.permission_scope,
+    ))
 }
 
 async fn post_reference_message(
@@ -1365,10 +1612,19 @@ async fn post_reference_message(
     path: &str,
     item: &DriveItem,
     filename: &str,
+    caption_html: Option<&str>,
 ) -> Result<()> {
     let attachment = reference_attachment(item, filename)?;
+    let att_tag = format!(
+        "<attachment id=\"{}\"></attachment>",
+        attachment["id"].as_str().unwrap_or("")
+    );
+    let content = match caption_html.map(str::trim).filter(|html| !html.is_empty()) {
+        Some(html) => format!("{html}{att_tag}"),
+        None => att_tag,
+    };
     let body = serde_json::json!({
-        "body": { "contentType": "html", "content": format!("<attachment id=\"{}\"></attachment>", attachment["id"].as_str().unwrap_or("")) },
+        "body": { "contentType": "html", "content": content },
         "attachments": [attachment],
     });
     client.graph_post(path, &body).await?;
@@ -2168,6 +2424,8 @@ mod file_post_idem_fake_tests {
             CMID,
             verify_first,
             &graph_path,
+            None,
+            &FileShareGrant::default(),
         )
         .await
     }

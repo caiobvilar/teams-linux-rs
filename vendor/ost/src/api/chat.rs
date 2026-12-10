@@ -1652,6 +1652,8 @@ pub struct MessageInfo {
     pub importance: MessageImportance,
     /// The service kept an edit marker (`skypeeditedid` or `edittime`).
     pub edited: bool,
+    /// Native Teams `messagetype` (e.g. `RichText/Html`, `ThreadActivity/AddMember`).
+    pub message_type: Option<String>,
 }
 
 /// Bounded metadata projected from the original-message context on forwards.
@@ -3208,6 +3210,7 @@ fn project_messages(messages: &[NativeMessage]) -> Vec<MessageInfo> {
             files,
             importance: message_importance(msg),
             edited: message_was_edited(msg),
+            message_type: (!msgtype.is_empty()).then(|| msgtype.to_owned()),
         });
     }
 
@@ -3223,7 +3226,17 @@ fn project_messages(messages: &[NativeMessage]) -> Vec<MessageInfo> {
 /// RichText/Media_CallRecording (strips to "TitlePlay" fragments) and
 /// RichText/Media_CallTranscript (strips to raw JSON), which are not
 /// readable bubbles (see task-0011), plus all ThreadActivity/* noise.
+fn thread_activity_kept(messagetype: &str) -> bool {
+    matches!(
+        messagetype,
+        "ThreadActivity/AddMember" | "ThreadActivity/DeleteMember" | "ThreadActivity/TopicUpdate"
+    )
+}
+
 fn message_type_kept(messagetype: &str) -> bool {
+    if thread_activity_kept(messagetype) {
+        return true;
+    }
     if !messagetype.contains("Text") && !messagetype.contains("RichText") {
         return false;
     }
@@ -3239,6 +3252,9 @@ fn keep_message(
     raw_content: &str,
     forwarded: Option<&ForwardedMessageContext>,
 ) -> bool {
+    if thread_activity_kept(message_type) {
+        return !raw_content.trim().is_empty();
+    }
     (message_type_kept(message_type) || forwarded.is_some())
         && (!text.trim().is_empty()
             || has_image(raw_content)
@@ -4510,9 +4526,11 @@ mod tests {
         assert!(!message_type_kept("RichText/Media_CallTranscript"));
         // Unknown Media_* stays dropped (unprobed shapes).
         assert!(!message_type_kept("RichText/Media_Poll"));
-        // ThreadActivity noise dropped; empty type dropped.
-        assert!(!message_type_kept("ThreadActivity/AddMember"));
-        assert!(!message_type_kept("ThreadActivity/DeleteMember"));
+        // ThreadActivity member/topic system events are kept; other ThreadActivity noise stays dropped.
+        assert!(message_type_kept("ThreadActivity/AddMember"));
+        assert!(message_type_kept("ThreadActivity/DeleteMember"));
+        assert!(message_type_kept("ThreadActivity/TopicUpdate"));
+        assert!(!message_type_kept("ThreadActivity/HistoryDisclosedUpdate"));
         assert!(!message_type_kept(""));
     }
 
@@ -5950,6 +5968,7 @@ mod sendfix_tests {
             files: vec![],
             importance: MessageImportance::Normal,
             edited: false,
+            message_type: None,
         };
         let rows = vec![row("1", None), row("2", Some("555"))];
         assert_eq!(

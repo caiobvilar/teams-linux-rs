@@ -256,7 +256,7 @@ pub struct Prejoin {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallPanel { Audio, Camera, Participants, Chat }
+pub enum CallPanel { Audio, Camera, Reactions, Participants, Chat }
 
 #[derive(Default)]
 pub struct MeetingChat {
@@ -1126,6 +1126,95 @@ fn tile_pill_style(has_video: bool) -> impl Fn(&iced::Theme) -> container::Style
     }
 }
 
+fn raised_hand_position(roster: &[crate::call_roster::RosterFace], participant_id: &str) -> Option<(usize, usize)> {
+    let mut raised: Vec<(usize, u64, &str)> = roster
+        .iter()
+        .enumerate()
+        .filter(|(_, person)| person.hand_raised && !person.is_waiting)
+        .map(|(index, person)| (index, person.hand_rank.unwrap_or(u64::MAX), person.participant_id.as_str()))
+        .collect();
+    if raised.is_empty() {
+        return None;
+    }
+    raised.sort_by_key(|(index, rank, _)| (*rank, *index));
+    let total = raised.len();
+    raised
+        .iter()
+        .position(|(_, _, id)| id.eq_ignore_ascii_case(participant_id))
+        .map(|pos| (pos + 1, total))
+}
+
+fn tile_reaction<'a>(
+    snapshot: &'a crate::native_call::Snapshot,
+    person: &crate::call_roster::RosterFace,
+) -> Option<&'a crate::call_reactions::LiveReaction> {
+    snapshot
+        .live_reactions
+        .iter()
+        .rev()
+        .find(|reaction| !person.participant_id.is_empty() && reaction.participant_id.eq_ignore_ascii_case(&person.participant_id))
+}
+
+fn reaction_badge_element(
+    reaction: &crate::call_reactions::LiveReaction,
+    art_size: f32,
+) -> Element<'static, AppMessage> {
+    let token = reaction.kind.catalog_token(reaction.skin_tone);
+    let art = crate::reaction_catalog::glyph(&token, art_size)
+        .unwrap_or_else(|| text(reaction.kind.label()).size(12).into());
+    let mut content = row![art].spacing(4).align_y(Alignment::Center);
+    if reaction.count > 1 {
+        content = content.push(
+            text(format!("×{}", reaction.count))
+                .size(12)
+                .font(semibold())
+                .style(|_| text::Style { color: Some(iced::Color::WHITE) }),
+        );
+    }
+    container(content)
+        .padding([4, 7])
+        .style(|_| container::Style {
+            background: Some(iced::Color::from_rgba(0.08, 0.08, 0.09, 0.84).into()),
+            border: iced::Border::default()
+                .rounded(16.0)
+                .width(1.0)
+                .color(iced::Color::from_rgba(1.0, 1.0, 1.0, 0.14)),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn raised_hand_badge(
+    skin_tone: Option<u8>,
+    position: Option<(usize, usize)>,
+    art_size: f32,
+) -> Element<'static, AppMessage> {
+    let token = crate::call_reactions::raise_hand_token(skin_tone);
+    let art = crate::reaction_catalog::glyph(&token, art_size)
+        .unwrap_or_else(|| crate::icon_tone(crate::Icon::EmojiHands, Tone::Text, art_size));
+    let mut content = row![art].spacing(4).align_y(Alignment::Center);
+    if let Some((rank, total)) = position {
+        if total > 1 {
+            content = content.push(
+                text(format!("{rank}"))
+                    .size(11)
+                    .font(semibold())
+                    .style(|_| text::Style {
+                        color: Some(crate::appearance::rgb(0x1b1608)),
+                    }),
+            );
+        }
+    }
+    container(content)
+        .padding([3, 7])
+        .style(|_| container::Style {
+            background: Some(crate::appearance::rgb(0xf2c94c).into()),
+            border: iced::Border::default().rounded(12.0),
+            ..Default::default()
+        })
+        .into()
+}
+
 fn person_card<'a>(
     state: &'a TeamsApp,
     snapshot: &'a crate::native_call::Snapshot,
@@ -1195,20 +1284,47 @@ fn person_card<'a>(
         .align_left(Fill)
         .align_bottom(Fill)
         .padding(iced::Padding { left: 8.0, bottom: 8.0, right: 8.0, ..Default::default() });
+    let hand_raised = person.hand_raised || (person.is_self && snapshot.hand_raised);
     let speaking = person.is_self && !snapshot.muted && snapshot.microphone_level >= 22;
-    let inner = container(stack![face, label])
+    let highlighted = hand_raised || speaking;
+    let mut layers = stack![face, label];
+    if hand_raised {
+        let position = raised_hand_position(&snapshot.roster, &person.participant_id);
+        let hand_overlay = container(raised_hand_badge(person.hand_skin_tone, position, 18.0))
+            .width(Fill)
+            .height(Fill)
+            .align_left(Fill)
+            .align_top(Fill)
+            .padding(8);
+        layers = layers.push(hand_overlay);
+    }
+    if let Some(reaction) = tile_reaction(snapshot, person) {
+        let rx_overlay = container(reaction_badge_element(reaction, 30.0))
+            .width(Fill)
+            .height(Fill)
+            .align_right(Fill)
+            .align_top(Fill)
+            .padding(8);
+        layers = layers.push(rx_overlay);
+    }
+    let inner = container(layers)
         .width(Fill)
         .height(Fill)
         .clip(true)
-        .style(ui_surface(Tone::Surface, false, if speaking { 6.0 } else { 8.0 }));
+        .style(ui_surface(Tone::Surface, false, if highlighted { 6.0 } else { 8.0 }));
     container(inner)
         .width(width)
         .height(height)
-        .padding(if speaking { 2 } else { 0 })
+        .padding(if highlighted { 2 } else { 0 })
         .clip(true)
         .style(move |theme: &iced::Theme| {
             let mut style = ui_surface(Tone::Surface, false, 8.0)(theme);
-            if speaking {
+            if hand_raised {
+                style.border = iced::Border::default()
+                    .rounded(8.0)
+                    .width(2.0)
+                    .color(crate::appearance::rgb(0xe0a82e));
+            } else if speaking {
                 style.border = iced::Border::default()
                     .rounded(8.0)
                     .width(2.0)
@@ -1362,20 +1478,47 @@ fn rail_tile<'a>(
         .align_left(Fill)
         .align_bottom(Fill)
         .padding(6);
+    let hand_raised = person.hand_raised || (person.is_self && snapshot.hand_raised);
     let speaking = person.is_self && !snapshot.muted && snapshot.microphone_level >= 22;
-    let inner = container(stack![picture, overlay])
+    let highlighted = hand_raised || speaking;
+    let mut layers = stack![picture, overlay];
+    if hand_raised {
+        let position = raised_hand_position(&snapshot.roster, &person.participant_id);
+        let hand_overlay = container(raised_hand_badge(person.hand_skin_tone, position, 14.0))
+            .width(Fill)
+            .height(Fill)
+            .align_left(Fill)
+            .align_top(Fill)
+            .padding(5);
+        layers = layers.push(hand_overlay);
+    }
+    if let Some(reaction) = tile_reaction(snapshot, person) {
+        let rx_overlay = container(reaction_badge_element(reaction, 22.0))
+            .width(Fill)
+            .height(Fill)
+            .align_right(Fill)
+            .align_top(Fill)
+            .padding(5);
+        layers = layers.push(rx_overlay);
+    }
+    let inner = container(layers)
         .width(Fill)
         .height(Fill)
         .clip(true)
-        .style(ui_surface(Tone::Surface, false, if speaking { 6.0 } else { 8.0 }));
+        .style(ui_surface(Tone::Surface, false, if highlighted { 6.0 } else { 8.0 }));
     container(inner)
         .width(width)
         .height(height)
-        .padding(if speaking { 2 } else { 0 })
+        .padding(if highlighted { 2 } else { 0 })
         .clip(true)
         .style(move |theme: &iced::Theme| {
             let mut style = ui_surface(Tone::Surface, false, 8.0)(theme);
-            if speaking {
+            if hand_raised {
+                style.border = iced::Border::default()
+                    .rounded(8.0)
+                    .width(2.0)
+                    .color(crate::appearance::rgb(0xe0a82e));
+            } else if speaking {
                 style.border = iced::Border::default()
                     .rounded(8.0)
                     .width(2.0)
@@ -1926,18 +2069,49 @@ fn participants_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a 
     let waiting_count = snapshot.roster.iter().filter(|person| person.is_waiting && !person.is_self).count();
     let unknown_admission_count = snapshot.roster.iter()
         .filter(|person| !person.is_self && !person.admission_known && !person.has_endpoints).count();
-    for person in snapshot.roster.iter().filter(|person| participant_matches(person, &query, &state.user_name)) {
+    let raised_count = snapshot.roster.iter().filter(|person| (person.hand_raised || (person.is_self && snapshot.hand_raised)) && !person.is_waiting).count();
+    let mut ordered: Vec<(usize, &crate::call_roster::RosterFace)> = snapshot
+        .roster
+        .iter()
+        .enumerate()
+        .filter(|(_, person)| participant_matches(person, &query, &state.user_name))
+        .collect();
+    ordered.sort_by_key(|(idx, person)| {
+        let raised = (person.hand_raised || (person.is_self && snapshot.hand_raised)) && !person.is_waiting;
+        let group = if raised {
+            0u8
+        } else if person.is_waiting {
+            2u8
+        } else {
+            1u8
+        };
+        let rank = if raised { person.hand_rank.unwrap_or(u64::MAX) } else { u64::MAX };
+        (group, rank, *idx)
+    });
+    for (_, person) in ordered {
         matches += 1;
         let waiting = person.is_waiting && !person.is_self;
         let admission_candidate = admission_candidate(person);
+        let hand_raised = (person.hand_raised || (person.is_self && snapshot.hand_raised)) && !waiting;
         let name = if person.is_self { format!("{} (you)", state.user_name) }
             else if person.label.trim().is_empty() { tr("Participant").to_owned() } else { person.label.clone() };
         let mut badges = Vec::new();
-        if waiting { badges.push(tr("Waiting in the lobby")); }
-        else if admission_candidate { badges.push(tr("No media. Check whether they are in the lobby")); }
-        if person.muted == Some(true) { badges.push(tr("microphone off")); }
-        if person.video_on { badges.push(tr("camera on")); }
-        if person.screen_on { badges.push(tr("sharing screen")); }
+        if hand_raised {
+            if let Some((rank, total)) = raised_hand_position(&snapshot.roster, &person.participant_id) {
+                if total > 1 {
+                    badges.push(format!("{} #{rank}", tr("Hand raised")));
+                } else {
+                    badges.push(tr("Hand raised").to_owned());
+                }
+            } else {
+                badges.push(tr("Hand raised").to_owned());
+            }
+        }
+        if waiting { badges.push(tr("Waiting in the lobby").to_owned()); }
+        else if admission_candidate { badges.push(tr("No media. Check whether they are in the lobby").to_owned()); }
+        if person.muted == Some(true) { badges.push(tr("microphone off").to_owned()); }
+        if person.video_on { badges.push(tr("camera on").to_owned()); }
+        if person.screen_on { badges.push(tr("sharing screen").to_owned()); }
         let avatar = if person.is_self { state.person_avatar(&state.user_name,Some(&state.user_id),36.0) }
             else { crate::avatar(&name,36.0) };
         let mut details = column![crate::hint(text(crate::preview_line(&name, 30)).size(14).style(ui_text(Tone::Text)), name)].spacing(2);
@@ -1947,7 +2121,29 @@ fn participants_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a 
             .on_press_maybe(can_admit.then(|| AppMessage::AdmitMeetingParticipant(person.participant_id.clone())))
             .style(ui_button(Tone::Surface,Tone::Hover,Tone::Accent,4.0));
         let mut entry = row![avatar,details].spacing(10).align_y(Alignment::Center).width(Fill);
-        if admission_candidate {
+        if hand_raised {
+            let can_lower = snapshot.phase == crate::native_call::Phase::Connected
+                && !snapshot.hand_pending
+                && ((person.is_self && snapshot.can_raise_hand)
+                    || (!person.is_self && snapshot.can_moderate_hands && snapshot.can_raise_hand));
+            let position = raised_hand_position(&snapshot.roster, &person.participant_id);
+            entry = entry
+                .push(space::horizontal())
+                .push(raised_hand_badge(person.hand_skin_tone, position, 15.0));
+            if can_lower {
+                let msg = if person.is_self {
+                    AppMessage::ToggleRaiseHand
+                } else {
+                    AppMessage::LowerParticipantHand(person.participant_id.clone())
+                };
+                entry = entry.push(
+                    button(text(tr("Lower")).size(11))
+                        .padding([4, 7])
+                        .on_press(msg)
+                        .style(ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)),
+                );
+            }
+        } else if admission_candidate {
             entry = entry.push(space::horizontal()).push(admit);
         }
         people = people.push(entry);
@@ -1961,33 +2157,62 @@ fn participants_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a 
     let heading = row![text(tr("Participants")).size(17).font(semibold()).style(ui_text(Tone::Text)).width(Fill),
         crate::hint(button(text("×").size(22)).padding([3,8]).on_press(AppMessage::CloseCallPanel)
             .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Secondary,4.0)), tr("Close participants"))].align_y(Alignment::Center);
-    container(column![
-        container(heading).padding([12,16]),crate::divider(),
-        container(column![
-            text_input(tr("Type a name"), &join.participant_search).id("call-participant-search")
-                .on_input(AppMessage::MeetingParticipantSearch).padding([9,10]).size(14),
-            button(text(tr("Copy invite")).size(13)).width(Fill).padding(9)
-                .on_press_maybe(can_copy.then_some(AppMessage::CopyMeetingInvite))
-                .style(|theme, status| {
-                    let mut style = ui_button(Tone::Surface,Tone::Hover,Tone::Text,4.0)(theme,status);
-                    style.border = iced::Border::default().rounded(4).width(1).color(crate::appearance::tone(theme,Tone::Border));
-                    style
-                }),
-            text(format!("In this meeting ({})", snapshot.roster.len())).size(12).style(ui_text(Tone::Secondary)),
+    let mut panel_body = column![
+        text_input(tr("Type a name"), &join.participant_search).id("call-participant-search")
+            .on_input(AppMessage::MeetingParticipantSearch).padding([9,10]).size(14),
+        button(text(tr("Copy invite")).size(13)).width(Fill).padding(9)
+            .on_press_maybe(can_copy.then_some(AppMessage::CopyMeetingInvite))
+            .style(|theme, status| {
+                let mut style = ui_button(Tone::Surface,Tone::Hover,Tone::Text,4.0)(theme,status);
+                style.border = iced::Border::default().rounded(4).width(1).color(crate::appearance::tone(theme,Tone::Border));
+                style
+            }),
+        text(format!("In this meeting ({})", snapshot.roster.len())).size(12).style(ui_text(Tone::Secondary)),
+    ]
+    .spacing(14)
+    .height(Fill);
+    if raised_count > 0 {
+        let mut raised_bar = row![
+            text(format!("{} ({raised_count})", tr("Raised hands")))
+                .size(12)
+                .font(semibold())
+                .style(|_| text::Style { color: Some(crate::appearance::rgb(0xe0a82e)) })
+                .width(Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if snapshot.can_moderate_hands
+            && snapshot.can_raise_hand
+            && snapshot.phase == crate::native_call::Phase::Connected
+        {
+            raised_bar = raised_bar.push(
+                button(text(tr("Lower all hands")).size(12))
+                    .padding([4, 8])
+                    .on_press_maybe((!snapshot.hand_pending).then_some(AppMessage::LowerAllHands))
+                    .style(ui_button(Tone::Surface, Tone::Hover, Tone::Accent, 4.0)),
+            );
+        }
+        panel_body = panel_body.push(raised_bar);
+    }
+    panel_body = panel_body
+        .push(
             text(if waiting_count > 0 { format!("{waiting_count} waiting in the lobby") }
                 else if unknown_admission_count > 0 {
                     format!("{unknown_admission_count} participant(s) without media. Check whether they are waiting in the lobby.")
                 } else { tr("Teams has reported nobody waiting yet.").to_owned() })
                 .size(12).style(ui_text(Tone::Secondary)),
-            match snapshot.admission_state {
-                crate::native_call::AdmissionState::Idle => text("").size(1),
-                crate::native_call::AdmissionState::Sending => text(tr("Sending request to Teams…")).size(12).style(ui_text(Tone::Secondary)),
-                crate::native_call::AdmissionState::WaitingForConfirmation => text(tr("Request sent. Waiting for Teams to confirm…")).size(12).style(ui_text(Tone::Secondary)),
-                crate::native_call::AdmissionState::Admitted => text(tr("Teams confirmed admission.")).size(12).style(ui_text(Tone::Accent)),
-                crate::native_call::AdmissionState::Failed => text(tr("Could not admit the participant. Check the participant and try again.")).size(12).style(ui_text(Tone::Danger)),
-            },
-            iced::widget::scrollable(people).height(Fill),
-        ].spacing(14).height(Fill)).padding(16).height(Fill),
+        )
+        .push(match snapshot.admission_state {
+            crate::native_call::AdmissionState::Idle => text("").size(1),
+            crate::native_call::AdmissionState::Sending => text(tr("Sending request to Teams…")).size(12).style(ui_text(Tone::Secondary)),
+            crate::native_call::AdmissionState::WaitingForConfirmation => text(tr("Request sent. Waiting for Teams to confirm…")).size(12).style(ui_text(Tone::Secondary)),
+            crate::native_call::AdmissionState::Admitted => text(tr("Teams confirmed admission.")).size(12).style(ui_text(Tone::Accent)),
+            crate::native_call::AdmissionState::Failed => text(tr("Could not admit the participant. Check the participant and try again.")).size(12).style(ui_text(Tone::Danger)),
+        })
+        .push(iced::widget::scrollable(people).height(Fill));
+    container(column![
+        container(heading).padding([12,16]),crate::divider(),
+        container(panel_body).padding(16).height(Fill),
     ].height(Fill)).width(width).height(Fill).style(ui_surface(Tone::Surface,true,0.0)).into()
 }
 
@@ -2085,6 +2310,186 @@ fn meeting_chat_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a 
     ].height(Fill)).width(width).height(Fill).style(ui_surface(Tone::Surface,true,0.0)).into()
 }
 
+fn reactions_flyout<'a>(state: &'a TeamsApp) -> Element<'a, AppMessage> {
+    let skin_tone = crate::call_reactions::wire_skin_tone(state.preferences.skin_tone);
+    let mut items = row![].spacing(6).align_y(Alignment::Center);
+    for kind in crate::call_reactions::MeetingReactionKind::ALL {
+        let token = kind.catalog_token(skin_tone);
+        let glyph = crate::reaction_catalog::glyph(&token, 30.0)
+            .unwrap_or_else(|| text(kind.label()).size(13).into());
+        let btn = button(
+            container(glyph)
+                .width(40)
+                .height(40)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(2)
+        .on_press(AppMessage::SendMeetingReaction(kind))
+        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 20.0));
+        items = items.push(crate::hint(btn, kind.label()));
+    }
+    container(items)
+        .padding([8, 12])
+        .style(|theme: &iced::Theme| {
+            let mut style = ui_surface(Tone::Surface, true, 28.0)(theme);
+            style.border = iced::Border::default()
+                .rounded(28.0)
+                .width(1.0)
+                .color(crate::appearance::tone(theme, Tone::MenuBorder));
+            style
+        })
+        .into()
+}
+
+fn stage_reactions_overlay<'a>(
+    state: &'a TeamsApp,
+    snapshot: &'a crate::native_call::Snapshot,
+) -> Option<Element<'a, AppMessage>> {
+    if snapshot.live_reactions.is_empty() {
+        return None;
+    }
+    let visible_start = snapshot.live_reactions.len().saturating_sub(6);
+    let mut strip = row![].spacing(8).align_y(Alignment::Center);
+    for reaction in &snapshot.live_reactions[visible_start..] {
+        let token = reaction.kind.catalog_token(reaction.skin_tone);
+        let art = crate::reaction_catalog::glyph(&token, 24.0)
+            .unwrap_or_else(|| text(reaction.kind.label()).size(12).into());
+        let sender = if !reaction.sender_label.trim().is_empty() {
+            reaction.sender_label.clone()
+        } else if let Some(person) = snapshot
+            .roster
+            .iter()
+            .find(|p| !reaction.participant_id.is_empty() && p.participant_id.eq_ignore_ascii_case(&reaction.participant_id))
+        {
+            tile_name(person, &state.user_name)
+        } else {
+            tr("Participant").to_owned()
+        };
+        let mut pill_row = row![
+            art,
+            text(crate::preview_line(&sender, 20))
+                .size(12)
+                .style(|_| text::Style { color: Some(iced::Color::WHITE) }),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if reaction.count > 1 {
+            pill_row = pill_row.push(
+                text(format!("×{}", reaction.count))
+                    .size(11)
+                    .font(semibold())
+                    .style(|_| text::Style {
+                        color: Some(crate::appearance::rgb(0xf2c94c)),
+                    }),
+            );
+        }
+        strip = strip.push(
+            container(pill_row)
+                .padding([5, 10])
+                .style(|_| container::Style {
+                    background: Some(iced::Color::from_rgba(0.08, 0.08, 0.10, 0.86).into()),
+                    border: iced::Border::default()
+                        .rounded(18.0)
+                        .width(1.0)
+                        .color(iced::Color::from_rgba(1.0, 1.0, 1.0, 0.14)),
+                    ..Default::default()
+                }),
+        );
+    }
+    Some(
+        container(strip)
+            .width(Fill)
+            .height(Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::End)
+            .padding(iced::Padding { bottom: 18.0, ..Default::default() })
+            .into(),
+    )
+}
+
+fn raise_hand_control<'a>(
+    snapshot: &'a crate::native_call::Snapshot,
+    connected: bool,
+    compact: bool,
+) -> Element<'a, AppMessage> {
+    let available = connected && snapshot.can_raise_hand && !snapshot.hand_pending;
+    let raised = snapshot.hand_raised;
+    let raised_count = snapshot
+        .roster
+        .iter()
+        .filter(|person| (person.hand_raised || (person.is_self && snapshot.hand_raised)) && !person.is_waiting)
+        .count();
+    let icon: Element<'a, AppMessage> = if raised {
+        crate::reaction_catalog::glyph(&crate::call_reactions::raise_hand_token(None), 22.0)
+            .unwrap_or_else(|| crate::icon_tone(crate::Icon::EmojiHands, Tone::Accent, 22.0))
+    } else {
+        crate::icon_tone(
+            crate::Icon::EmojiHands,
+            if available { Tone::Secondary } else { Tone::Muted },
+            22.0,
+        )
+    };
+    let glyph: Element<'a, AppMessage> = if raised_count == 0 {
+        control_glyph(icon)
+    } else {
+        let count_label = if raised_count > 99 { "99+".to_owned() } else { raised_count.to_string() };
+        container(
+            row![
+                icon,
+                text(count_label).size(11).font(semibold()).style(|_| text::Style {
+                    color: Some(crate::appearance::rgb(0xe0a82e)),
+                }),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+        )
+        .height(28)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    let label = if raised { tr("Lower") } else { tr("Raise") };
+    let body: Element<'a, AppMessage> = if compact {
+        glyph
+    } else {
+        column![glyph, text(label).size(11).style(ui_text(Tone::Text))]
+            .spacing(2)
+            .align_x(Alignment::Center)
+            .into()
+    };
+    let description = if !connected || !snapshot.can_raise_hand {
+        tr("Raise hand unavailable in this call")
+    } else if raised {
+        tr("Lower hand (Ctrl+Shift+K)")
+    } else {
+        tr("Raise hand (Ctrl+Shift+K)")
+    };
+    let control = button(body)
+        .padding(if compact {
+            iced::Padding::from(6)
+        } else {
+            iced::Padding { top: 2.0, right: 10.0, bottom: 2.0, left: 10.0 }
+        })
+        .on_press_maybe(available.then_some(AppMessage::ToggleRaiseHand))
+        .style(move |theme: &iced::Theme, status| {
+            let mut style = ui_button(
+                if raised { Tone::Selected } else { Tone::Transparent },
+                Tone::Hover,
+                Tone::Text,
+                5.0,
+            )(theme, status);
+            if raised {
+                style.border = iced::Border::default()
+                    .rounded(5.0)
+                    .width(1.0)
+                    .color(crate::appearance::rgb(0xe0a82e));
+            }
+            style
+        });
+    crate::hint(control, description)
+}
+
 fn native_view<'a>(
     state: &'a TeamsApp,
     join: &'a Prejoin,
@@ -2129,6 +2534,29 @@ fn native_view_at<'a>(
         join.call_panel == Some(CallPanel::Camera),
         compact,
     );
+    let react_available = connected && snapshot.can_react;
+    let react = call_control(
+        crate::icon_tone(
+            crate::Icon::Reaction,
+            if join.call_panel == Some(CallPanel::Reactions) {
+                Tone::Accent
+            } else if react_available {
+                Tone::Secondary
+            } else {
+                Tone::Muted
+            },
+            22.0,
+        ),
+        tr("React"),
+        if react_available {
+            tr("Send a reaction")
+        } else {
+            tr("Reactions unavailable in this call")
+        },
+        react_available.then_some(AppMessage::ToggleCallPanel(CallPanel::Reactions)),
+        compact,
+    );
+    let raise_hand = raise_hand_control(snapshot, connected, compact);
     let people = people_control(
         join.call_panel == Some(CallPanel::Participants),
         in_call_count(&snapshot.roster),
@@ -2225,6 +2653,8 @@ fn native_view_at<'a>(
             camera,
             screen_control(snapshot, connected, compact),
             toolbar_divider,
+            react,
+            raise_hand,
             chat,
             people,
         ]
@@ -2241,6 +2671,12 @@ fn native_view_at<'a>(
         notices = notices.push(text(tr("Could not confirm the microphone change. It is still muted.")).size(13).style(ui_text(Tone::Danger)));
     } else if snapshot.mute_pending && !snapshot.requested_muted {
         notices = notices.push(text(tr("Unmuting microphone…")).size(13).style(ui_text(Tone::Secondary)));
+    }
+    if snapshot.hand_failed {
+        notices = notices.push(text(tr("Could not update hand state.")).size(13).style(ui_text(Tone::Danger)));
+    }
+    if snapshot.reaction_failed {
+        notices = notices.push(text(tr("Could not send reaction.")).size(13).style(ui_text(Tone::Danger)));
     }
     if let Some(message) = camera_notice(snapshot) {
         let failed = snapshot.camera_capture_failed || snapshot.camera_negotiation_failure.is_some();
@@ -2289,7 +2725,12 @@ fn native_view_at<'a>(
         ].spacing(28).align_x(Alignment::Center);
         container(center).center_x(Fill).center_y(Fill).padding(24).into()
     };
-    let mut stage_row = row![container(stage).width(Fill).height(Fill)].height(Fill);
+    let stage_with_reactions: Element<'a, AppMessage> = if let Some(overlay) = stage_reactions_overlay(state, snapshot) {
+        stack![stage, overlay].width(Fill).height(Fill).into()
+    } else {
+        stage
+    };
+    let mut stage_row = row![container(stage_with_reactions).width(Fill).height(Fill)].height(Fill);
     if join.call_panel == Some(CallPanel::Participants) {
         stage_row = stage_row.push(participants_panel(state, join, snapshot, people_width));
     } else if join.call_panel == Some(CallPanel::Chat) {
@@ -2297,6 +2738,16 @@ fn native_view_at<'a>(
     }
     let base: Element<'a, AppMessage> = container(column![toolbar, container(notices).width(Fill).center_x(Fill), stage_row])
         .width(Fill).height(Fill).style(ui_surface(Tone::Sidebar, false, 0.0)).into();
+    if join.call_panel == Some(CallPanel::Reactions) {
+        let outside = mouse_area(container(space::vertical()).width(Fill).height(Fill)).on_press(AppMessage::CloseCallPanel);
+        let positioned = container(opaque(reactions_flyout(state)))
+            .width(Fill)
+            .height(Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Start)
+            .padding(iced::Padding { top: 66.0, ..Default::default() });
+        return stack![base, outside, positioned].width(Fill).height(Fill).into();
+    }
     let Some(panel @ (CallPanel::Audio | CallPanel::Camera)) = join.call_panel else { return base; };
     let desired_height = if panel == CallPanel::Audio {
         285.0 + 25.0 * (state.audio_devices.inputs.len() + state.audio_devices.outputs.len() + 2) as f32
@@ -2357,6 +2808,7 @@ mod signaling_feedback_tests {
             participant_id: "8:orgid:ana".into(),
             label: "Ana Paula".into(), video_on: false, screen_on: false,
             muted: Some(true), is_self: false, is_waiting: false, admission_known: true, has_endpoints: true,
+            hand_raised: false, hand_rank: None, hand_skin_tone: None, meeting_role: crate::call_roster::MeetingRole::Unknown,
         };
         assert!(participant_matches(&person, "ana", "Alex"));
         assert!(!participant_matches(&person, "bruno", "Alex"));
@@ -2377,7 +2829,28 @@ mod signaling_feedback_tests {
             is_waiting: waiting,
             admission_known: true,
             has_endpoints: !waiting,
+            hand_raised: false,
+            hand_rank: None,
+            hand_skin_tone: None,
+            meeting_role: crate::call_roster::MeetingRole::Unknown,
         }
+    }
+
+    #[test]
+    fn raised_hand_position_sorts_by_rank_and_ignores_lobby() {
+        let mut a = face("Alice", false, false, Some(true));
+        a.hand_raised = true;
+        a.hand_rank = Some(5);
+        let mut b = face("Bruno", false, false, Some(true));
+        b.hand_raised = true;
+        b.hand_rank = Some(2);
+        let mut w = face("Waiting", false, true, None);
+        w.hand_raised = true;
+        w.hand_rank = Some(1);
+        let roster = vec![a, b, w];
+        assert_eq!(raised_hand_position(&roster, "8:orgid:Bruno"), Some((1, 2)));
+        assert_eq!(raised_hand_position(&roster, "8:orgid:Alice"), Some((2, 2)));
+        assert_eq!(raised_hand_position(&roster, "8:orgid:Waiting"), None);
     }
 
     #[test]

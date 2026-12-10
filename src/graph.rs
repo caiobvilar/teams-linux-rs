@@ -81,6 +81,25 @@ pub struct ChannelSummary {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemActivity {
+    AddMember {
+        initiator_id: Option<String>,
+        initiator_name: Option<String>,
+        targets: Vec<(String, Option<String>)>,
+    },
+    RemoveMember {
+        initiator_id: Option<String>,
+        initiator_name: Option<String>,
+        targets: Vec<(String, Option<String>)>,
+    },
+    TopicUpdate {
+        initiator_id: Option<String>,
+        initiator_name: Option<String>,
+        topic: String,
+    },
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct GraphMessage {
     pub id: String,
@@ -106,6 +125,7 @@ pub struct GraphMessage {
     pub files: Vec<ost::api::ChatFileRef>,
     pub importance: ost::api::MessageImportance,
     pub edited: bool,
+    pub system_activity: Option<SystemActivity>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1347,6 +1367,109 @@ pub(crate) fn own_message_identity(sender: &str, own: &str) -> bool {
     !own.is_empty() && sender.strip_prefix("8:orgid:").is_some_and(|id| id.eq_ignore_ascii_case(own))
 }
 
+fn extract_xml_tags(raw: &str, tag: &str) -> Vec<String> {
+    let lower = raw.to_ascii_lowercase();
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while out.len() < 32 {
+        let Some(rel_start) = lower[cursor..].find(&open) else { break };
+        let value_start = cursor + rel_start + open.len();
+        let Some(rel_end) = lower[value_start..].find(&close) else { break };
+        let value = raw[value_start..value_start + rel_end]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .trim()
+            .to_owned();
+        if !value.is_empty() {
+            out.push(value);
+        }
+        cursor = value_start + rel_end + close.len();
+    }
+    out
+}
+
+fn parse_system_activity(
+    message_type: Option<&str>,
+    raw: &str,
+    known_authors: &HashMap<String, String>,
+) -> Option<SystemActivity> {
+    let kind = message_type?;
+    let resolve_person = |mri: &str| -> (Option<String>, Option<String>) {
+        let id = crate::avatars::person_id(mri);
+        let name = id
+            .as_deref()
+            .and_then(|guid| known_authors.get(guid))
+            .and_then(|name| crate::sender_names::known(name))
+            .map(str::to_owned);
+        (id, name)
+    };
+    let initiator_raw = extract_xml_tags(raw, "initiator").into_iter().next();
+    let (initiator_id, initiator_name) = initiator_raw
+        .as_deref()
+        .map(resolve_person)
+        .unwrap_or((None, None));
+    match kind {
+        "ThreadActivity/AddMember" => {
+            let mut seen = std::collections::HashSet::new();
+            let targets: Vec<(String, Option<String>)> = extract_xml_tags(raw, "target")
+                .into_iter()
+                .filter_map(|mri| {
+                    let id = crate::avatars::person_id(&mri)?;
+                    if !seen.insert(id.clone()) {
+                        return None;
+                    }
+                    let name = known_authors
+                        .get(&id)
+                        .and_then(|n| crate::sender_names::known(n))
+                        .map(str::to_owned);
+                    Some((id, name))
+                })
+                .collect();
+            (!targets.is_empty()).then_some(SystemActivity::AddMember {
+                initiator_id,
+                initiator_name,
+                targets,
+            })
+        }
+        "ThreadActivity/DeleteMember" => {
+            let mut seen = std::collections::HashSet::new();
+            let targets: Vec<(String, Option<String>)> = extract_xml_tags(raw, "target")
+                .into_iter()
+                .filter_map(|mri| {
+                    let id = crate::avatars::person_id(&mri)?;
+                    if !seen.insert(id.clone()) {
+                        return None;
+                    }
+                    let name = known_authors
+                        .get(&id)
+                        .and_then(|n| crate::sender_names::known(n))
+                        .map(str::to_owned);
+                    Some((id, name))
+                })
+                .collect();
+            (!targets.is_empty()).then_some(SystemActivity::RemoveMember {
+                initiator_id,
+                initiator_name,
+                targets,
+            })
+        }
+        "ThreadActivity/TopicUpdate" => {
+            let topic = extract_xml_tags(raw, "value").into_iter().next().unwrap_or_default();
+            Some(SystemActivity::TopicUpdate {
+                initiator_id,
+                initiator_name,
+                topic,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn message_from_native(message: ost::api::MessageInfo, user_id: &str) -> GraphMessage {
     message_from_native_with_authors(message, user_id, &HashMap::new())
 }
@@ -1356,6 +1479,33 @@ fn message_from_native_with_authors(
     user_id: &str,
     known_authors: &HashMap<String, String>,
 ) -> GraphMessage {
+    if let Some(activity) = parse_system_activity(
+        message.message_type.as_deref(),
+        &message.raw,
+        known_authors,
+    ) {
+        let local = chrono::DateTime::parse_from_rfc3339(&message.timestamp)
+            .ok()
+            .map(|time| time.with_timezone(&chrono::Local));
+        return GraphMessage {
+            id: message.id,
+            client_message_id: message.client_message_id,
+            timestamp: local
+                .as_ref()
+                .map(|time| time.with_timezone(&chrono::Utc).to_rfc3339())
+                .unwrap_or_else(|| message.timestamp.clone()),
+            date: local
+                .as_ref()
+                .map(|time| time.format("%d/%m/%Y").to_string())
+                .unwrap_or_default(),
+            time: local
+                .as_ref()
+                .map(|time| time.format("%H:%M").to_string())
+                .unwrap_or_else(|| message.timestamp.clone()),
+            system_activity: Some(activity),
+            ..Default::default()
+        };
+    }
     if let Some(shape) = message.card_wire_shape {
         crate::live_trace::record("workflow_card_wire_shape_v1", 0, usize::from(shape), 0);
     }
@@ -1509,6 +1659,7 @@ fn message_from_native_with_authors(
         files: message.files,
         importance: message.importance,
         edited: message.edited,
+        system_activity: None,
     }
 }
 
@@ -1865,7 +2016,7 @@ fn load_chat_page_with_updates(
         validate_history_link(before, &client.chat_service_url(), chat_id)?;
     }
     let page = runtime()?.block_on(read_chat_page(&client, chat_id, before, message_updates))?;
-    let known_authors = page
+    let mut known_authors = page
         .messages
         .iter()
         .filter_map(|message| {
@@ -1874,6 +2025,59 @@ fn load_chat_page_with_updates(
             Some((id, message.sender.clone()))
         })
         .collect::<HashMap<_, _>>();
+    let mut missing_activity_ids = Vec::new();
+    let mut seen_missing = std::collections::HashSet::new();
+    for msg in &page.messages {
+        if let Some(kind) = msg.message_type.as_deref() {
+            if matches!(
+                kind,
+                "ThreadActivity/AddMember"
+                    | "ThreadActivity/DeleteMember"
+                    | "ThreadActivity/TopicUpdate"
+            ) {
+                for mri in extract_xml_tags(&msg.raw, "initiator")
+                    .into_iter()
+                    .chain(extract_xml_tags(&msg.raw, "target"))
+                {
+                    if let Some(id) = crate::avatars::person_id(&mri) {
+                        if !known_authors.contains_key(&id) && seen_missing.insert(id.clone()) {
+                            missing_activity_ids.push(id);
+                            if missing_activity_ids.len() >= 16 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if missing_activity_ids.len() >= 16 {
+            break;
+        }
+    }
+    if !missing_activity_ids.is_empty() {
+        let fetched = runtime()?.block_on(async {
+            let mut resolved = Vec::new();
+            for chunk in missing_activity_ids.chunks(8) {
+                let lookups = chunk.iter().cloned().map(|id| {
+                    let client = &client;
+                    async move {
+                        let path = mention_directory_path(&id)?;
+                        let resp = client.graph_get(&path).await.ok()?;
+                        let value = resp.json::<Value>().await.ok()?;
+                        let name = directory_display_name(&value, &id)?;
+                        Some((id, name))
+                    }
+                });
+                for found in futures::future::join_all(lookups).await.into_iter().flatten() {
+                    resolved.push(found);
+                }
+            }
+            resolved
+        });
+        for (id, name) in fetched {
+            known_authors.insert(id, name);
+        }
+    }
     let effective_user_id;
     let owner_id = if !user_id.trim().is_empty() {
         user_id
@@ -2099,19 +2303,89 @@ pub fn send_rich_message_with_id(
     ))
 }
 
+async fn chat_file_recipients(
+    client: &ost::api::client::TeamsClient,
+    chat_id: &str,
+    owner_id: &str,
+) -> Vec<ost::api::FileRecipient> {
+    if is_self_chat_thread(chat_id) || chat_id.ends_with("@thread.tacv2") {
+        return Vec::new();
+    }
+    let owner = crate::avatars::person_id(owner_id);
+    let mut member_ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(url) = group_members_endpoint(&client.chat_service_url(), chat_id) {
+        if let Ok(response) = client.chat_get(&url).await {
+            if let Ok(value) = response.json::<Value>().await {
+                if let Ok(members) = parse_chat_members(&value) {
+                    for member in members {
+                        let Some(id) = member.person_id.as_deref().and_then(crate::avatars::person_id) else {
+                            continue;
+                        };
+                        if owner.as_deref() == Some(id.as_str()) {
+                            continue;
+                        }
+                        if seen.insert(id.clone()) {
+                            member_ids.push(id);
+                            if member_ids.len() >= MENTION_NAME_FILL_MAX {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if member_ids.is_empty() {
+        if let Some(owner_guid) = owner.as_deref() {
+            if let Some(peer) = crate::avatars::direct_peer(chat_id, owner_guid) {
+                member_ids.push(peer);
+            }
+        }
+    }
+    let mut recipients = Vec::with_capacity(member_ids.len());
+    for chunk in member_ids.chunks(8) {
+        let lookups = chunk.iter().cloned().map(|id| async move {
+            let path = format!("/users/{id}?$select=mail,userPrincipalName");
+            let email = match client.graph_get(&path).await {
+                Ok(resp) => resp.json::<Value>().await.ok().and_then(|user| {
+                    user.get("mail")
+                        .or_else(|| user.get("userPrincipalName"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| s.contains('@') && !s.chars().any(char::is_control))
+                        .map(str::to_owned)
+                }),
+                Err(_) => None,
+            };
+            match email {
+                Some(mail) => ost::api::FileRecipient::Email(mail),
+                None => ost::api::FileRecipient::ObjectId(id),
+            }
+        });
+        recipients.extend(futures::future::join_all(lookups).await);
+    }
+    recipients
+}
+
 /// Upload one document and publish its native chat file reference.
 /// Progress is reported as uploaded bytes over total bytes.
 pub async fn upload_file_with_progress(
     session: TeamsSession,
     chat_id: String,
+    owner_id: String,
     local_path: String,
     expected_sha256: String,
     client_message_id: String,
     verify_first: bool,
+    caption: String,
+    caption_html: Option<String>,
     progress: impl Fn(u64, u64) + Sync,
 ) -> Result<(TeamsSession, GraphMessage), String> {
     let client = session.native_client()?;
-    let file = ost::api::upload_file_data_idem_verified(
+    let recipients = chat_file_recipients(&client, &chat_id, &owner_id).await;
+    let skip_sharing = is_self_chat_thread(&chat_id);
+    let file = ost::api::upload_file_data_idem_verified_with_options(
         &client,
         &chat_id,
         &local_path,
@@ -2119,6 +2393,11 @@ pub async fn upload_file_with_progress(
         &client_message_id,
         verify_first,
         &expected_sha256,
+        ost::api::UploadOptions {
+            caption_html: caption_html.as_deref(),
+            recipients: &recipients,
+            skip_sharing,
+        },
     )
     .await
     .map_err(|error| {
@@ -2152,7 +2431,7 @@ pub async fn upload_file_with_progress(
             date: now.format("%d/%m/%Y").to_string(),
             author: "Você".into(),
             time: now.format("%H:%M").to_string(),
-            body: String::new(),
+            body: caption,
             is_mine: true,
             files: vec![file_ref],
             ..Default::default()
@@ -2308,6 +2587,186 @@ pub fn mark_chat_read(
     Ok((session, ()))
 }
 
+pub fn load_activity_feed(
+    session: TeamsSession,
+    owner_id: &str,
+    before: Option<String>,
+    existing_horizons: crate::activity::ActivityHorizons,
+) -> Result<
+    (
+        TeamsSession,
+        Vec<crate::activity::ActivityItem>,
+        Option<String>,
+        crate::activity::ActivityHorizons,
+    ),
+    String,
+> {
+    let client = session.native_client()?;
+    let service_url = client.chat_service_url();
+    let base = validated_chat_service_url(&service_url)?;
+    let conv_id = crate::activity::FEED_CONVERSATION_ID;
+    let conv_url = format!(
+        "{}/v1/users/ME/conversations/{}?view=msnp24Equivalent",
+        service_url.trim_end_matches('/'),
+        urlencoding::encode(conv_id)
+    );
+    let messages_url = match before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(link) => {
+            let parsed = url::Url::parse(link)
+                .map_err(|_| "Link de paginação de atividade inválido.".to_owned())?;
+            if parsed.origin() != base.origin() || parsed.scheme() != "https" {
+                return Err("Link de paginação de atividade fora da origem autorizada.".to_owned());
+            }
+            parsed.to_string()
+        }
+        None => format!(
+            "{}/v1/users/ME/conversations/{}/messages?view=msnp24Equivalent|supportsMessageProperties&pageSize=50",
+            service_url.trim_end_matches('/'),
+            urlencoding::encode(conv_id)
+        ),
+    };
+    let merge_opt_max = |a: Option<i64>, b: Option<i64>| match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
+    let (items, next_before, horizons) = runtime()?.block_on(async {
+        let horizons = if before.is_none() {
+            match client.chat_get(&conv_url).await {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .map(|v| {
+                        let seen = crate::activity::parse_horizon_ms(
+                            v.pointer("/properties/consumptionhorizon")
+                                .and_then(Value::as_str),
+                        );
+                        let bookmark = crate::activity::parse_bookmark_ms(
+                            v.pointer("/properties/consumptionHorizonBookmark")
+                                .and_then(Value::as_str),
+                        );
+                        crate::activity::ActivityHorizons {
+                            seen_horizon_ms: merge_opt_max(existing_horizons.seen_horizon_ms, seen),
+                            read_bookmark_ms: merge_opt_max(
+                                existing_horizons.read_bookmark_ms,
+                                bookmark,
+                            ),
+                        }
+                    })
+                    .unwrap_or(existing_horizons),
+                Err(_) => existing_horizons,
+            }
+        } else {
+            existing_horizons
+        };
+        let resp = client.chat_get(&messages_url).await.map_err(native_error)?;
+        let body = resp.json::<Value>().await.map_err(native_error)?;
+        let (items, next_before) = crate::activity::parse_activity_page(&body, horizons, owner_id);
+        Ok::<_, String>((items, next_before, horizons))
+    })?;
+    Ok((session, items, next_before, horizons))
+}
+
+pub fn set_activity_item_read(
+    session: TeamsSession,
+    message_id: &str,
+    read: bool,
+) -> Result<(), String> {
+    let id = message_id.trim();
+    if id.is_empty()
+        || id.len() > 128
+        || id
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '?' | '#'))
+    {
+        return Err("ID de atividade inválido.".to_owned());
+    }
+    let client = session.native_client()?;
+    let service_url = client.chat_service_url();
+    let _ = validated_chat_service_url(&service_url)?;
+    let url = format!(
+        "{}/v1/users/ME/conversations/{}/messages/{}/properties?name=isread",
+        service_url.trim_end_matches('/'),
+        urlencoding::encode(crate::activity::FEED_CONVERSATION_ID),
+        urlencoding::encode(id)
+    );
+    let body = serde_json::json!({ "isread": if read { "true" } else { "false" } });
+    runtime()?.block_on(async {
+        client.chat_put(&url, &body).await.map_err(native_error)?;
+        Ok::<_, String>(())
+    })
+}
+
+/// Update `48:notifications` `consumptionhorizon` so the bell badge reflects that the
+/// user viewed the Activity feed (`BellCountProcessor::updateHorizonWithLastActivity`).
+pub fn mark_activity_feed_seen(
+    session: TeamsSession,
+    arrival_ms: i64,
+    latest_id: &str,
+) -> Result<(), String> {
+    let id = latest_id.trim();
+    if id.is_empty() || arrival_ms <= 0 {
+        return Ok(());
+    }
+    let client = session.native_client()?;
+    let service_url = client.chat_service_url();
+    let _ = validated_chat_service_url(&service_url)?;
+    let now_ms = chrono::Utc::now().timestamp_millis().max(arrival_ms);
+    let value = format!("{arrival_ms};{now_ms};{id}");
+    let url = format!(
+        "{}/v1/users/ME/conversations/{}/properties?name=consumptionhorizon",
+        service_url.trim_end_matches('/'),
+        urlencoding::encode(crate::activity::FEED_CONVERSATION_ID)
+    );
+    let body = serde_json::json!({ "consumptionhorizon": value });
+    runtime()?.block_on(async {
+        client.chat_put(&url, &body).await.map_err(native_error)?;
+        Ok::<_, String>(())
+    })
+}
+
+/// Mark all activities read via `consumptionHorizonBookmark = "0;<bookmarkMs>;0"`
+/// (`ActivityConsumptionHorizonBookmark::setConsumptionHorizonBookmark`) and also
+/// advance `consumptionhorizon` so the bell count stays cleared across devices.
+pub fn mark_all_activity_read(
+    session: TeamsSession,
+    bookmark_ms: i64,
+    latest_arrival_ms: i64,
+    latest_id: &str,
+) -> Result<(), String> {
+    if bookmark_ms <= 0 {
+        return Ok(());
+    }
+    let client = session.native_client()?;
+    let service_url = client.chat_service_url();
+    let _ = validated_chat_service_url(&service_url)?;
+    let base = service_url.trim_end_matches('/');
+    let conv = urlencoding::encode(crate::activity::FEED_CONVERSATION_ID);
+    let bookmark_url = format!("{base}/v1/users/ME/conversations/{conv}/properties?name=consumptionHorizonBookmark");
+    let bookmark_body = serde_json::json!({
+        "consumptionHorizonBookmark": format!("0;{bookmark_ms};0")
+    });
+    let latest_id = latest_id.trim().to_owned();
+    let horizon_url = format!("{base}/v1/users/ME/conversations/{conv}/properties?name=consumptionhorizon");
+    let horizon_body = (!latest_id.is_empty() && latest_arrival_ms > 0).then(|| {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(latest_arrival_ms);
+        serde_json::json!({
+            "consumptionhorizon": format!("{latest_arrival_ms};{now_ms};{latest_id}")
+        })
+    });
+    runtime()?.block_on(async {
+        client
+            .chat_put(&bookmark_url, &bookmark_body)
+            .await
+            .map_err(native_error)?;
+        if let Some(body) = horizon_body {
+            let _ = client.chat_put(&horizon_url, &body).await;
+        }
+        Ok::<_, String>(())
+    })
+}
+
 pub fn load_chat_read_receipts(
     session: TeamsSession,
     chat_id: &str,
@@ -2406,7 +2865,7 @@ mod tests {
             id: "fixture".into(), sender_mri: format!("28:{bot}"), application_id: None,
             sender: "Application".into(), timestamp: String::new(), content: "hello".into(),
             raw: "hello".into(), reactions: vec![], reply_to: None, client_message_id: None,
-            forwarded: None, files: vec![], importance: ost::api::MessageImportance::Normal, edited: false,
+            forwarded: None, files: vec![], importance: ost::api::MessageImportance::Normal, edited: false, message_type: None,
         };
         let message = message_from_native(message, "owner");
         assert_eq!(message.author_id.as_deref(), Some(format!("bot:{bot}").as_str()));
@@ -2498,7 +2957,7 @@ mod tests {
             reply_to: None,
             client_message_id: None,
             forwarded: None,
-            files: vec![], importance: ost::api::MessageImportance::Normal, edited: false,
+            files: vec![], importance: ost::api::MessageImportance::Normal, edited: false, message_type: None,
         };
         let message = message_from_native(message, "me");
         assert!(message.is_mine);
@@ -2529,7 +2988,7 @@ mod tests {
             reply_to: None,
             client_message_id: None,
             forwarded: None,
-            files: vec![], importance: ost::api::MessageImportance::High, edited: true,
+            files: vec![], importance: ost::api::MessageImportance::High, edited: true, message_type: None,
         };
 
         let adapted = message_from_native(message, "ME");
@@ -2570,7 +3029,7 @@ mod tests {
                 announcement: Some(true),
                 deleted: Some(false),
             }),
-            files: vec![], importance: ost::api::MessageImportance::Normal, edited: false,
+            files: vec![], importance: ost::api::MessageImportance::Normal, edited: false, message_type: None,
         };
 
         let adapted = message_from_native_with_authors(message, "ME", &known_authors);
@@ -2611,7 +3070,7 @@ mod tests {
             reply_to: Some("message-1".into()),
             client_message_id: None,
             forwarded: None,
-            files: vec![], importance: ost::api::MessageImportance::Normal, edited: false,
+            files: vec![], importance: ost::api::MessageImportance::Normal, edited: false, message_type: None,
         };
         let message = message_from_native(message, "ME");
         assert_eq!(message.reply_to.as_deref(), Some("message-1"));
@@ -2620,6 +3079,79 @@ mod tests {
         assert_eq!(message.body, "I will take it");
         let quoted_text = message.rich.unwrap().clipboard_payload().text;
         assert_eq!(quoted_text.trim(), "I will take it");
+    }
+
+    #[test]
+    fn thread_activity_add_remove_and_topic_parse_to_system_activity() {
+        let initiator = "aaaaaaaa-1111-2222-3333-444444444444";
+        let target = "bbbbbbbb-1111-2222-3333-444444444444";
+        let authors = HashMap::from([
+            (initiator.to_owned(), "Luis Augusto".to_owned()),
+            (target.to_owned(), "João Silva".to_owned()),
+        ]);
+        let add_msg = ost::api::MessageInfo {
+            id: "sys-1".into(),
+            sender_mri: String::new(),
+            application_id: None,
+            sender: String::new(),
+            timestamp: "2026-12-10T13:00:00Z".into(),
+            content: String::new(),
+            raw: format!(
+                "<addmember><eventtime>1</eventtime><initiator>8:orgid:{initiator}</initiator><target>8:orgid:{target}</target></addmember>"
+            ),
+            card_wire_shape: None,
+            reactions: vec![],
+            reaction_properties: None,
+            mention_properties: None,
+            reply_to: None,
+            client_message_id: None,
+            forwarded: None,
+            files: vec![],
+            importance: ost::api::MessageImportance::Normal,
+            edited: false,
+            message_type: Some("ThreadActivity/AddMember".into()),
+        };
+        let adapted = message_from_native_with_authors(add_msg, initiator, &authors);
+        assert_eq!(
+            adapted.system_activity,
+            Some(SystemActivity::AddMember {
+                initiator_id: Some(initiator.into()),
+                initiator_name: Some("Luis Augusto".into()),
+                targets: vec![(target.into(), Some("João Silva".into()))],
+            })
+        );
+
+        let topic_msg = ost::api::MessageInfo {
+            id: "sys-2".into(),
+            sender_mri: String::new(),
+            application_id: None,
+            sender: String::new(),
+            timestamp: "2026-12-10T13:01:00Z".into(),
+            content: String::new(),
+            raw: format!(
+                "<topicupdate><eventtime>2</eventtime><initiator>8:orgid:{initiator}</initiator><value>Squad &amp; Ops</value></topicupdate>"
+            ),
+            card_wire_shape: None,
+            reactions: vec![],
+            reaction_properties: None,
+            mention_properties: None,
+            reply_to: None,
+            client_message_id: None,
+            forwarded: None,
+            files: vec![],
+            importance: ost::api::MessageImportance::Normal,
+            edited: false,
+            message_type: Some("ThreadActivity/TopicUpdate".into()),
+        };
+        let adapted_topic = message_from_native_with_authors(topic_msg, initiator, &authors);
+        assert_eq!(
+            adapted_topic.system_activity,
+            Some(SystemActivity::TopicUpdate {
+                initiator_id: Some(initiator.into()),
+                initiator_name: Some("Luis Augusto".into()),
+                topic: "Squad & Ops".into(),
+            })
+        );
     }
 
     #[test]

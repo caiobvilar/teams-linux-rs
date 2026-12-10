@@ -790,11 +790,7 @@ async fn start_meeting_inner(
     initial_roster.apply(&body);
     // Keep only the control projection, not the whole participant roster in UI
     // state. The HTTP response itself has a separate1MiB streaming limit.
-    let mut control = json!({"conversationController":body.get("conversationController"),
-        "links":{"leave":body.pointer("/links/leave"),"updateEndpointState":body.pointer("/links/updateEndpointState"),"unmute":body.pointer("/links/unmute")}});
-    if let Some(sequence) = body.get("sequenceNumber") {
-        control["sequenceNumber"] = sequence.clone();
-    }
+    let control = crate::call_session::project_control_update(&body);
     let mut session = CallSession::new(
         start.key.clone(),
         start.identity.clone(),
@@ -867,7 +863,17 @@ async fn start_meeting_inner(
             return Ok(StartResult::Cancelled(Some(session.cancel_outgoing(&start.key).await.map_err(|_|JoinError::InvalidState)?)));
         }
         match joined {
-            Ok(body) => { initial_roster.apply(&body); }
+            Ok(body) => {
+                initial_roster.apply(&body);
+                if body.get("conversationController").is_some()
+                    && body.pointer("/links/leave").is_some()
+                {
+                    let control = crate::call_session::project_control_update(&body);
+                    if let Ok(bytes) = serde_json::to_vec(&control) {
+                        let _ = session.apply_conversation_update_detailed(&start.key, &bytes);
+                    }
+                }
+            }
             Err(error) => {
                 let _ = session.cancel_outgoing(&start.key).await;
                 return Err(JoinError::Control(error));
@@ -1816,17 +1822,7 @@ pub async fn attach_incoming_call(
             .and_then(parse_nested_object)
         {
             initial_roster.apply(&conv_output);
-            let mut control = json!({
-                "conversationController": conv_output.get("conversationController"),
-                "links": {
-                    "leave": conv_output.pointer("/links/leave"),
-                    "updateEndpointState": conv_output.pointer("/links/updateEndpointState"),
-                    "unmute": conv_output.pointer("/links/unmute")
-                }
-            });
-            if let Some(sequence) = conv_output.get("sequenceNumber") {
-                control["sequenceNumber"] = sequence.clone();
-            }
+            let control = crate::call_session::project_control_update(&conv_output);
             if let Ok(bytes) = serde_json::to_vec(&control) {
                 let _ = session.apply_conversation_update_detailed(&key, &bytes);
             }

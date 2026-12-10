@@ -32,19 +32,22 @@ pub fn confirmed_names(state: &TeamsApp) -> HashMap<String, String> {
     }
     for member in &state.group_members {
         if let Some(id) = member.person_id.as_deref() {
-            // The details panel uses this label when the service omits a name.
+            // The details panel uses a localized placeholder when the service omits a name.
             // It is not a verified display name and must not replace one.
-            if member.display_name != "Participante" {
+            if sender_names::known(&member.display_name).is_some() {
                 sender_names::remember(&mut names, id, &member.display_name);
             }
         }
+    }
+    for (id, name) in &state.known_people {
+        sender_names::remember(&mut names, id, name);
     }
     sender_names::remember(&mut names, &state.user_id, &state.user_name);
     names
 }
 
 fn remember_authors(names: &mut HashMap<String, String>, messages: &[GraphMessage]) {
-    for message in messages.iter().filter(|message| !message.is_mine) {
+    for message in messages.iter().filter(|message| !message.is_mine && message.system_activity.is_none()) {
         if let Some(id) = message.author_id.as_deref() {
             sender_names::remember(names, id, &message.author);
         }

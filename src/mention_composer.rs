@@ -104,7 +104,8 @@ pub fn adjust(ranges:&mut Vec<Range>,old:&str,new:&str){
         assert_eq!(person(id,"",Some("Ana Beatriz"),Some(owner)).unwrap().name,"Ana Beatriz");
         assert_eq!(person(&format!("8:ORGID:{id}"),"Ana Costa",Some("Outro"),Some(owner)).unwrap().name,"Ana Costa");
         assert!(person(id,"",None,Some(owner)).is_none());
-        assert!(person(id,tr("Participant"),None,Some(owner)).unwrap().name==tr("Participant"));
+        assert!(person(id,tr("Participant"),None,Some(owner)).is_none());
+        assert_eq!(person(id,tr("Participant"),Some("Ana Beatriz"),Some(owner)).unwrap().name,"Ana Beatriz");
         assert!(person(owner,"Eu",Some("Eu"),Some(&format!("8:orgid:{owner}"))).is_none());
         assert!(person("bot","Bot",None,Some(owner)).is_none());
     }
@@ -115,7 +116,7 @@ pub fn view(state:&crate::TeamsApp)->Option<iced::Element<'_,crate::AppMessage>>
     use iced::{Element,Fill,Alignment};
     use iced::widget::{column,row,container,button,text,scrollable};
     let model=&state.mention_composer;
-    if state.section!=crate::Section::Chats || state.selected_chat!=model.chat {return None;}
+    if !state.shows_chat_conversation() || state.selected_chat!=model.chat {return None;}
     model.trigger.as_ref()?;
     let mut rows=column![].spacing(0);
     if model.loading {rows=rows.push(container(text(tr("Loading participants…")).size(16).style(ui_text(Tone::Secondary))).padding(24));}

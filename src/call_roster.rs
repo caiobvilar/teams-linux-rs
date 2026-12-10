@@ -13,6 +13,21 @@ use std::collections::BTreeMap;
 
 const CAP: usize = 200;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeetingRole {
+    #[default]
+    Unknown,
+    Attendee,
+    Presenter,
+    Organizer,
+}
+
+impl MeetingRole {
+    pub fn can_moderate_hands(self) -> bool {
+        matches!(self, Self::Organizer | Self::Presenter)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct RosterFace {
     /// Opaque Teams MRI used only to target a moderation command. Never render
@@ -26,6 +41,10 @@ pub struct RosterFace {
     pub is_waiting: bool,
     pub admission_known: bool,
     pub has_endpoints: bool,
+    pub hand_raised: bool,
+    pub hand_rank: Option<u64>,
+    pub hand_skin_tone: Option<u8>,
+    pub meeting_role: MeetingRole,
 }
 
 impl std::fmt::Debug for RosterFace {
@@ -39,8 +58,20 @@ impl std::fmt::Debug for RosterFace {
             .field("is_waiting", &self.is_waiting)
             .field("admission_known", &self.admission_known)
             .field("has_endpoints", &self.has_endpoints)
+            .field("hand_raised", &self.hand_raised)
+            .field("hand_rank", &self.hand_rank)
+            .field("hand_skin_tone", &self.hand_skin_tone)
+            .field("meeting_role", &self.meeting_role)
             .finish()
     }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct HandState {
+    raised: bool,
+    rank: Option<u64>,
+    state_id: Option<String>,
+    skin_tone: Option<u8>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -58,6 +89,8 @@ struct Person {
     is_self: bool,
     is_waiting: Option<bool>,
     has_endpoints: bool,
+    hand: HandState,
+    meeting_role: MeetingRole,
 }
 
 pub struct Roster {
@@ -98,8 +131,64 @@ impl Roster {
                 is_waiting: person.is_waiting == Some(true),
                 admission_known: person.is_waiting.is_some(),
                 has_endpoints: person.has_endpoints,
+                hand_raised: person.hand.raised,
+                hand_rank: person.hand.rank,
+                hand_skin_tone: person.hand.skin_tone,
+                meeting_role: person.meeting_role,
             })
             .collect()
+    }
+
+    pub(crate) fn self_hand_state(&self) -> (bool, Option<String>) {
+        self.people
+            .iter()
+            .find(|person| person.is_self)
+            .map(|person| (person.hand.raised, person.hand.state_id.clone()))
+            .unwrap_or((false, None))
+    }
+
+    pub(crate) fn participant_hand_state_id(&self, participant_id: &str) -> Option<String> {
+        self.people
+            .iter()
+            .find(|person| person.id.eq_ignore_ascii_case(participant_id) && person.hand.raised)
+            .and_then(|person| person.hand.state_id.clone())
+    }
+
+    pub(crate) fn self_can_moderate_hands(&self) -> bool {
+        self.people
+            .iter()
+            .find(|person| person.is_self)
+            .is_some_and(|person| person.meeting_role.can_moderate_hands())
+    }
+
+    pub(crate) fn resolve_sender(
+        &self,
+        participant_id: &str,
+        endpoint_participant_id: Option<&str>,
+    ) -> (String, String) {
+        if let Some(person) = self
+            .people
+            .iter()
+            .find(|person| !participant_id.is_empty() && person.id.eq_ignore_ascii_case(participant_id))
+        {
+            return (person.id.clone(), person.label.clone());
+        }
+        if let Some(leg) = endpoint_participant_id {
+            if let Some(((mri, _), _)) = self
+                .endpoints
+                .iter()
+                .find(|(_, endpoint)| !endpoint.participant.is_empty() && endpoint.participant == leg)
+            {
+                let label = self
+                    .people
+                    .iter()
+                    .find(|person| person.id.eq_ignore_ascii_case(mri))
+                    .map(|person| person.label.clone())
+                    .unwrap_or_default();
+                return (mri.clone(), label);
+            }
+        }
+        (participant_id.to_owned(), String::new())
     }
     #[cfg(feature = "libwebrtc-av")]
     pub(crate) fn first_remote_video_source(&self) -> Option<u32> {
@@ -282,6 +371,8 @@ fn parse_person(id: &str, value: &Value, self_mri: &str) -> Person {
         has_endpoints: has_nonempty_endpoints(value)
             || value.get("mediaStreams").is_some()
             || value.get("call").is_some(),
+        hand: parse_hand_state(value),
+        meeting_role: parse_meeting_role(value),
     };
     let mut endpoints: Vec<&Value> = match value.get("endpoints") {
         Some(Value::Object(map)) => map.values().collect(),
@@ -370,6 +461,117 @@ fn merge(current: &mut Person, incoming: Person, value: &Value) {
     current.is_self = incoming.is_self;
     if incoming.is_waiting.is_some() {
         current.is_waiting = incoming.is_waiting;
+    }
+    if has_published_states_field(value) {
+        current.hand = incoming.hand;
+    }
+    if incoming.meeting_role != MeetingRole::Unknown {
+        current.meeting_role = incoming.meeting_role;
+    }
+}
+
+fn has_published_states_field(value: &Value) -> bool {
+    if value.get("publishedStates").is_some() {
+        return true;
+    }
+    match value.get("endpoints") {
+        Some(Value::Object(map)) => map.values().any(|ep| ep.get("publishedStates").is_some()),
+        Some(Value::Array(list)) => list.iter().any(|ep| ep.get("publishedStates").is_some()),
+        _ => false,
+    }
+}
+
+fn parse_hand_state(value: &Value) -> HandState {
+    if let Some(found) = value.get("publishedStates").and_then(extract_raise_hand_state) {
+        return found;
+    }
+    let endpoints: Vec<&Value> = match value.get("endpoints") {
+        Some(Value::Object(map)) => map.values().collect(),
+        Some(Value::Array(list)) => list.iter().collect(),
+        _ => Vec::new(),
+    };
+    for endpoint in endpoints {
+        if let Some(found) = endpoint.get("publishedStates").and_then(extract_raise_hand_state) {
+            return found;
+        }
+    }
+    HandState::default()
+}
+
+fn extract_raise_hand_state(published_states: &Value) -> Option<HandState> {
+    let entries: Vec<&Value> = match published_states {
+        Value::Array(list) => list.iter().collect(),
+        Value::Object(map) => map.values().collect(),
+        _ => return None,
+    };
+    for entry in entries.into_iter().take(64) {
+        let state_type = entry
+            .get("stateType")
+            .or_else(|| entry.get("type"))
+            .and_then(Value::as_str);
+        if !state_type.is_some_and(|t| t.eq_ignore_ascii_case("raiseHands")) {
+            continue;
+        }
+        let state_id = entry
+            .get("stateId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
+        let rank = entry.get("typeRank").and_then(Value::as_u64);
+        let skin_tone = entry.get("content").and_then(parse_hand_content_skin_tone);
+        return Some(HandState {
+            raised: true,
+            rank,
+            state_id,
+            skin_tone,
+        });
+    }
+    None
+}
+
+fn parse_hand_content_skin_tone(content: &Value) -> Option<u8> {
+    match content {
+        Value::Object(map) => map
+            .get("skinTone")
+            .and_then(crate::call_reactions::parse_skin_tone_value),
+        Value::String(raw) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|parsed| parsed.get("skinTone").and_then(crate::call_reactions::parse_skin_tone_value)),
+        _ => None,
+    }
+}
+
+fn parse_meeting_role(value: &Value) -> MeetingRole {
+    let parse_one = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+        "organizer" => MeetingRole::Organizer,
+        "presenter" | "producer" | "coorganizer" | "co-organizer" => MeetingRole::Presenter,
+        "attendee" | "guest" => MeetingRole::Attendee,
+        _ => MeetingRole::Unknown,
+    };
+    let mut best = value
+        .get("meetingRole")
+        .or_else(|| value.get("role"))
+        .and_then(Value::as_str)
+        .map(parse_one)
+        .unwrap_or(MeetingRole::Unknown);
+    if let Some(roles) = value.get("meetingRoles").and_then(Value::as_array) {
+        for role in roles.iter().filter_map(Value::as_str) {
+            let parsed = parse_one(role);
+            if role_precedence(parsed) > role_precedence(best) {
+                best = parsed;
+            }
+        }
+    }
+    best
+}
+
+fn role_precedence(role: MeetingRole) -> u8 {
+    match role {
+        MeetingRole::Unknown => 0,
+        MeetingRole::Attendee => 1,
+        MeetingRole::Presenter => 2,
+        MeetingRole::Organizer => 3,
     }
 }
 
@@ -689,5 +891,67 @@ mod tests {
                 ("8:orgid:glenda".to_owned(), 302),
             ]
         );
+    }
+
+    #[test]
+    fn roster_parses_raised_hands_rank_skin_tone_roles_and_preserves_across_deltas() {
+        let mut roster = Roster::new("8:orgid:self".into());
+        roster.apply(&serde_json::json!({
+            "type": "Full",
+            "participants": {
+                "8:orgid:self": {
+                    "details": {"displayName": "Self"},
+                    "meetingRole": "presenter",
+                    "publishedStates": [
+                        {"stateType": "raiseHands", "stateId": "st-self", "typeRank": 2, "content": {"skinTone": 3}}
+                    ],
+                    "endpoints": {"e0": {"call": {}}}
+                },
+                "8:orgid:alice": {
+                    "details": {"displayName": "Alice"},
+                    "meetingRole": "attendee",
+                    "publishedStates": {
+                        "st-alice": {"stateType": "raiseHands", "stateId": "st-alice", "typeRank": 1, "content": "{\"skinTone\":1}"}
+                    },
+                    "endpoints": {"e1": {"call": {}}}
+                }
+            }
+        }));
+        assert!(roster.self_can_moderate_hands());
+        assert_eq!(roster.self_hand_state(), (true, Some("st-self".into())));
+        assert_eq!(roster.participant_hand_state_id("8:orgid:alice").as_deref(), Some("st-alice"));
+        let faces = roster.faces();
+        let alice = faces.iter().find(|f| f.participant_id == "8:orgid:alice").unwrap();
+        assert!(alice.hand_raised);
+        assert_eq!(alice.hand_rank, Some(1));
+        assert_eq!(alice.hand_skin_tone, Some(1));
+        assert_eq!(alice.meeting_role, MeetingRole::Attendee);
+        let me = faces.iter().find(|f| f.is_self).unwrap();
+        assert!(me.hand_raised);
+        assert_eq!(me.hand_rank, Some(2));
+        assert_eq!(me.hand_skin_tone, Some(3));
+        assert_eq!(me.meeting_role, MeetingRole::Presenter);
+
+        // Partial update without publishedStates preserves raised hand and role.
+        roster.apply(&serde_json::json!({
+            "participants": {
+                "8:orgid:alice": { "details": {"displayName": "Alice Smith"} }
+            }
+        }));
+        let alice = roster.faces().into_iter().find(|f| f.participant_id == "8:orgid:alice").unwrap();
+        assert!(alice.hand_raised);
+        assert_eq!(alice.hand_rank, Some(1));
+        assert_eq!(alice.label, "Alice Smith");
+
+        // Partial update with empty publishedStates clears raised hand.
+        roster.apply(&serde_json::json!({
+            "participants": {
+                "8:orgid:alice": { "publishedStates": [] }
+            }
+        }));
+        let alice = roster.faces().into_iter().find(|f| f.participant_id == "8:orgid:alice").unwrap();
+        assert!(!alice.hand_raised);
+        assert_eq!(alice.hand_rank, None);
+        assert!(roster.participant_hand_state_id("8:orgid:alice").is_none());
     }
 }

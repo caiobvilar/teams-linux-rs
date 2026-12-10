@@ -189,10 +189,11 @@ pub enum CallbackKind {
     AdmitSuccess,
     AdmitFailure,
     MediaRejection,
+    SendMessageStatus,
 }
 
 impl CallbackKind {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Progress,
         Self::MediaAnswer,
         Self::Acceptance,
@@ -219,6 +220,7 @@ impl CallbackKind {
             Self::AdmitSuccess,
             Self::AdmitFailure,
             Self::MediaRejection,
+            Self::SendMessageStatus,
         ];
     fn path(self) -> &'static str {
         match self {
@@ -250,6 +252,7 @@ impl CallbackKind {
             Self::AdmitSuccess => "/conversation/admitSuccess/",
             Self::AdmitFailure => "/conversation/admitFailure/",
             Self::MediaRejection => "/call/mediaRejection/",
+            Self::SendMessageStatus => "/conversation/sendMessageStatus/",
         }
     }
 }
@@ -359,7 +362,7 @@ mod tests {
             .into_iter()
             .map(|kind| callbacks.link(kind))
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(unique.len(), 26);
+        assert_eq!(unique.len(), 27);
         for kind in CallbackKind::ALL {
             let link = callbacks.link(kind);
             let url = Url::parse(link).unwrap();

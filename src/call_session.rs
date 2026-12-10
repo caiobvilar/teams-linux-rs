@@ -1284,8 +1284,14 @@ pub struct CallSession {
     transport: CallTransport,
     sequence: i64,
     endpoint_state_sequence: u64,
+    publish_state_sequence: u64,
     endpoint_state_link: Option<Url>,
     unmute_link: Option<Url>,
+    publish_state_link: Option<Url>,
+    remove_state_link: Option<Url>,
+    send_message_link: Option<Url>,
+    allow_raise_hands: bool,
+    reactions_disabled: bool,
     leave_link: Option<Url>,
     controller: Option<String>,
     update_media_url: Option<String>,
@@ -1373,6 +1379,15 @@ impl CallSession {
         self.resources.audio.is_some()
     }
     pub fn mute_supported(&self)->bool {self.endpoint_state_link.is_some() && !self.ending}
+    pub fn raise_hand_supported(&self) -> bool {
+        !self.ending
+            && self.allow_raise_hands
+            && self.publish_state_link.is_some()
+            && self.remove_state_link.is_some()
+    }
+    pub fn reactions_supported(&self) -> bool {
+        !self.ending && !self.reactions_disabled && self.send_message_link.is_some()
+    }
     pub fn mute_request(&mut self,key:&CallKey,muted:bool)->Result<(CallTransport,String,Value),SessionError>{
         if key!=&self.key {return Err(SessionError::StaleCall);}
         if self.ending {return Err(SessionError::Ending);}
@@ -1380,6 +1395,163 @@ impl CallSession {
         self.endpoint_state_sequence=self.endpoint_state_sequence.checked_add(1).ok_or(SessionError::InvalidUpdate)?;
         Ok((self.transport.clone(),link,json!({"from":self.participant,"endpointState":{
             "endpointStateSequenceNumber":self.endpoint_state_sequence,"state":{"isMuted":muted}}})))
+    }
+    pub(crate) fn publish_raise_hand_request(
+        &mut self,
+        key: &CallKey,
+        skin_tone: Option<u8>,
+    ) -> Result<(CallTransport, String, Value), SessionError> {
+        if key != &self.key {
+            return Err(SessionError::StaleCall);
+        }
+        if self.ending {
+            return Err(SessionError::Ending);
+        }
+        if !self.allow_raise_hands {
+            return Err(SessionError::InvalidUpdate);
+        }
+        let link = self
+            .publish_state_link
+            .as_ref()
+            .ok_or(SessionError::InvalidUpdate)?
+            .to_string();
+        self.publish_state_sequence = self
+            .publish_state_sequence
+            .checked_add(1)
+            .ok_or(SessionError::InvalidUpdate)?;
+        let content = match skin_tone.filter(|tone| *tone <= 5) {
+            Some(tone) => json!({ "skinTone": tone }),
+            None => json!({}),
+        };
+        let payload = json!({
+            "from": self.participant,
+            "publishedState": {
+                "content": content,
+                "level": "user",
+                "stateType": "raiseHands",
+                "sequenceNumber": self.publish_state_sequence
+            }
+        });
+        Ok((self.transport.clone(), link, payload))
+    }
+    pub(crate) fn remove_state_request(
+        &mut self,
+        key: &CallKey,
+        state_ids: Vec<String>,
+    ) -> Result<(CallTransport, String, Value), SessionError> {
+        if key != &self.key {
+            return Err(SessionError::StaleCall);
+        }
+        if self.ending {
+            return Err(SessionError::Ending);
+        }
+        if state_ids.is_empty()
+            || state_ids.len() > 64
+            || state_ids
+                .iter()
+                .any(|id| id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control))
+        {
+            return Err(SessionError::InvalidUpdate);
+        }
+        let link = self
+            .remove_state_link
+            .as_ref()
+            .ok_or(SessionError::InvalidUpdate)?
+            .to_string();
+        self.publish_state_sequence = self
+            .publish_state_sequence
+            .checked_add(1)
+            .ok_or(SessionError::InvalidUpdate)?;
+        let payload = json!({
+            "from": self.participant,
+            "sequenceNumber": self.publish_state_sequence,
+            "scope": "specified",
+            "stateIds": state_ids
+        });
+        Ok((self.transport.clone(), link, payload))
+    }
+    pub(crate) fn remove_all_hands_request(
+        &mut self,
+        key: &CallKey,
+    ) -> Result<(CallTransport, String, Value), SessionError> {
+        if key != &self.key {
+            return Err(SessionError::StaleCall);
+        }
+        if self.ending {
+            return Err(SessionError::Ending);
+        }
+        let link = self
+            .remove_state_link
+            .as_ref()
+            .ok_or(SessionError::InvalidUpdate)?
+            .to_string();
+        self.publish_state_sequence = self
+            .publish_state_sequence
+            .checked_add(1)
+            .ok_or(SessionError::InvalidUpdate)?;
+        let payload = json!({
+            "from": self.participant,
+            "sequenceNumber": self.publish_state_sequence,
+            "scope": "all",
+            "stateType": "raiseHands"
+        });
+        Ok((self.transport.clone(), link, payload))
+    }
+    pub(crate) fn send_reaction_request(
+        &self,
+        key: &CallKey,
+        kind: crate::call_reactions::MeetingReactionKind,
+        skin_tone: Option<u8>,
+        reaction_id: &str,
+        callbacks: &CallCallbacks,
+    ) -> Result<(CallTransport, String, Value), SessionError> {
+        if key != &self.key {
+            return Err(SessionError::StaleCall);
+        }
+        if self.ending {
+            return Err(SessionError::Ending);
+        }
+        if self.reactions_disabled {
+            return Err(SessionError::InvalidUpdate);
+        }
+        if reaction_id.trim().is_empty()
+            || reaction_id.len() > 128
+            || reaction_id.chars().any(char::is_control)
+        {
+            return Err(SessionError::InvalidUpdate);
+        }
+        let link = self
+            .send_message_link
+            .as_ref()
+            .ok_or(SessionError::InvalidUpdate)?
+            .to_string();
+        let operation_id = crate::call_context::native_id();
+        let mut entry = json!({
+            "id": reaction_id,
+            "name": kind.wire_name(),
+            "count": 1
+        });
+        if kind.is_diverse() {
+            if let Some(tone) = skin_tone.filter(|tone| *tone <= 5) {
+                entry["attributes"] = json!({ "skinTone": tone });
+            }
+        }
+        let payload = json!({
+            "from": self.participant,
+            "messageContent": [{
+                "operationId": operation_id,
+                "type": "Reaction",
+                "scope": "all",
+                "to": [],
+                "payload": {
+                    "values": [entry]
+                },
+                "links": {
+                    "sendMessageStatus": callbacks.link(CallbackKind::SendMessageStatus)
+                }
+            }]
+        });
+        Ok((self.transport.clone(), link, payload))
     }
     pub(crate) fn server_unmute_request(&self, key: &CallKey) -> Result<(CallTransport,String,Value),SessionError> {
         if key!=&self.key { return Err(SessionError::StaleCall); }
@@ -1466,8 +1638,14 @@ impl CallSession {
             resources,
             sequence: -1,
             endpoint_state_sequence: 1,
+            publish_state_sequence: 0,
             endpoint_state_link: None,
             unmute_link: None,
+            publish_state_link: None,
+            remove_state_link: None,
+            send_message_link: None,
+            allow_raise_hands: true,
+            reactions_disabled: false,
             leave_link: None,
             controller: None,
             update_media_url: None,
@@ -1544,7 +1722,34 @@ impl CallSession {
             Some(Value::String(link)) => Some(origin.link(link).map_err(|_|ControlUpdateError::EndpointControl)?),
             _ => return Err(ControlUpdateError::EndpointControl),
         };
+        let optional_link = |pointer: &str, existing: &Option<Url>| -> Result<Option<Url>, ControlUpdateError> {
+            match body.pointer(pointer) {
+                None | Some(Value::Null) => Ok(existing.as_ref().and_then(|link| origin.link(link.as_str()).ok())),
+                Some(Value::String(link)) => Ok(Some(origin.link(link).map_err(|_| ControlUpdateError::EndpointControl)?)),
+                _ => Err(ControlUpdateError::EndpointControl),
+            }
+        };
+        let publish_state_link = optional_link("/links/publishState", &self.publish_state_link)?;
+        let remove_state_link = optional_link("/links/removeState", &self.remove_state_link)?;
+        let send_message_link = optional_link("/links/sendMessage", &self.send_message_link)?;
+        if let Some(allowed) = body
+            .pointer("/meetingDetails/meetingCapability/allowRaiseHands")
+            .or_else(|| body.pointer("/allowRaiseHands"))
+            .and_then(Value::as_bool)
+        {
+            self.allow_raise_hands = allowed;
+        }
+        if let Some(disabled) = body
+            .pointer("/meetingDetails/disableReactions")
+            .or_else(|| body.pointer("/disableReactions"))
+            .and_then(Value::as_bool)
+        {
+            self.reactions_disabled = disabled;
+        }
         self.unmute_link=unmute_link;
+        self.publish_state_link = publish_state_link;
+        self.remove_state_link = remove_state_link;
+        self.send_message_link = send_message_link;
         self.endpoint_state_link=endpoint_state_link;
         self.transport.origin = origin;
         self.leave_link = Some(leave);
@@ -1666,5 +1871,185 @@ impl CallSession {
         self.leave_link = None;
         self.resources.stop().await;
         Ok(true)
+    }
+}
+
+/// Extract the minimal control-link and capability projection from a
+/// conversation response or `ConversationUpdate` callback.
+pub(crate) fn project_control_update(body: &Value) -> Value {
+    let mut projected = json!({
+        "conversationController": body.get("conversationController"),
+        "links": {
+            "leave": body.pointer("/links/leave"),
+            "updateEndpointState": body.pointer("/links/updateEndpointState"),
+            "unmute": body.pointer("/links/unmute"),
+            "publishState": body.pointer("/links/publishState"),
+            "removeState": body.pointer("/links/removeState"),
+            "sendMessage": body.pointer("/links/sendMessage")
+        }
+    });
+    if let Some(sequence) = body.get("sequenceNumber").filter(|v| !v.is_null()) {
+        projected["sequenceNumber"] = sequence.clone();
+    }
+    if let Some(allowed) = body
+        .pointer("/meetingDetails/meetingCapability/allowRaiseHands")
+        .or_else(|| body.pointer("/meetingCapability/allowRaiseHands"))
+        .or_else(|| body.pointer("/allowRaiseHands"))
+        .and_then(Value::as_bool)
+    {
+        projected["allowRaiseHands"] = json!(allowed);
+    }
+    if let Some(disabled) = body
+        .pointer("/meetingDetails/disableReactions")
+        .or_else(|| body.pointer("/disableReactions"))
+        .and_then(Value::as_bool)
+    {
+        projected["disableReactions"] = json!(disabled);
+    }
+    projected
+}
+
+#[cfg(test)]
+mod meet08_tests {
+    use super::*;
+
+    fn fixture_session(base: &str) -> CallSession {
+        let transport = CallTransport::with_headers(
+            ServiceOrigin(Url::parse(base).unwrap()),
+            credential_headers(CallingTokenType::Skype, "fixture-secret").unwrap(),
+        )
+        .unwrap();
+        let participant = LocalParticipant {
+            id: "8:orgid:fixture-self".into(),
+            display_name: "Alex".into(),
+            endpoint_id: "ep-self".into(),
+            participant_id: "part-self".into(),
+            language_id: "pt-BR".into(),
+        };
+        CallSession::new(
+            CallKey { generation: 1, id: "meet-08".into() },
+            participant,
+            transport,
+            CallResources::default(),
+        )
+        .unwrap()
+    }
+
+    fn fixture_callbacks() -> CallCallbacks {
+        let context = crate::call_context::CallContext::from_connected_event(
+            &json!({
+                "messagingRoot": "https://fixture.trouter.skype.com/v4/opaque/",
+                "transportEndpointId": "fixture-ep",
+                "ttlSeconds": 3600
+            })
+            .to_string(),
+        )
+        .unwrap();
+        context
+            .prepare_callbacks(CallKey { generation: 1, id: "meet-08".into() })
+            .unwrap()
+    }
+
+    #[test]
+    fn raise_hand_and_reaction_requests_follow_observed_contract_and_permissions() {
+        let base = "https://teams.microsoft.com";
+        let key = CallKey { generation: 1, id: "meet-08".into() };
+        let callbacks = fixture_callbacks();
+        let mut session = fixture_session(base);
+        assert!(!session.raise_hand_supported());
+        assert!(!session.reactions_supported());
+
+        let update = project_control_update(&json!({
+            "sequenceNumber": 1,
+            "conversationController": format!("{base}/conv/1"),
+            "links": {
+                "leave": format!("{base}/conv/1/leave"),
+                "publishState": format!("{base}/conv/1/publishState"),
+                "removeState": format!("{base}/conv/1/removeState"),
+                "sendMessage": format!("{base}/conv/1/sendMessage")
+            }
+        }));
+        assert!(session.apply_conversation_update(&key, &serde_json::to_vec(&update).unwrap()).unwrap());
+        assert!(session.raise_hand_supported());
+        assert!(session.reactions_supported());
+
+        let (_, pub_url, pub_body) = session.publish_raise_hand_request(&key, Some(2)).unwrap();
+        assert_eq!(pub_url, format!("{base}/conv/1/publishState"));
+        assert_eq!(pub_body["publishedState"]["stateType"], "raiseHands");
+        assert_eq!(pub_body["publishedState"]["level"], "user");
+        assert_eq!(pub_body["publishedState"]["sequenceNumber"], 1);
+        assert_eq!(pub_body["publishedState"]["content"]["skinTone"], 2);
+
+        let (_, rem_url, rem_body) = session.remove_state_request(&key, vec!["st-1".into()]).unwrap();
+        assert_eq!(rem_url, format!("{base}/conv/1/removeState"));
+        assert_eq!(rem_body["scope"], "specified");
+        assert_eq!(rem_body["stateIds"], json!(["st-1"]));
+        assert_eq!(rem_body["sequenceNumber"], 2);
+
+        let (_, all_url, all_body) = session.remove_all_hands_request(&key).unwrap();
+        assert_eq!(all_url, format!("{base}/conv/1/removeState"));
+        assert_eq!(all_body["scope"], "all");
+        assert_eq!(all_body["stateType"], "raiseHands");
+        assert_eq!(all_body["sequenceNumber"], 3);
+
+        let (_, rx_url, rx_body) = session
+            .send_reaction_request(
+                &key,
+                crate::call_reactions::MeetingReactionKind::Applause,
+                Some(4),
+                "rx-1",
+                &callbacks,
+            )
+            .unwrap();
+        assert_eq!(rx_url, format!("{base}/conv/1/sendMessage"));
+        assert_eq!(rx_body["messageContent"][0]["type"], "Reaction");
+        assert_eq!(rx_body["messageContent"][0]["scope"], "all");
+        assert_eq!(rx_body["messageContent"][0]["payload"]["values"][0]["name"], "applause");
+        assert_eq!(rx_body["messageContent"][0]["payload"]["values"][0]["attributes"]["skinTone"], 4);
+        assert!(rx_body["messageContent"][0]["links"]["sendMessageStatus"]
+            .as_str()
+            .unwrap()
+            .contains("/conversation/sendMessageStatus/"));
+
+        // Non-diverse reaction omits skinTone even if user configured one.
+        let (_, _, heart_body) = session
+            .send_reaction_request(
+                &key,
+                crate::call_reactions::MeetingReactionKind::Heart,
+                Some(4),
+                "rx-2",
+                &callbacks,
+            )
+            .unwrap();
+        assert!(heart_body["messageContent"][0]["payload"]["values"][0].get("attributes").is_none());
+
+        // Foreign link origin must be rejected without corrupting existing links.
+        let bad = project_control_update(&json!({
+            "sequenceNumber": 2,
+            "conversationController": format!("{base}/conv/1"),
+            "links": {
+                "leave": format!("{base}/conv/1/leave"),
+                "sendMessage": "https://evil.invalid/sendMessage"
+            }
+        }));
+        assert!(session.apply_conversation_update(&key, &serde_json::to_vec(&bad).unwrap()).is_err());
+
+        // Capability flags disable commands cleanly.
+        let restricted = project_control_update(&json!({
+            "sequenceNumber": 3,
+            "conversationController": format!("{base}/conv/1"),
+            "links": { "leave": format!("{base}/conv/1/leave") },
+            "meetingDetails": {
+                "disableReactions": true,
+                "meetingCapability": { "allowRaiseHands": false }
+            }
+        }));
+        assert!(session.apply_conversation_update(&key, &serde_json::to_vec(&restricted).unwrap()).unwrap());
+        assert!(!session.raise_hand_supported());
+        assert!(!session.reactions_supported());
+        assert!(session.publish_raise_hand_request(&key, None).is_err());
+        assert!(session
+            .send_reaction_request(&key, crate::call_reactions::MeetingReactionKind::Like, None, "rx-3", &callbacks)
+            .is_err());
     }
 }

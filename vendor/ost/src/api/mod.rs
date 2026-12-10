@@ -133,14 +133,16 @@ pub use chat::{
     pick_pins, thread_pins_url,
 };
 pub use files::{
-    UploadFileChanged, UploadProgress, content_range_value, copy_body, copy_file_data, create_link_data,
-    delete_file_data, download_file_data, download_file_version_data, drive_item_path,
-    drive_recents_path, folder_children_path, list_chat_files_data, list_chat_files_data_opts,
+    FileRecipient, UploadFileChanged, UploadOptions, UploadProgress, content_range_value, copy_body,
+    copy_file_data, create_link_data, delete_file_data, download_file_data,
+    download_file_version_data, drive_item_path, drive_recents_path, folder_children_path,
+    invite_recipients_body, list_chat_files_data, list_chat_files_data_opts,
     list_drive_recents_data, list_file_versions_data, list_folder_children_data,
     list_message_files_data, message_path, move_body, move_file_data, rename_body,
     rename_file_data, restore_file_version_data, upload_chunk_ranges, upload_file_data,
-    upload_file_data_idem, upload_file_data_idem_verified, upload_file_data_with_progress,
-    upload_session_body,
+    upload_file_data_idem, upload_file_data_idem_verified,
+    upload_file_data_idem_verified_with_options, upload_file_data_with_progress,
+    upload_session_body, users_link_body,
 };
 pub use filesearch::{
     FIND_MAX_LIMIT, clamp_limit, drive_search_path, parse_drive_search_response,
