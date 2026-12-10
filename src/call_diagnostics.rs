@@ -519,6 +519,7 @@ pub(crate) fn fault(fault: crate::native_call::Fault) {
         Fault::Timeout => "call_fault_timeout",
         Fault::Unsupported => "call_fault_unsupported",
         Fault::Consent => "call_fault_consent",
+        Fault::StreamingOnly => "call_fault_streaming_only",
         Fault::Worker => "call_fault_worker",
         Fault::RemoteBeforeAcceptance => "call_fault_remote_before_acceptance",
     };

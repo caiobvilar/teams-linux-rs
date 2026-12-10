@@ -24,6 +24,8 @@ pub enum JoinError {
     StaleTransport,
     InvalidController,
     InteractionRequired,
+    /// Teams admits this user only as a viewer of the meeting's live stream.
+    StreamingOnly,
     InvalidAcceptance,
     Cancelled,
     InvalidState,
@@ -755,6 +757,24 @@ pub async fn start_meeting<M: Into<PreparedMedia>>(
     if let Some(audio)=audio.take(){audio.close().await;}
     result
 }
+
+/// Large meetings can admit someone only to the live stream. The resolver marks
+/// that with `joinAsStreamingUser`, on the local participant or its roster entry.
+fn joins_as_streaming_viewer(body: &Value, self_id: &str) -> bool {
+    let flagged = |participant: Option<&Value>| {
+        participant
+            .and_then(|p| p.get("joinAsStreamingUser"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    flagged(body.get("selfParticipant"))
+        || flagged(body.pointer("/subscriptionDetails/selfParticipant"))
+        || flagged(
+            body.pointer("/roster/participants")
+                .and_then(|people| people.get(self_id)),
+        )
+}
+
 async fn start_meeting_inner(
     route:CallRoute,transport:CallTransport,start:StartMeeting,audio:&mut Option<PreparedMedia>,mut cancel:watch::Receiver<bool>,
 )->Result<StartResult,JoinError>{
@@ -834,6 +854,13 @@ async fn start_meeting_inner(
         if let Some(audio)=audio.take(){audio.close().await;}
         let _ = session.cancel_outgoing(&start.key).await;
         return Err(JoinError::InteractionRequired);
+    }
+    // A viewer never receives a call acceptance, so offering media would only
+    // wait for the timeout.
+    if joins_as_streaming_viewer(&body, &start.identity.id) {
+        if let Some(audio)=audio.take(){audio.close().await;}
+        let _ = session.cancel_outgoing(&start.key).await;
+        return Err(JoinError::StreamingOnly);
     }
     if two_phase {
         if *cancel.borrow() || cancel.has_changed().is_err() {
@@ -2057,6 +2084,25 @@ pub async fn decline_incoming_call(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn streaming_viewer_is_detected_only_for_the_local_participant() {
+        let me = "8:orgid:me";
+        for body in [
+            serde_json::json!({"selfParticipant":{"joinAsStreamingUser":true}}),
+            serde_json::json!({"subscriptionDetails":{"selfParticipant":{"joinAsStreamingUser":true}}}),
+            serde_json::json!({"roster":{"participants":{"8:orgid:me":{"joinAsStreamingUser":true}}}}),
+        ] {
+            assert!(super::joins_as_streaming_viewer(&body, me));
+        }
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"selfParticipant":{"joinAsStreamingUser":false}}),
+            serde_json::json!({"activeModalities":{"broadcast":{}}}),
+            serde_json::json!({"roster":{"participants":{"8:orgid:other":{"joinAsStreamingUser":true}}}}),
+        ] {
+            assert!(!super::joins_as_streaming_viewer(&body, me));
+        }
+    }
     use super::*;
     use std::{sync::mpsc, time::Duration};
     use tiny_http::{Header, Response, Server};

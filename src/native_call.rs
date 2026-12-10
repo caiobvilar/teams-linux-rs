@@ -99,6 +99,7 @@ pub enum Fault {
     Worker,
     RemoteBeforeAcceptance,
     Invitation,
+    StreamingOnly,
 }
 fn audio_fault(error: crate::call_audio::AudioFailure) -> Fault {
     match error {
@@ -152,6 +153,7 @@ impl Fault {
             Self::Consent => {
                 "Esta reunião exige uma confirmação adicional ainda não suportada pelo cliente."
             }
+            Self::StreamingOnly => crate::i18n::tr("You can only watch this meeting as a live stream, which this app does not support yet. Open it in your browser."),
             Self::Invitation => "Não foi possível resolver o convite da reunião. Confira se o link está completo e tente novamente.",
             Self::Worker => "O serviço nativo da chamada foi interrompido.",
             Self::RemoteBeforeAcceptance => "O serviço encerrou a tentativa antes de aceitar sua entrada na reunião.",
@@ -734,6 +736,7 @@ fn stopped(subscription: &CallSubscription) -> Result<(), Fault> {
 fn join_fault(error: call_join::JoinError) -> Fault {
     match error {
         call_join::JoinError::InteractionRequired => Fault::Consent,
+        call_join::JoinError::StreamingOnly => Fault::StreamingOnly,
         call_join::JoinError::Media(crate::call_media::MediaError::UnsupportedCodec) => {
             Fault::Codec
         }
