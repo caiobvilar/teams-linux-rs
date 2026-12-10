@@ -1,5 +1,6 @@
 //! One running copy per session. The first launch owns the application name on
-//! the session bus; later launches ask it to come forward and exit.
+//! the session bus; later launches ask it to come forward, hand it any meeting
+//! link and exit.
 
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use std::{
@@ -11,38 +12,50 @@ use zbus::fdo::{RequestNameFlags, RequestNameReply};
 const OBJECT_PATH: &str = "/io/github/gutopardini/TeamsLinux";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-static ACTIVATIONS: OnceLock<Mutex<Option<UnboundedReceiver<()>>>> = OnceLock::new();
+/// A later launch, with the link it was given.
+pub type Activation = Option<String>;
+
+static ACTIVATIONS: OnceLock<Mutex<Option<UnboundedReceiver<Activation>>>> = OnceLock::new();
 static CLOSING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
 struct Application {
-    activations: UnboundedSender<()>,
+    activations: UnboundedSender<Activation>,
     closing: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.freedesktop.Application")]
 impl Application {
-    fn activate(
-        &self,
-        _platform_data: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-    ) -> zbus::fdo::Result<()> {
+    fn activate(&self, _platform_data: PlatformData) -> zbus::fdo::Result<()> {
+        self.forward(None)
+    }
+
+    fn open(&self, uris: Vec<String>, _platform_data: PlatformData) -> zbus::fdo::Result<()> {
+        self.forward(uris.into_iter().next())
+    }
+}
+
+type PlatformData = std::collections::HashMap<String, zbus::zvariant::OwnedValue>;
+
+impl Application {
+    fn forward(&self, activation: Activation) -> zbus::fdo::Result<()> {
         // A copy that is shutting down must not swallow the new launch.
         if self.closing.load(Ordering::Acquire) {
             return Err(zbus::fdo::Error::Failed("closing".into()));
         }
         self.activations
-            .unbounded_send(())
+            .unbounded_send(activation)
             .map_err(|_| zbus::fdo::Error::Failed("closing".into()))
     }
 }
 
 enum Claim {
     /// This is the only copy. The connection holds the name while it lives.
-    Primary(zbus::Connection, UnboundedReceiver<()>, Arc<AtomicBool>),
+    Primary(zbus::Connection, UnboundedReceiver<Activation>, Arc<AtomicBool>),
     /// A running copy accepted the activation.
     Forwarded,
 }
 
-async fn claim(address: Option<&str>) -> zbus::Result<Claim> {
+async fn claim(address: Option<&str>, link: Option<&str>) -> zbus::Result<Claim> {
     let (activations, receiver) = mpsc::unbounded();
     let closing = Arc::new(AtomicBool::new(false));
     let builder = match address {
@@ -61,15 +74,15 @@ async fn claim(address: Option<&str>) -> zbus::Result<Claim> {
         Ok(RequestNameReply::PrimaryOwner) => Ok(Claim::Primary(connection, receiver, closing)),
         Ok(_) | Err(zbus::Error::NameTaken) => {
             let platform_data = std::collections::HashMap::<&str, zbus::zvariant::Value>::new();
-            connection
-                .call_method(
-                    Some(crate::APP_ID),
-                    OBJECT_PATH,
-                    Some("org.freedesktop.Application"),
-                    "Activate",
-                    &(platform_data,),
-                )
-                .await?;
+            let (target, interface) = (Some(crate::APP_ID), Some("org.freedesktop.Application"));
+            match link {
+                Some(link) => connection
+                    .call_method(target, OBJECT_PATH, interface, "Open", &(vec![link], platform_data))
+                    .await?,
+                None => connection
+                    .call_method(target, OBJECT_PATH, interface, "Activate", &(platform_data,))
+                    .await?,
+            };
             Ok(Claim::Forwarded)
         }
         Err(error) => Err(error),
@@ -78,12 +91,12 @@ async fn claim(address: Option<&str>) -> zbus::Result<Claim> {
 
 /// Returns `false` when a running copy took over and this process should exit.
 /// Without a usable session bus the app starts as before.
-pub fn acquire() -> bool {
+pub fn acquire(link: Option<String>) -> bool {
     let (result, answer) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("single-instance".into()).spawn(move || {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
         runtime.block_on(async move {
-            match tokio::time::timeout(TIMEOUT, claim(None)).await {
+            match tokio::time::timeout(TIMEOUT, claim(None, link.as_deref())).await {
                 Ok(Ok(Claim::Primary(connection, receiver, closing))) => {
                     let _ = ACTIVATIONS.set(Mutex::new(Some(receiver)));
                     let _ = CLOSING.set(closing);
@@ -108,12 +121,12 @@ pub fn closing() {
 }
 
 /// One item for every later launch of the app.
-pub fn activations() -> impl futures::Stream<Item = ()> {
+pub fn activations() -> impl futures::Stream<Item = Activation> {
     let receiver = ACTIVATIONS.get().and_then(|slot| slot.lock().ok()?.take());
     futures::stream::unfold(receiver, |receiver| async {
         use futures::StreamExt;
         let Some(mut receiver) = receiver else { return std::future::pending().await };
-        receiver.next().await.map(|()| ((), Some(receiver)))
+        receiver.next().await.map(|activation| (activation, Some(receiver)))
     })
 }
 
@@ -142,17 +155,20 @@ mod tests {
         let bus = Bus::new();
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let Claim::Primary(first, mut activations, closing) = claim(Some(&bus.1)).await.unwrap()
+            let Claim::Primary(first, mut activations, closing) = claim(Some(&bus.1), None).await.unwrap()
                 else { panic!("the first launch must own the name") };
 
-            assert!(matches!(claim(Some(&bus.1)).await.unwrap(), Claim::Forwarded));
-            assert_eq!(activations.next().await, Some(()));
+            assert!(matches!(claim(Some(&bus.1), None).await.unwrap(), Claim::Forwarded));
+            assert_eq!(activations.next().await, Some(None));
+            let link = "https://teams.microsoft.com/meet/123456?p=fixture";
+            assert!(matches!(claim(Some(&bus.1), Some(link)).await.unwrap(), Claim::Forwarded));
+            assert_eq!(activations.next().await, Some(Some(link.to_owned())));
 
             closing.store(true, Ordering::Release);
-            assert!(claim(Some(&bus.1)).await.is_err());
+            assert!(claim(Some(&bus.1), None).await.is_err());
 
             first.close().await.unwrap();
-            assert!(matches!(claim(Some(&bus.1)).await.unwrap(), Claim::Primary(..)));
+            assert!(matches!(claim(Some(&bus.1), None).await.unwrap(), Claim::Primary(..)));
         });
     }
 }

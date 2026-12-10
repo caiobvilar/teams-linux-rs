@@ -217,7 +217,7 @@ fn main() -> iced::Result {
         return Ok(());
     }
     // Demo runs are independent of the real app and of each other.
-    if !std::env::args().any(|arg| arg == "--demo") && !single_instance::acquire() {
+    if !std::env::args().any(|arg| arg == "--demo") && !single_instance::acquire(launch_meeting_link()) {
         return Ok(());
     }
     let initial_preferences = reading_preferences(std::env::args().any(|arg| arg == "--demo"));
@@ -243,6 +243,28 @@ fn main() -> iced::Result {
         .theme(|state: &TeamsApp, _window| teams_theme(state.preferences.appearance))
         .subscription(subscription)
         .run()
+}
+
+/// The meeting link passed on the command line, as an HTTPS URL.
+fn launch_meeting_link() -> Option<String> {
+    std::env::args().skip(1)
+        .find_map(|arg| meeting::JoinLink::from_launch_argument(&arg))
+        .map(|link| link.browser_url().to_owned())
+}
+
+/// Show the pre-join screen for a link that came from outside the app. Joining
+/// still takes a click, and a call in progress is left alone.
+fn open_external_meeting(state: &mut TeamsApp, link: String) -> Task<AppMessage> {
+    if meeting::JoinLink::parse(&link).is_err() { return Task::none(); }
+    if state.native_call.is_some() {
+        state.status = tr("End your current call before joining another meeting.").into();
+        return Task::none();
+    }
+    if state.session.is_none() && !state.demo_mode {
+        state.pending_meeting_link = Some(link);
+        return Task::none();
+    }
+    open_meeting_entry(state, link, tr("Teams meeting").into())
 }
 
 fn window_icon() -> Option<iced::window::Icon> {
@@ -489,7 +511,7 @@ enum AppMessage {
     StartSidebarResize,
     SidebarWidthChanged(u16),
     SidebarDragMoved(f32),
-    AnotherInstanceLaunched,
+    AnotherInstanceLaunched(single_instance::Activation),
     EndSidebarResize,
     SetChatListFilter(ChatListFilter),
     ToggleSidebarSection(chat_sidebar::Section),
@@ -2034,6 +2056,8 @@ struct ScheduleEditState {
 
 struct TeamsApp {
     resizing_sidebar: bool,
+    /// A meeting link waiting for sign-in to finish.
+    pending_meeting_link: Option<String>,
     chat_render_revision: u64,
     gif_frame_revision: u64,
     chat_list_revision: u64,
@@ -4426,6 +4450,9 @@ impl TeamsApp {
 
     fn boot() -> (Self, Task<AppMessage>) {
         let mut state = Self::new();
+        // Signed in, this waits for the session; the demo opens it right away.
+        let launched_meeting = launch_meeting_link()
+            .map_or_else(Task::none, |link| open_external_meeting(&mut state, link));
         let task = if !state.demo_mode && !state.client_id.is_empty() {
             state.restoring_session = true;
             state.startup_loading = true;
@@ -4509,6 +4536,7 @@ impl TeamsApp {
             calendar_reopen,
             calendar_demo_loaded,
             calendar_minimized_demo,
+            launched_meeting,
         ];
         if state.prejoin.is_some() {
             state.call_stage_visible = true;
@@ -5166,6 +5194,7 @@ impl TeamsApp {
         let blur_control = background_blur::BlurControl::new(preferences.background_blur);
         let mut app = Self {
             resizing_sidebar: false,
+            pending_meeting_link: None,
             chat_render_revision: 0,
             gif_frame_revision: 0,
             chat_list_revision: 0,
@@ -10854,7 +10883,7 @@ fn sidebar_drag_event(event: iced::Event, _: iced::event::Status, _: iced::windo
 
 fn another_instance_launches() -> impl iced::futures::Stream<Item = AppMessage> {
     use iced::futures::StreamExt;
-    single_instance::activations().map(|()| AppMessage::AnotherInstanceLaunched)
+    single_instance::activations().map(AppMessage::AnotherInstanceLaunched)
 }
 
 fn startup_ticks() -> impl iced::futures::Stream<Item = AppMessage> {
@@ -11622,15 +11651,16 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.resizing_sidebar = false;
             state.save_preferences()
         }
-        AppMessage::AnotherInstanceLaunched => {
+        AppMessage::AnotherInstanceLaunched(link) => {
             if state.closing_window { return Task::none(); }
-            let Some(id) = state.main_window else { return focus_main_window(state) };
+            let open = link.map_or_else(Task::none, |link| open_external_meeting(state, link));
+            let Some(id) = state.main_window else { return Task::batch([open, focus_main_window(state)]) };
             // Wayland compositors may refuse to raise a window, so also ask
             // for attention.
-            focus_main_window(state).chain(iced::window::request_user_attention(
+            Task::batch([open, focus_main_window(state).chain(iced::window::request_user_attention(
                 id,
                 Some(iced::window::UserAttention::Critical),
-            ))
+            ))])
         }
         AppMessage::CloseMainWindow(id) => {
             if state.closing_window { return Task::none(); }
@@ -18426,13 +18456,17 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 "Conta autenticada".to_owned()
             };
             state.loading_chats = true;
-            Task::perform(
+            let load = Task::perform(
                 background::run(move || {
                     let _ = session.remember();
                     load_chats_with_hidden_cache(session)
                 }),
                 AppMessage::ChatsLoaded,
-            )
+            );
+            match state.pending_meeting_link.take() {
+                Some(link) => Task::batch([load, open_external_meeting(state, link)]),
+                None => load,
+            }
         }
         AppMessage::AuthenticationComplete(Err(error)) => {
             state.signing_in = false;
@@ -23219,6 +23253,24 @@ mod tests {
         assert!(!state.resizing_sidebar);
         drop(update(&mut state, AppMessage::SidebarDragMoved(500.0)));
         assert_eq!(state.preferences.chat_sidebar_width, 240);
+    }
+
+    #[test]
+    fn external_meeting_link_waits_for_sign_in_and_never_joins_by_itself() {
+        let link = "https://teams.microsoft.com/meet/123456?p=fixture";
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = false;
+        drop(update(&mut state, AppMessage::AnotherInstanceLaunched(Some(link.into()))));
+        assert!(state.prejoin.is_none());
+        assert_eq!(state.pending_meeting_link.as_deref(), Some(link));
+
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        drop(update(&mut state, AppMessage::AnotherInstanceLaunched(Some("https://example.com/meet/1".into()))));
+        assert!(state.prejoin.is_none());
+        drop(update(&mut state, AppMessage::AnotherInstanceLaunched(Some(link.into()))));
+        assert_eq!(state.prejoin.as_ref().map(|join| join.input.as_str()), Some(link));
+        assert!(state.native_call.is_none());
     }
 
     #[test]

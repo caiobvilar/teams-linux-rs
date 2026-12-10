@@ -85,6 +85,25 @@ impl JoinLink {
         link.meeting_coordinates()?;
         Ok(link)
     }
+    /// A meeting link the desktop launched the app with: an HTTPS invitation or
+    /// the `msteams:` form the Teams web pages use. Anything else is `None`.
+    pub fn from_launch_argument(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let Some(rest) = value.get(..8).filter(|scheme| scheme.eq_ignore_ascii_case("msteams:"))
+            .map(|_| &value[8..])
+        else {
+            return Self::parse(value).ok();
+        };
+        // `msteams://teams.microsoft.com/...` names the host; `msteams:/...` does not.
+        let url = if rest.starts_with("//") {
+            format!("https:{rest}")
+        } else if rest.starts_with('/') {
+            format!("https://teams.microsoft.com{rest}")
+        } else {
+            return None;
+        };
+        Self::parse(&url).ok()
+    }
     pub fn browser_url(&self) -> &str {
         &self.url
     }
@@ -835,6 +854,29 @@ impl std::fmt::Display for AudioChoice {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn launch_arguments_accept_only_teams_meeting_links() {
+        let url = |value: &str| JoinLink::from_launch_argument(value).map(|link| link.browser_url().to_owned());
+        let meetup = "https://teams.microsoft.com/l/meetup-join/19%3Afixture%40thread.v2/0";
+        for value in [
+            meetup,
+            "msteams:/l/meetup-join/19%3Afixture%40thread.v2/0",
+            "MSTeams://teams.microsoft.com/l/meetup-join/19%3Afixture%40thread.v2/0",
+        ] {
+            assert_eq!(url(value).as_deref(), Some(meetup), "{value}");
+        }
+        assert_eq!(url("msteams://teams.live.com/meet/123456?p=fixture").as_deref(),
+            Some("https://teams.live.com/meet/123456?p=fixture"));
+        for value in [
+            "", "--demo", "msteams:", "msteams:l/meetup-join/x", "msteámś:/meet/1",
+            "msteams://example.com/meet/123456", "msteams:/l/chat/0/0",
+            "msteams://user@teams.microsoft.com/meet/123456",
+            "https://example.com/meet/123456", "file:///etc/passwd",
+        ] {
+            assert_eq!(url(value), None, "{value}");
+        }
+    }
+
     #[test]
     fn group_meetup_joins_the_thread_meeting_instead_of_an_empty_chat_call() {
         let link = super::JoinLink::group_meetup("19:warroom_fixture@thread.v2").unwrap();
