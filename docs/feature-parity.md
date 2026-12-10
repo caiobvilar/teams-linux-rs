@@ -3,7 +3,7 @@
 ## Context
 Portal for Teams is Microsoft's full web app inside Electron, plus desktop extras. This app reimplements Teams natively in Rust, so each missing feature has to be built. This map lists the gaps, orders them, and says what can be reused.
 
-Based on static reading of both apps; "works" means wired to the service, not tested live.
+Based on static reading of both apps; "works" means wired to the service, not tested live unless marked done.
 
 ## Already at parity
 1:1 and group chat (edit, delete, reactions, mentions, rich text, images, typing, read receipts, search), reading and posting in channels, calendar create/edit/delete, presence and status message, native notifications, meeting join by link, lobby admit, background blur, screen share (experimental).
@@ -15,7 +15,7 @@ Effort: **S** days, **M** 1-2 weeks, **L** several weeks, **XL** months (rough e
 ### Phase 0: make what exists reliable
 | Item | Effort | Notes |
 |---|---|---|
-| Live-test a normal meeting: audio both ways, camera, screen share both ways | S | Never tested here. Gate for Phase 3 |
+| ~~Live-test a normal meeting: audio both ways, camera, screen share both ways~~ | Done | Passed 2026-12-10 on a local build with the GPU, view-only and pane changes |
 | Merge PR #9 (GPU) and PR #10 (view-only message) | S | Waiting on maintainer |
 | Explain the HTTP 412 on join | S | Diagnostic code is in `git stash` |
 | Stop loading `.env` from the working directory (`src/main.rs:200`) | S | Security audit finding |
@@ -30,7 +30,7 @@ Effort: **S** days, **M** 1-2 weeks, **L** several weeks, **XL** months (rough e
 | Autostart, global mute/camera shortcuts | M | `ashpd` portals, already a dependency |
 | Idle/away outside GNOME | S | `src/desktop_presence.rs` |
 | Spellcheck | M | New dependency |
-| Drag to resize the call's chat and participants panes (fixed today: 260-360 px and 240-320 px, `src/meeting.rs:2259`) | S | Chat list splitter in `src/main.rs:22477` |
+| ~~Drag to resize the call's chat and participants panes~~ | Done | Branch `feat/resizable-call-panes`, tested live 2026-12-10; no pull request yet |
 | Drag to resize the screen-share thumbnail rail (`src/meeting.rs:1445`) and the Teams sidebar (fixed 360 px, `src/main.rs:9438`) | S | Same splitter |
 
 ### Phase 2: everyday chat, files, calendar
