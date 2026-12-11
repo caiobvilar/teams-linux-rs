@@ -12236,7 +12236,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return update_inner(state, AppMessage::CloseMeeting);
             }
             if state.main_window == Some(id) && state.preferences.close_to_tray && state.tray_available {
-                return hide_main_window(state, id);
+                // A meeting docked here would keep the microphone, camera or
+                // screen share running out of sight, so give it its own window.
+                state.call_stage_visible = false;
+                let call = ensure_call_window(state);
+                return call.chain(hide_main_window(state, id));
             }
             if state.main_window == Some(id) || (state.main_window.is_none() && !state.main_window_hidden) {
                 return update_inner(state, AppMessage::CloseMainWindow(id));
@@ -20963,7 +20967,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if let Some(id) = state.call_window.take() {
                 state.call_stage_visible = true;
                 state.settings_open = false;
-                iced::window::close(id)
+                let close = iced::window::close(id);
+                // From the tray there is no main window to dock into yet.
+                if state.main_window_hidden { focus_main_window(state).chain(close) } else { close }
             } else {
                 state.call_stage_visible = false;
                 ensure_call_window(state)
@@ -24914,6 +24920,37 @@ mod tests {
         // With no tray, closing quits as before.
         drop(update_inner(&mut state, AppMessage::WindowCloseRequested(reopened)));
         assert!(state.closing_window && !state.main_window_hidden);
+    }
+
+    #[test]
+    fn closing_to_the_tray_never_hides_a_meeting() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.preferences.close_to_tray = true;
+        let main = iced::window::Id::unique();
+        state.main_window = Some(main);
+        drop(update_inner(&mut state, AppMessage::Tray(tray::Event::Available(true))));
+        drop(update_inner(&mut state, AppMessage::OpenMeetingEntry));
+        assert!(state.call_window.is_none() && state.call_stage_visible);
+
+        // The docked meeting moves to its own window before the main one goes.
+        drop(update_inner(&mut state, AppMessage::WindowCloseRequested(main)));
+        assert!(state.main_window_hidden && !state.closing_window);
+        assert!(state.prejoin.is_some() && state.call_window.is_some());
+        assert!(!state.call_stage_visible);
+
+        // Docking it again needs the main window back.
+        drop(update_inner(&mut state, AppMessage::ToggleCallWindowDock));
+        let main = state.main_window.expect("window reopened to dock the meeting");
+        assert!(!state.main_window_hidden);
+        assert!(state.call_window.is_none() && state.call_stage_visible);
+
+        // Closing the meeting window ends it and leaves the app in the tray.
+        drop(update_inner(&mut state, AppMessage::WindowCloseRequested(main)));
+        let call = state.call_window.expect("call window");
+        drop(update_inner(&mut state, AppMessage::WindowCloseRequested(call)));
+        assert!(state.prejoin.is_none() && state.call_window.is_none());
+        assert!(state.main_window_hidden && !state.closing_window);
     }
 
     #[test]
