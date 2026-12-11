@@ -68,9 +68,11 @@ small regression test all move the project forward.
 
 The libwebrtc desktop build uses a pinned Linux x86-64 artifact. In addition to
 the demo build dependencies, install Clang 21 or newer with libclang, PipeWire
-development files and command-line tools, FFmpeg, `pkg-config`, `curl`, and
-`unzip`. The installer uses Python 3, `desktop-file-validate`,
-`update-desktop-database`, and `gtk-update-icon-cache`.
+development files and command-line tools, FFmpeg, `pkg-config`, `curl`,
+`unzip`, and the libva development files (`libva-devel` on Fedora, `libva-dev`
+on Debian and Ubuntu; without them calls encode video on the CPU). The
+installer uses Python 3, `desktop-file-validate`, `update-desktop-database`,
+and `gtk-update-icon-cache`.
 
 ```sh
 LK_CUSTOM_WEBRTC="$(scripts/prepare-libwebrtc.sh)" &&

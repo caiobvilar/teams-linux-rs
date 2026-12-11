@@ -204,9 +204,6 @@ impl Encoder {
     /// on the render device, bounded in time, before selecting GPU encoding.
     pub fn probe() -> Result<Backend, &'static str> {
         for backend in [Backend::Vaapi, Backend::OpenH264, Backend::X264] {
-            if backend == Backend::Vaapi && !std::path::Path::new("/dev/dri/renderD128").exists() {
-                continue;
-            }
             if supported(backend) {
                 return Ok(backend);
             }
@@ -296,9 +293,35 @@ impl Encoder {
 }
 fn supported(backend: Backend) -> bool {
     if backend == Backend::Vaapi {
-        return matches!(vaapi_state(), VaapiState::Ready(_));
+        return gpu_encode().is_some();
     }
-    let mut command = base(backend);
+    run_probe(clip_command(backend, None).stdout(Stdio::null()), &[]).is_some()
+}
+fn base(backend: Backend) -> Command {
+    let vaapi = match backend {
+        Backend::Vaapi => gpu_encode(),
+        _ => None,
+    };
+    encoder_command(vaapi.as_ref())
+}
+fn encoder_command(vaapi: Option<&Vaapi>) -> Command {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(vaapi) = vaapi {
+        command.arg("-vaapi_device").arg(&vaapi.device);
+        if let Some(dir) = &vaapi.driver {
+            command.env("LIBVA_DRIVERS_PATH", dir);
+        }
+    }
+    command
+}
+/// Two synthetic frames, enough to prove that an encoder really works.
+fn clip_command(backend: Backend, vaapi: Option<&Vaapi>) -> Command {
+    let mut command = encoder_command(vaapi);
     command.args([
         "-f",
         "lavfi",
@@ -308,34 +331,6 @@ fn supported(backend: Backend) -> bool {
         "2",
     ]);
     output(&mut command, backend);
-    command.stdout(Stdio::null());
-    let Ok(child) = command.spawn() else {
-        return false;
-    };
-    let mut child = Process(child);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        match child.0.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Err(_) => return false,
-            _ if Instant::now() >= deadline => return false,
-            _ => thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-fn base(backend: Backend) -> Command {
-    let mut command = Command::new("ffmpeg");
-    command
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if backend == Backend::Vaapi {
-        command.args(["-vaapi_device", "/dev/dri/renderD128"]);
-        if let VaapiState::Ready(Some(dir)) = vaapi_state() {
-            command.env("LIBVA_DRIVERS_PATH", dir);
-        }
-    }
     command
 }
 fn output(command: &mut Command, backend: Backend) {
@@ -391,35 +386,150 @@ fn output(command: &mut Command, backend: Backend) {
     ]);
 }
 
-enum VaapiState {
-    Ready(Option<PathBuf>),
-    Missing,
+/// A render node plus the VA-API driver directory to use with it. `None`
+/// leaves driver selection to libva.
+#[derive(Clone, Debug, PartialEq)]
+struct Vaapi {
+    device: PathBuf,
+    driver: Option<PathBuf>,
 }
-fn vaapi_state() -> &'static VaapiState {
-    static STATE: OnceLock<VaapiState> = OnceLock::new();
-    STATE.get_or_init(detect_vaapi)
-}
-fn detect_vaapi() -> VaapiState {
-    if !Path::new("/dev/dri/renderD128").exists() {
-        return VaapiState::Missing;
+/// A probe result, kept for as long as it stays usable.
+struct Cached<T>(Mutex<Option<Option<T>>>);
+impl<T: Clone> Cached<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
     }
-    let mut dirs = ihd_dirs();
-    dirs.sort_by_key(|dir| {
-        std::fs::metadata(dir)
-            .and_then(|meta| meta.modified())
-            .ok()
-    });
-    dirs.reverse();
-    for dir in &dirs {
-        if vaapi_encode_succeeds(Some(dir)) {
-            return VaapiState::Ready(Some(dir.clone()));
+    fn get(&self, usable: impl Fn(&T) -> bool, probe: impl FnOnce() -> Option<T>) -> Option<T> {
+        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match &*cached {
+            Some(None) => None,
+            Some(Some(found)) if usable(found) => Some(found.clone()),
+            _ => {
+                let found = probe();
+                *cached = Some(found.clone());
+                found
+            }
         }
     }
-    if vaapi_encode_succeeds(None) {
-        VaapiState::Ready(None)
-    } else {
-        VaapiState::Missing
+    /// The cached result, without probing or waiting for a probe.
+    fn peek(&self) -> Option<T> {
+        self.0.try_lock().ok()?.clone().flatten()
     }
+}
+// Encode and decode are probed separately, each when first needed: some drivers
+// only offer one of them, and a stalled probe must not delay the other.
+static ENCODE: Cached<Vaapi> = Cached::new();
+static DECODE: Cached<(Vaapi, PathBuf)> = Cached::new();
+fn gpu_encode() -> Option<Vaapi> {
+    ENCODE.get(|vaapi| vaapi.device.exists(), probe_encode)
+}
+fn gpu_decode() -> Option<(Vaapi, PathBuf)> {
+    DECODE.get(|(vaapi, _)| vaapi.device.exists(), probe_decode)
+}
+/// Every render node with every driver directory worth trying on it.
+fn vaapi_candidates() -> Vec<Vaapi> {
+    let devices = render_devices(Path::new("/dev/dri"));
+    if devices.is_empty() {
+        return Vec::new();
+    }
+    let mut dirs = ihd_dirs();
+    dirs.sort_by_key(|dir| std::fs::metadata(dir).and_then(|meta| meta.modified()).ok());
+    dirs.reverse();
+    let drivers: Vec<Option<PathBuf>> = dirs.into_iter().map(Some).chain([None]).collect();
+    devices
+        .iter()
+        .flat_map(|device| {
+            drivers.iter().map(|driver| Vaapi {
+                device: device.clone(),
+                driver: driver.clone(),
+            })
+        })
+        .collect()
+}
+/// Moves `first` to the front without repeating it.
+fn preferred_first(mut candidates: Vec<Vaapi>, first: Option<&Vaapi>) -> Vec<Vaapi> {
+    candidates.sort_by_key(|candidate| Some(candidate) != first);
+    candidates
+}
+fn probe_encode() -> Option<Vaapi> {
+    vaapi_candidates().into_iter().find(|vaapi| {
+        let mut command = clip_command(Backend::Vaapi, Some(vaapi));
+        run_probe(command.stdout(Stdio::null()), &[]).is_some()
+    })
+}
+fn probe_decode() -> Option<(Vaapi, PathBuf)> {
+    let candidates = vaapi_candidates();
+    if candidates.is_empty() {
+        return None;
+    }
+    let sample = h264_sample()?;
+    // An optional user-provided build takes precedence over the system ffmpeg.
+    let ffmpegs: Vec<PathBuf> = gpu_ffmpeg()
+        .into_iter()
+        .chain([PathBuf::from("ffmpeg")])
+        .collect();
+    // Prefer the GPU that already encodes, then any other that decodes.
+    preferred_first(candidates, ENCODE.peek().as_ref())
+        .into_iter()
+        .find_map(|vaapi| {
+            ffmpegs.iter().find_map(|ffmpeg| {
+                let mut command = vaapi_decode_command(ffmpeg, &vaapi, false);
+                run_probe(command.stdout(Stdio::null()), &sample)?;
+                Some((vaapi.clone(), ffmpeg.clone()))
+            })
+        })
+}
+/// DRM render nodes in numeric order.
+fn render_devices(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<(u32, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let number = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix("renderD")?
+                .parse()
+                .ok()?;
+            Some((number, entry.path()))
+        })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().map(|(_, path)| path).collect()
+}
+/// A tiny H.264 stream for testing decoders.
+fn h264_sample() -> Option<Vec<u8>> {
+    [Backend::OpenH264, Backend::X264]
+        .into_iter()
+        .find_map(|backend| run_probe(&mut clip_command(backend, None), &[]))
+        .or_else(|| run_probe(&mut clip_command(Backend::Vaapi, Some(&gpu_encode()?)), &[]))
+        .filter(|sample| !sample.is_empty())
+}
+/// Runs a probe for at most four seconds and returns its piped output if it
+/// succeeds. Input and output must be small enough to fit in a pipe buffer.
+fn run_probe(command: &mut Command, input: &[u8]) -> Option<Vec<u8>> {
+    if !input.is_empty() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = Process(command.stderr(Stdio::null()).spawn().ok()?);
+    if !input.is_empty() {
+        child.0.stdin.take()?.write_all(input).ok()?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => return None,
+        }
+    }
+    let mut output = Vec::new();
+    if let Some(mut stdout) = child.0.stdout.take() {
+        stdout.read_to_end(&mut output).ok()?;
+    }
+    Some(output)
 }
 fn ihd_dirs() -> Vec<PathBuf> {
     let mut roots = vec![PathBuf::from(
@@ -457,96 +567,64 @@ fn ihd_dirs() -> Vec<PathBuf> {
     }
     found
 }
-fn vaapi_encode_succeeds(driver: Option<&Path>) -> bool {
-    let mut command = Command::new("ffmpeg");
+fn gpu_ffmpeg() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let path = PathBuf::from(home).join(".cache/teams-linux/ffmpeg-vaapi/bin/ffmpeg");
+    path.is_file().then_some(path)
+}
+/// `live` drops input buffering for latency. That also discards the start of
+/// the stream, so capability probes on a tiny clip must leave it off.
+fn vaapi_decode_command(ffmpeg: &Path, vaapi: &Vaapi, live: bool) -> Command {
+    let mut command = Command::new(ffmpeg);
+    if let Some(dir) = &vaapi.driver {
+        command.env("LIBVA_DRIVERS_PATH", dir);
+    }
+    if live {
+        command.args(["-fflags", "nobuffer"]);
+    }
     command
         .args([
             "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
-            "-vaapi_device",
-            "/dev/dri/renderD128",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=640x480:rate=15",
-            "-frames:v",
-            "2",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_device",
         ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(dir) = driver {
-        command.env("LIBVA_DRIVERS_PATH", dir);
-    }
-    output(&mut command, Backend::Vaapi);
-    let Ok(child) = command.spawn() else {
-        return false;
-    };
-    let mut child = Process(child);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        match child.0.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Err(_) => return false,
-            _ if Instant::now() >= deadline => return false,
-            _ => thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-fn gpu_ffmpeg() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let path = PathBuf::from(home).join(".cache/teams-linux/ffmpeg-vaapi/bin/ffmpeg");
-    path.is_file().then_some(path)
+        .arg(&vaapi.device)
+        .args([
+            "-hwaccel_output_format",
+            "vaapi",
+            "-flags",
+            "low_delay",
+            "-max_pixels",
+            "2073600",
+            "-probesize",
+            "32768",
+            "-analyzeduration",
+            "0",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-noautoscale",
+            "-an",
+            "-vf",
+            "hwdownload,format=nv12,scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2,format=rgba",
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+    command
 }
 fn decode_command(backend: DecodeBackend) -> Result<Command, &'static str> {
     match backend {
         DecodeBackend::Vaapi => {
-            let ffmpeg = gpu_ffmpeg().ok_or("decoder de vídeo da GPU indisponível.")?;
-            let VaapiState::Ready(driver) = vaapi_state() else {
-                return Err("A GPU não expõe H.264.");
-            };
-            let mut command = Command::new(ffmpeg);
-            if let Some(dir) = driver {
-                command.env("LIBVA_DRIVERS_PATH", dir);
-            }
-            command.args([
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-hwaccel",
-                "vaapi",
-                "-hwaccel_device",
-                "/dev/dri/renderD128",
-                "-hwaccel_output_format",
-                "vaapi",
-                "-fflags",
-                "nobuffer",
-                "-flags",
-                "low_delay",
-                "-max_pixels",
-                "2073600",
-                "-probesize",
-                "32768",
-                "-analyzeduration",
-                "0",
-                "-f",
-                "h264",
-                "-i",
-                "pipe:0",
-                "-noautoscale",
-                "-an",
-                "-vf",
-                "hwdownload,format=nv12,scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2,format=rgba",
-                "-pix_fmt",
-                "rgba",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ]);
-            Ok(command)
+            let (vaapi, ffmpeg) = gpu_decode().ok_or("decoder de vídeo da GPU indisponível.")?;
+            Ok(vaapi_decode_command(&ffmpeg, &vaapi, true))
         }
         DecodeBackend::Software => {
             let mut command = Command::new("ffmpeg");
@@ -639,6 +717,42 @@ impl AnnexB {
 mod tests {
     use super::*;
     #[test]
+    fn cached_gpu_is_probed_again_only_after_its_render_node_disappears() {
+        let node = std::env::temp_dir().join(format!("teams-render-node-{}", std::process::id()));
+        std::fs::write(&node, []).unwrap();
+        let cache = Cached::<PathBuf>::new();
+        let probes = std::cell::Cell::new(0);
+        let get = || {
+            cache.get(
+                |found| found.exists(),
+                || {
+                    probes.set(probes.get() + 1);
+                    node.exists().then(|| node.clone())
+                },
+            )
+        };
+        assert_eq!(get(), Some(node.clone()));
+        assert_eq!(get(), Some(node.clone()));
+        assert_eq!(probes.get(), 1);
+        std::fs::remove_file(&node).unwrap();
+        assert_eq!(get(), None);
+        assert_eq!(get(), None);
+        assert_eq!(probes.get(), 2);
+    }
+    #[test]
+    fn decode_probe_tries_the_encoding_gpu_first_and_each_candidate_once() {
+        let node = |name: &str| Vaapi {
+            device: name.into(),
+            driver: None,
+        };
+        let candidates = vec![node("a"), node("b"), node("c")];
+        assert_eq!(
+            preferred_first(candidates.clone(), Some(&node("b"))),
+            [node("b"), node("a"), node("c")]
+        );
+        assert_eq!(preferred_first(candidates.clone(), None), candidates);
+    }
+    #[test]
     fn annex_b_handles_chunk_boundaries_and_bounds_untrusted_units() {
         let mut parser = AnnexB::default();
         let input = [
@@ -715,6 +829,17 @@ mod tests {
             "red center must remain visible"
         );
         encoder.stop();
+    }
+    #[test]
+    fn render_nodes_are_found_in_numeric_order() {
+        let dir = std::env::temp_dir().join(format!("teams-render-nodes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["card0", "renderD129", "renderD128", "renderDx", "by-path"] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        let found = render_devices(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [dir.join("renderD128"), dir.join("renderD129")]);
     }
     #[test]
     fn gpu_h264_encode_and_decode_use_vaapi() {
