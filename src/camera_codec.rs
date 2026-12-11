@@ -293,16 +293,16 @@ impl Encoder {
 }
 fn supported(backend: Backend) -> bool {
     if backend == Backend::Vaapi {
-        return gpu().encode.is_some();
+        return gpu_encode().is_some();
     }
     run_probe(clip_command(backend, None).stdout(Stdio::null()), &[]).is_some()
 }
 fn base(backend: Backend) -> Command {
     let vaapi = match backend {
-        Backend::Vaapi => gpu().encode.as_ref(),
+        Backend::Vaapi => gpu_encode(),
         _ => None,
     };
-    encoder_command(vaapi)
+    encoder_command(vaapi.as_ref())
 }
 fn encoder_command(vaapi: Option<&Vaapi>) -> Command {
     let mut command = Command::new("ffmpeg");
@@ -388,32 +388,55 @@ fn output(command: &mut Command, backend: Backend) {
 
 /// A render node plus the VA-API driver directory to use with it. `None`
 /// leaves driver selection to libva.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Vaapi {
     device: PathBuf,
     driver: Option<PathBuf>,
 }
-/// What the host GPUs can really do. Encode and decode are chosen separately
-/// because some drivers only offer one of them.
-#[derive(Debug, Default)]
-struct Gpu {
-    encode: Option<Vaapi>,
-    decode: Option<(Vaapi, PathBuf)>,
+/// A probe result, kept for as long as it stays usable.
+struct Cached<T>(Mutex<Option<Option<T>>>);
+impl<T: Clone> Cached<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+    fn get(&self, usable: impl Fn(&T) -> bool, probe: impl FnOnce() -> Option<T>) -> Option<T> {
+        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match &*cached {
+            Some(None) => None,
+            Some(Some(found)) if usable(found) => Some(found.clone()),
+            _ => {
+                let found = probe();
+                *cached = Some(found.clone());
+                found
+            }
+        }
+    }
+    /// The cached result, without probing or waiting for a probe.
+    fn peek(&self) -> Option<T> {
+        self.0.try_lock().ok()?.clone().flatten()
+    }
 }
-fn gpu() -> &'static Gpu {
-    static GPU: OnceLock<Gpu> = OnceLock::new();
-    GPU.get_or_init(detect_gpu)
+// Encode and decode are probed separately, each when first needed: some drivers
+// only offer one of them, and a stalled probe must not delay the other.
+static ENCODE: Cached<Vaapi> = Cached::new();
+static DECODE: Cached<(Vaapi, PathBuf)> = Cached::new();
+fn gpu_encode() -> Option<Vaapi> {
+    ENCODE.get(|vaapi| vaapi.device.exists(), probe_encode)
 }
-fn detect_gpu() -> Gpu {
+fn gpu_decode() -> Option<(Vaapi, PathBuf)> {
+    DECODE.get(|(vaapi, _)| vaapi.device.exists(), probe_decode)
+}
+/// Every render node with every driver directory worth trying on it.
+fn vaapi_candidates() -> Vec<Vaapi> {
     let devices = render_devices(Path::new("/dev/dri"));
     if devices.is_empty() {
-        return Gpu::default();
+        return Vec::new();
     }
     let mut dirs = ihd_dirs();
     dirs.sort_by_key(|dir| std::fs::metadata(dir).and_then(|meta| meta.modified()).ok());
     dirs.reverse();
     let drivers: Vec<Option<PathBuf>> = dirs.into_iter().map(Some).chain([None]).collect();
-    let candidates: Vec<Vaapi> = devices
+    devices
         .iter()
         .flat_map(|device| {
             drivers.iter().map(|driver| Vaapi {
@@ -421,30 +444,40 @@ fn detect_gpu() -> Gpu {
                 driver: driver.clone(),
             })
         })
-        .collect();
-    let encode = candidates
-        .iter()
-        .find(|vaapi| {
-            let mut command = clip_command(Backend::Vaapi, Some(vaapi));
-            run_probe(command.stdout(Stdio::null()), &[]).is_some()
-        })
-        .cloned();
+        .collect()
+}
+/// Moves `first` to the front without repeating it.
+fn preferred_first(mut candidates: Vec<Vaapi>, first: Option<&Vaapi>) -> Vec<Vaapi> {
+    candidates.sort_by_key(|candidate| Some(candidate) != first);
+    candidates
+}
+fn probe_encode() -> Option<Vaapi> {
+    vaapi_candidates().into_iter().find(|vaapi| {
+        let mut command = clip_command(Backend::Vaapi, Some(vaapi));
+        run_probe(command.stdout(Stdio::null()), &[]).is_some()
+    })
+}
+fn probe_decode() -> Option<(Vaapi, PathBuf)> {
+    let candidates = vaapi_candidates();
+    if candidates.is_empty() {
+        return None;
+    }
+    let sample = h264_sample()?;
     // An optional user-provided build takes precedence over the system ffmpeg.
     let ffmpegs: Vec<PathBuf> = gpu_ffmpeg()
         .into_iter()
         .chain([PathBuf::from("ffmpeg")])
         .collect();
-    let decode = h264_sample(encode.as_ref()).and_then(|sample| {
-        // Prefer the GPU that already encodes, then any other that decodes.
-        encode.iter().chain(&candidates).find_map(|vaapi| {
+    // Prefer the GPU that already encodes, then any other that decodes.
+    preferred_first(candidates, ENCODE.peek().as_ref())
+        .into_iter()
+        .find_map(|vaapi| {
             ffmpegs.iter().find_map(|ffmpeg| {
-                let mut command = vaapi_decode_command(ffmpeg, vaapi, false);
+                let mut command = vaapi_decode_command(ffmpeg, &vaapi, false);
                 run_probe(command.stdout(Stdio::null()), &sample)?;
                 Some((vaapi.clone(), ffmpeg.clone()))
             })
         })
-    });
-    Gpu { encode, decode }
 }
 /// DRM render nodes in numeric order.
 fn render_devices(dir: &Path) -> Vec<PathBuf> {
@@ -467,11 +500,11 @@ fn render_devices(dir: &Path) -> Vec<PathBuf> {
     nodes.into_iter().map(|(_, path)| path).collect()
 }
 /// A tiny H.264 stream for testing decoders.
-fn h264_sample(vaapi: Option<&Vaapi>) -> Option<Vec<u8>> {
+fn h264_sample() -> Option<Vec<u8>> {
     [Backend::OpenH264, Backend::X264]
         .into_iter()
         .find_map(|backend| run_probe(&mut clip_command(backend, None), &[]))
-        .or_else(|| run_probe(&mut clip_command(Backend::Vaapi, Some(vaapi?)), &[]))
+        .or_else(|| run_probe(&mut clip_command(Backend::Vaapi, Some(&gpu_encode()?)), &[]))
         .filter(|sample| !sample.is_empty())
 }
 /// Runs a probe for at most four seconds and returns its piped output if it
@@ -590,11 +623,8 @@ fn vaapi_decode_command(ffmpeg: &Path, vaapi: &Vaapi, live: bool) -> Command {
 fn decode_command(backend: DecodeBackend) -> Result<Command, &'static str> {
     match backend {
         DecodeBackend::Vaapi => {
-            let (vaapi, ffmpeg) = gpu()
-                .decode
-                .as_ref()
-                .ok_or("decoder de vídeo da GPU indisponível.")?;
-            Ok(vaapi_decode_command(ffmpeg, vaapi, true))
+            let (vaapi, ffmpeg) = gpu_decode().ok_or("decoder de vídeo da GPU indisponível.")?;
+            Ok(vaapi_decode_command(&ffmpeg, &vaapi, true))
         }
         DecodeBackend::Software => {
             let mut command = Command::new("ffmpeg");
@@ -686,6 +716,42 @@ impl AnnexB {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_gpu_is_probed_again_only_after_its_render_node_disappears() {
+        let node = std::env::temp_dir().join(format!("teams-render-node-{}", std::process::id()));
+        std::fs::write(&node, []).unwrap();
+        let cache = Cached::<PathBuf>::new();
+        let probes = std::cell::Cell::new(0);
+        let get = || {
+            cache.get(
+                |found| found.exists(),
+                || {
+                    probes.set(probes.get() + 1);
+                    node.exists().then(|| node.clone())
+                },
+            )
+        };
+        assert_eq!(get(), Some(node.clone()));
+        assert_eq!(get(), Some(node.clone()));
+        assert_eq!(probes.get(), 1);
+        std::fs::remove_file(&node).unwrap();
+        assert_eq!(get(), None);
+        assert_eq!(get(), None);
+        assert_eq!(probes.get(), 2);
+    }
+    #[test]
+    fn decode_probe_tries_the_encoding_gpu_first_and_each_candidate_once() {
+        let node = |name: &str| Vaapi {
+            device: name.into(),
+            driver: None,
+        };
+        let candidates = vec![node("a"), node("b"), node("c")];
+        assert_eq!(
+            preferred_first(candidates.clone(), Some(&node("b"))),
+            [node("b"), node("a"), node("c")]
+        );
+        assert_eq!(preferred_first(candidates.clone(), None), candidates);
+    }
     #[test]
     fn annex_b_handles_chunk_boundaries_and_bounds_untrusted_units() {
         let mut parser = AnnexB::default();
