@@ -116,6 +116,7 @@ pub struct Preferences {
     pub background_blur: crate::background_blur::BackgroundBlur,
     #[serde(default)]
     pub keep_online: bool,
+    pub close_to_tray: bool,
 }
 
 impl Default for Preferences {
@@ -141,6 +142,7 @@ impl Default for Preferences {
             audio_output: String::new(),
             background_blur: crate::background_blur::BackgroundBlur::Off,
             keep_online: false,
+            close_to_tray: false,
         }
     }
 }

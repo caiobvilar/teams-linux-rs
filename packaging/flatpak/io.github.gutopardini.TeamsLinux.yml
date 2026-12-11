@@ -15,6 +15,7 @@ finish-args:
   - --talk-name=org.freedesktop.ScreenSaver
   - --talk-name=org.gnome.ScreenSaver
   - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.kde.StatusNotifierWatcher
   - --env=TEAMS_LINUX_WEBRTC_AV=1
 modules:
   - name: teams-linux-rs

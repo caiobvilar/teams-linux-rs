@@ -43,6 +43,7 @@ unicode-segmentation = "1.13"
 zbus = { version = "5.13.2", default-features = false, features = ["tokio"] }
 webbrowser = "1.2.5"
 wl-clipboard-rs = "0.9"
+ksni = "0.3.8"
 
 [dev-dependencies]
 tiny_http = "0.12"

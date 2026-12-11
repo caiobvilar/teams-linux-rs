@@ -215,7 +215,33 @@ fn appearance_content(state: &TeamsApp) -> Element<'_, AppMessage> {
             ].spacing(3).width(Fill),
             iced::widget::toggler(prefs.keep_online).on_toggle(AppMessage::KeepOnlineChanged),
         ].spacing(18).align_y(Alignment::Center)),
+        tray_card(state),
     ].spacing(12).into()
+}
+
+fn tray_card(state: &TeamsApp) -> Element<'_, AppMessage> {
+    let enabled = state.preferences.close_to_tray;
+    let missing = enabled && !state.tray_available && !state.demo_mode;
+    let mut about = column![
+        text(tr("Close to system tray")).size(15).font(semibold()),
+        text(if missing {
+            tr("No system tray was found, so closing the window still quits Teams Linux. GNOME needs the AppIndicator extension.")
+        } else {
+            tr("Closing the window keeps Teams Linux running in the background. Click the tray icon to bring it back.")
+        }).size(13).style(ui_text(Tone::Secondary)),
+    ].spacing(3).width(Fill);
+    // Some trays, such as swaybar, show no menu, so quitting is offered here too.
+    if enabled {
+        about = about.push(container(secondary_button(
+            tr("Quit Teams Linux"),
+            Some(AppMessage::Tray(crate::tray::Event::Quit)),
+        )).padding(iced::Padding { top: 10.0, ..Default::default() }));
+    }
+    card(row![
+        crate::icon_tone(crate::Icon::Settings, Tone::Secondary, 20.0),
+        about,
+        iced::widget::toggler(enabled).on_toggle(AppMessage::CloseToTrayChanged),
+    ].spacing(18).align_y(Alignment::Center))
 }
 
 fn chats_content(state: &TeamsApp) -> Element<'_, AppMessage> {

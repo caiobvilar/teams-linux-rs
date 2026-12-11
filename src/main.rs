@@ -93,6 +93,7 @@ mod typography;
 mod icons;
 mod message_search;
 mod single_instance;
+mod tray;
 pub(crate) use icons::{
     brand_logo, hint, icon_tint, icon_tone, message_action_icon, message_menu_action,
     message_popup_style, presence_icon, reaction_chip_style, reaction_glyph, spinner, toolbar_icon,
@@ -340,7 +341,22 @@ fn ensure_call_window(state: &mut TeamsApp) -> Task<AppMessage> {
     open.map(|_| AppMessage::WindowReady)
 }
 
-fn focus_main_window(state: &TeamsApp) -> Task<AppMessage> {
+/// Closes the window but keeps the app running behind its tray icon. Wayland
+/// cannot hide a window, so a new one is opened to bring it back.
+fn hide_main_window(state: &mut TeamsApp, id: iced::window::Id) -> Task<AppMessage> {
+    state.main_window = None;
+    state.main_window_hidden = true;
+    state.window_focused = false;
+    state.resizing_sidebar = false;
+    state.app_menu.apply(app_menu::Action::Close);
+    iced::window::close(id)
+}
+
+fn focus_main_window(state: &mut TeamsApp) -> Task<AppMessage> {
+    if state.closing_window { return Task::none(); }
+    if std::mem::take(&mut state.main_window_hidden) {
+        return open_main_window(state);
+    }
     if let Some(id) = state.main_window {
         return iced::window::minimize(id, false).chain(iced::window::gain_focus(id));
     }
@@ -495,6 +511,8 @@ enum AppMessage {
     SidebarWidthChanged(u16),
     SidebarDragMoved(f32),
     AnotherInstanceLaunched,
+    Tray(tray::Event),
+    CloseToTrayChanged(bool),
     EndSidebarResize,
     SetChatListFilter(ChatListFilter),
     ToggleSidebarSection(chat_sidebar::Section),
@@ -2178,6 +2196,9 @@ struct TeamsApp {
     closing_window: bool,
     main_window: Option<iced::window::Id>,
     main_window_maximized: bool,
+    /// The window was closed to the tray; the app is still running.
+    main_window_hidden: bool,
+    tray_available: bool,
     call_window: Option<iced::window::Id>,
     call_stage_visible: bool,
     echo_bot_call_starting: bool,
@@ -5573,6 +5594,8 @@ impl TeamsApp {
             closing_window: false,
             main_window: None,
             main_window_maximized: false,
+            main_window_hidden: false,
+            tray_available: false,
             call_window: None,
             call_stage_visible: false,
             echo_bot_call_starting: false,
@@ -11318,6 +11341,11 @@ fn another_instance_launches() -> impl iced::futures::Stream<Item = AppMessage> 
     single_instance::activations().map(|()| AppMessage::AnotherInstanceLaunched)
 }
 
+fn tray_events() -> impl iced::futures::Stream<Item = AppMessage> {
+    use iced::futures::StreamExt;
+    tray::events().map(AppMessage::Tray)
+}
+
 fn startup_ticks() -> impl iced::futures::Stream<Item = AppMessage> {
     iced::futures::stream::unfold((), |()| async {
         futures_timer::Delay::new(Duration::from_millis(50)).await;
@@ -11378,6 +11406,9 @@ fn subscription(state: &TeamsApp) -> iced::Subscription<AppMessage> {
         iced::event::listen_with(message_selection_event),
         iced::Subscription::run(another_instance_launches),
     ];
+    if state.preferences.close_to_tray && !state.demo_mode {
+        subscriptions.push(iced::Subscription::run(tray_events));
+    }
     if call_window_wants_video_frames(state) {
         subscriptions.push(iced::Subscription::run(camera_ticks));
     }
@@ -12114,6 +12145,22 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 Some(iced::window::UserAttention::Critical),
             ))
         }
+        AppMessage::Tray(tray::Event::Show) => focus_main_window(state),
+        AppMessage::Tray(tray::Event::Quit) => {
+            // A hidden app has no window left to close, only its cleanup.
+            let id = state.main_window.unwrap_or_else(iced::window::Id::unique);
+            update_inner(state, AppMessage::CloseMainWindow(id))
+        }
+        AppMessage::Tray(tray::Event::Available(available)) => {
+            state.tray_available = available;
+            // Without an icon a hidden window could not be reached again.
+            if !available && state.main_window_hidden { focus_main_window(state) } else { Task::none() }
+        }
+        AppMessage::CloseToTrayChanged(value) => {
+            state.preferences.close_to_tray = value;
+            if !value { state.tray_available = false; }
+            state.save_preferences()
+        }
         AppMessage::CloseMainWindow(id) => {
             if state.closing_window { return Task::none(); }
             state.closing_window = true;
@@ -12188,7 +12235,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.call_window == Some(id) {
                 return update_inner(state, AppMessage::CloseMeeting);
             }
-            if state.main_window == Some(id) || state.main_window.is_none() {
+            if state.main_window == Some(id) && state.preferences.close_to_tray && state.tray_available {
+                return hide_main_window(state, id);
+            }
+            if state.main_window == Some(id) || (state.main_window.is_none() && !state.main_window_hidden) {
                 return update_inner(state, AppMessage::CloseMainWindow(id));
             }
             Task::none()
@@ -15081,7 +15131,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::batch(tasks)
         }
         AppMessage::MainWindowFocusChanged(id, focused) => {
-            if state.main_window.is_some() && state.main_window != Some(id) {
+            if state.main_window_hidden || (state.main_window.is_some() && state.main_window != Some(id)) {
                 return Task::none();
             }
             state.window_focused = focused;
@@ -24832,6 +24882,47 @@ mod tests {
         assert!(state.prejoin.is_none());
         assert_eq!(task.units(), 2);
         assert_eq!(update_inner(&mut state, AppMessage::CloseMainWindow(id)).units(), 0);
+    }
+
+    #[test]
+    fn closing_to_the_tray_keeps_the_app_running_only_while_the_icon_is_shown() {
+        use tray::Event;
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.preferences.close_to_tray = true;
+        let main = iced::window::Id::unique();
+        state.main_window = Some(main);
+        drop(update_inner(&mut state, AppMessage::Tray(Event::Available(true))));
+
+        drop(update_inner(&mut state, AppMessage::WindowCloseRequested(main)));
+        assert!(state.main_window_hidden && state.main_window.is_none());
+        assert!(!state.closing_window && !state.window_focused);
+        // A late focus or close event for the old window changes nothing.
+        drop(update_inner(&mut state, AppMessage::MainWindowFocusChanged(main, true)));
+        drop(update_inner(&mut state, AppMessage::WindowCloseRequested(main)));
+        assert!(!state.window_focused && !state.closing_window);
+
+        drop(update_inner(&mut state, AppMessage::Tray(Event::Show)));
+        let reopened = state.main_window.expect("window reopened");
+        assert!(!state.main_window_hidden);
+
+        // Losing the panel must bring a hidden window back.
+        drop(update_inner(&mut state, AppMessage::WindowCloseRequested(reopened)));
+        drop(update_inner(&mut state, AppMessage::Tray(Event::Available(false))));
+        let reopened = state.main_window.expect("window reopened without a tray");
+
+        // With no tray, closing quits as before.
+        drop(update_inner(&mut state, AppMessage::WindowCloseRequested(reopened)));
+        assert!(state.closing_window && !state.main_window_hidden);
+    }
+
+    #[test]
+    fn quitting_from_the_tray_works_while_the_window_is_hidden() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.main_window_hidden = true;
+        drop(update_inner(&mut state, AppMessage::Tray(tray::Event::Quit)));
+        assert!(state.closing_window);
     }
 
     #[test]
