@@ -24,6 +24,8 @@ pub enum JoinError {
     StaleTransport,
     InvalidController,
     InteractionRequired,
+    /// Teams admits this user only as a viewer of the meeting's live stream.
+    StreamingOnly,
     InvalidAcceptance,
     Cancelled,
     InvalidState,
@@ -755,6 +757,21 @@ pub async fn start_meeting<M: Into<PreparedMedia>>(
     if let Some(audio)=audio.take(){audio.close().await;}
     result
 }
+
+/// Large meetings can admit someone only to the live stream. The resolver marks
+/// that with `joinAsStreamingUser`, on the local participant or its roster entry.
+fn joins_as_streaming_viewer(body: &Value, self_id: &str) -> bool {
+    let flagged = |participant: Option<&Value>| {
+        participant
+            .and_then(|p| p.get("joinAsStreamingUser"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    flagged(body.get("selfParticipant"))
+        || flagged(body.pointer("/subscriptionDetails/selfParticipant"))
+        || flagged(crate::call_roster::local_participant(body, self_id))
+}
+
 async fn start_meeting_inner(
     route:CallRoute,transport:CallTransport,start:StartMeeting,audio:&mut Option<PreparedMedia>,mut cancel:watch::Receiver<bool>,
 )->Result<StartResult,JoinError>{
@@ -830,6 +847,13 @@ async fn start_meeting_inner(
         if let Some(audio)=audio.take(){audio.close().await;}
         let _ = session.cancel_outgoing(&start.key).await;
         return Err(JoinError::InteractionRequired);
+    }
+    // A viewer never receives a call acceptance, so offering media would only
+    // wait for the timeout.
+    if joins_as_streaming_viewer(&body, &start.identity.id) {
+        if let Some(audio)=audio.take(){audio.close().await;}
+        let _ = session.cancel_outgoing(&start.key).await;
+        return Err(JoinError::StreamingOnly);
     }
     if two_phase {
         if *cancel.borrow() || cancel.has_changed().is_err() {
@@ -2053,6 +2077,25 @@ pub async fn decline_incoming_call(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn streaming_viewer_is_detected_only_for_the_local_participant() {
+        let me = "8:orgid:me";
+        for body in [
+            serde_json::json!({"selfParticipant":{"joinAsStreamingUser":true}}),
+            serde_json::json!({"subscriptionDetails":{"selfParticipant":{"joinAsStreamingUser":true}}}),
+            serde_json::json!({"roster":{"participants":{"8:orgid:me":{"joinAsStreamingUser":true}}}}),
+        ] {
+            assert!(super::joins_as_streaming_viewer(&body, me));
+        }
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"selfParticipant":{"joinAsStreamingUser":false}}),
+            serde_json::json!({"activeModalities":{"broadcast":{}}}),
+            serde_json::json!({"roster":{"participants":{"8:orgid:other":{"joinAsStreamingUser":true}}}}),
+        ] {
+            assert!(!super::joins_as_streaming_viewer(&body, me));
+        }
+    }
     use super::*;
     use std::{sync::mpsc, time::Duration};
     use tiny_http::{Header, Response, Server};
@@ -2743,6 +2786,43 @@ mod tests {
                 )
                 .await,
                 Err(JoinError::InteractionRequired)
+            ));
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn streaming_viewer_in_an_array_roster_leaves_without_joining_the_controller() {
+        run(async {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.server_addr());
+            let mut reply = response(&base);
+            reply["roster"] = json!({"participants":[
+                {"id":"8:orgid:someone-else"},
+                {"mri":"8:orgid:Fixture-Person","joinAsStreamingUser":true}
+            ]});
+            let worker = std::thread::spawn(move || {
+                recv(&server)
+                    .respond(Response::from_string(reply.to_string()))
+                    .unwrap();
+                let leave = recv(&server);
+                assert_eq!(leave.url(), "/leave");
+                leave.respond(Response::empty(200)).unwrap();
+            });
+            let mut start = parameters();
+            // A thread link resolves first and would then post to the controller.
+            start.invitation = JoinLink::parse("https://teams.microsoft.com/l/meetup-join/19%3Afixture%40thread.v2/0").unwrap();
+            let (_cancel, rx) = watch::channel(false);
+            assert!(matches!(
+                start_meeting(
+                    CallRoute::fixture(&base),
+                    CallTransport::fixture(&base),
+                    start,
+                    audio().await,
+                    rx
+                )
+                .await,
+                Err(JoinError::StreamingOnly)
             ));
             worker.join().unwrap();
         });

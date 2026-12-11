@@ -1174,5 +1174,6 @@
   "{target} joined the chat": "{target} entrou no chat",
   "{target} left the chat": "{target} saiu do chat",
   "{weekday}, {month} {day}": "{weekday}, {day} de {month}",
-  "🚨 Test group": "🚨 Grupo de teste"
+  "🚨 Test group": "🚨 Grupo de teste",
+  "You can only watch this meeting as a live stream, which this app does not support yet. Open it in your browser.": "Nesta reunião você só pode assistir à transmissão ao vivo, o que este app ainda não suporta. Abra a reunião no navegador."
 }

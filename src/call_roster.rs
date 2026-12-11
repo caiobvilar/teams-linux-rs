@@ -295,12 +295,8 @@ fn roster_root(body: &Value) -> Option<&Value> {
     Some(body)
 }
 
-fn apply_root(roster: &mut Roster, root: &Value) {
-    let full = root
-        .get("type")
-        .and_then(|kind| kind.as_str())
-        .is_some_and(|kind| kind.eq_ignore_ascii_case("full"));
-    let mut seen = Vec::new();
+/// Each participant with its ID, from either the keyed or the array shape.
+fn participant_entries(root: &Value) -> Vec<(String, &Value)> {
     let entries: Vec<(String, &Value)> = match root.get("participants") {
         Some(Value::Object(map)) => map.iter().map(|(key, value)| (key.clone(), value)).collect(),
         Some(Value::Array(list)) => list
@@ -309,8 +305,31 @@ fn apply_root(roster: &mut Roster, root: &Value) {
             .collect(),
         _ => Vec::new(),
     };
-    for (key, value) in entries {
-        let id = str_field(value, &["mri", "id"]).unwrap_or(key);
+    entries
+        .into_iter()
+        .map(|(key, value)| (str_field(value, &["mri", "id"]).unwrap_or(key), value))
+        .collect()
+}
+
+fn is_local(id: &str, self_mri: &str) -> bool {
+    !self_mri.is_empty() && id.eq_ignore_ascii_case(self_mri)
+}
+
+/// The local user's raw entry, in any roster shape `Roster::apply` accepts.
+pub(crate) fn local_participant<'a>(body: &'a Value, self_mri: &str) -> Option<&'a Value> {
+    participant_entries(roster_root(body)?)
+        .into_iter()
+        .find(|(id, _)| is_local(id, self_mri))
+        .map(|(_, value)| value)
+}
+
+fn apply_root(roster: &mut Roster, root: &Value) {
+    let full = root
+        .get("type")
+        .and_then(|kind| kind.as_str())
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("full"));
+    let mut seen = Vec::new();
+    for (id, value) in participant_entries(root) {
         if id.trim().is_empty() {
             continue;
         }
@@ -366,7 +385,7 @@ fn parse_person(id: &str, value: &Value, self_mri: &str) -> Person {
         video_on: false,
         screen_on: false,
         muted: None,
-        is_self: !self_mri.is_empty() && id.eq_ignore_ascii_case(self_mri),
+        is_self: is_local(id, self_mri),
         is_waiting: admission_state(value),
         has_endpoints: has_nonempty_endpoints(value)
             || value.get("mediaStreams").is_some()
