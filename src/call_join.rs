@@ -769,10 +769,7 @@ fn joins_as_streaming_viewer(body: &Value, self_id: &str) -> bool {
     };
     flagged(body.get("selfParticipant"))
         || flagged(body.pointer("/subscriptionDetails/selfParticipant"))
-        || flagged(
-            body.pointer("/roster/participants")
-                .and_then(|people| people.get(self_id)),
-        )
+        || flagged(crate::call_roster::local_participant(body, self_id))
 }
 
 async fn start_meeting_inner(
@@ -2793,6 +2790,43 @@ mod tests {
                 )
                 .await,
                 Err(JoinError::InteractionRequired)
+            ));
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn streaming_viewer_in_an_array_roster_leaves_without_joining_the_controller() {
+        run(async {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.server_addr());
+            let mut reply = response(&base);
+            reply["roster"] = json!({"participants":[
+                {"id":"8:orgid:someone-else"},
+                {"mri":"8:orgid:Fixture-Person","joinAsStreamingUser":true}
+            ]});
+            let worker = std::thread::spawn(move || {
+                recv(&server)
+                    .respond(Response::from_string(reply.to_string()))
+                    .unwrap();
+                let leave = recv(&server);
+                assert_eq!(leave.url(), "/leave");
+                leave.respond(Response::empty(200)).unwrap();
+            });
+            let mut start = parameters();
+            // A thread link resolves first and would then post to the controller.
+            start.invitation = JoinLink::parse("https://teams.microsoft.com/l/meetup-join/19%3Afixture%40thread.v2/0").unwrap();
+            let (_cancel, rx) = watch::channel(false);
+            assert!(matches!(
+                start_meeting(
+                    CallRoute::fixture(&base),
+                    CallTransport::fixture(&base),
+                    start,
+                    audio().await,
+                    rx
+                )
+                .await,
+                Err(JoinError::StreamingOnly)
             ));
             worker.join().unwrap();
         });
